@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using WebApi.Contracts.CredentialUsage;
 using WebApi.Contracts.Policies;
 using WebApi.Contracts.Runtime;
@@ -490,9 +491,17 @@ public sealed class GovernanceRequestAdmissionTests
         public RuntimeCredential Credential => Application.Credentials[0];
         public List<UsageObservation> Usage { get; } = [];
         private readonly ApiKeyMaterial key = ApiKeySecret.Create();
+        private readonly DirectoryInfo trafficDirectory = Directory.CreateTempSubdirectory("request-traffic-");
+        private readonly TrafficAdmissionStore traffic;
+        private readonly Task trafficReady;
 
         public RequestFixture(string schema)
         {
+            var settings = new GatewaySettings(Security.Env, "admission-test", "", trafficDirectory.FullName,
+                new Uri("http://localhost"), false, Security.Instance);
+            traffic = new TrafficAdmissionStore(settings, NullLogger<TrafficAdmissionStore>.Instance);
+            trafficReady = traffic.ApplyAsync(Security.Node,
+                new(Security.Node, Security.Env, settings.NodeName, 0, false, []), default);
             var now = Security.Clock.GetUtcNow();
             var cluster = new RuntimeCluster(Guid.NewGuid(), Security.Env, "RoundRobin", false, "/health", 30,
                 [new(Guid.NewGuid(), "http://example.test/", 1)]);
@@ -568,6 +577,8 @@ public sealed class GovernanceRequestAdmissionTests
         {
             var options = new CredentialUsageOptions(false, 15, 1000, 10000, 67108864, 1000, 1048576, 24);
             var services = new ServiceCollection();
+            await trafficReady;
+            services.AddSingleton(traffic);
             services.AddSingleton(new JwtTokenVerifier());
             services.AddSingleton(new CredentialUsageAccumulator(options));
             services.AddSingleton<ICredentialUsageRecorder>(this);
@@ -604,6 +615,10 @@ public sealed class GovernanceRequestAdmissionTests
             return true;
         }
 
-        public void Dispose() => Security.Dispose();
+        public void Dispose()
+        {
+            try { Security.Dispose(); }
+            finally { trafficDirectory.Delete(recursive: true); }
+        }
     }
 }
