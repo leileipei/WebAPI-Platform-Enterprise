@@ -19,6 +19,7 @@ public sealed class NodeClient : IDisposable
     private readonly TrafficProcessOwner? trafficOwner;
     private Guid? registeredId;
     private readonly SemaphoreSlim trafficDelivery = new(1,1);
+    private readonly SemaphoreSlim stopDelivery = new(1,1);
     private readonly string[] snapshotSchemas;
     private readonly string[]? securityCapabilities;
     private readonly HttpClient? securityClient;
@@ -141,27 +142,30 @@ public sealed class NodeClient : IDisposable
 
     private async Task ReportStopAsync(Guid nodeId, CancellationToken ct)
     {
-        var marker = Path.Combine(settings.LkgDirectory, $"traffic-stopped-{nodeId:N}-{settings.InstanceId:N}.receipt");
-        Directory.CreateDirectory(settings.LkgDirectory);
-        using (var file = new FileStream(marker, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read)) file.Flush(true);
-        LkgStore.SyncDirectory(settings.LkgDirectory);
-        await FlushStopReceiptsAsync(nodeId, ct);
+        if (trafficOwner?.SaveStop(nodeId) == true) await FlushStopReceiptsAsync(nodeId, ct);
+        else await SendStopAsync(nodeId, settings.InstanceId, ct);
     }
 
     private async Task FlushStopReceiptsAsync(Guid nodeId, CancellationToken ct)
     {
-        if (traffic is null || !Directory.Exists(settings.LkgDirectory)) return;
-        var prefix = $"traffic-stopped-{nodeId:N}-";
-        foreach (var file in Directory.EnumerateFiles(settings.LkgDirectory, prefix + "*.receipt"))
+        if (traffic is null || trafficOwner is null) return;
+        await stopDelivery.WaitAsync(ct);
+        try
         {
-            var name = Path.GetFileNameWithoutExtension(file);
-            if (!Guid.TryParseExact(name[prefix.Length..], "N", out var instance)) continue;
-            using var response = await client.PostAsJsonAsync($"/internal/v1/nodes/{nodeId}/traffic-admission/stopped",
-                new TrafficInstanceStopped(instance), ct);
-            response.EnsureSuccessStatusCode();
-            File.Delete(file);
-            LkgStore.SyncDirectory(settings.LkgDirectory);
+            foreach (var stop in trafficOwner.Pending(nodeId))
+            {
+                await SendStopAsync(nodeId, stop.Instance, ct);
+                trafficOwner.Delivered(stop);
+            }
         }
+        finally { stopDelivery.Release(); }
+    }
+
+    private async Task SendStopAsync(Guid nodeId, Guid instance, CancellationToken ct)
+    {
+        using var response = await client.PostAsJsonAsync($"/internal/v1/nodes/{nodeId}/traffic-admission/stopped",
+            new TrafficInstanceStopped(instance), ct);
+        response.EnsureSuccessStatusCode();
     }
 
     internal ValueTask<bool> WaitForOperationAsync(CancellationToken ct) => maintenance.Reader.ReadAsync(ct);
@@ -221,5 +225,5 @@ public sealed class NodeClient : IDisposable
     // Reuse the node registration owner, bearer and three-second client deadline.
     internal async Task<HttpResponseMessage> PostUsageAsync<T>(string resource,T request,CancellationToken ct)
     {await RegisterAsync(ct);return await client.PostAsJsonAsync($"/internal/v1/nodes/{NodeId}/credential-usage/{resource}",request,WebApi.Contracts.CredentialUsage.UsageProtocolJson.Options,ct);}
-    public void Dispose() {securityClient?.Dispose();client.Dispose();registration.Dispose();trafficDelivery.Dispose();}
+    public void Dispose() {securityClient?.Dispose();client.Dispose();registration.Dispose();trafficDelivery.Dispose();stopDelivery.Dispose();}
 }

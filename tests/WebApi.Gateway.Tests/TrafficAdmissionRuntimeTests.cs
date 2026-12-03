@@ -87,14 +87,95 @@ public sealed class TrafficAdmissionRuntimeTests
                 using var concurrent = new TrafficProcessOwner(settings);
                 Assert.Throws<IOException>(() => concurrent.Open());
             }
+            var state = Path.Combine(dir.FullName, "traffic-state");
+            Assert.True(Directory.Exists(state));
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(state));
             var clone = Directory.CreateDirectory(Path.Combine(dir.FullName, "clone"));
-            File.Copy(Path.Combine(dir.FullName, "traffic-owner.lock"), Path.Combine(clone.FullName, "traffic-owner.lock"));
+            var copiedState = Directory.CreateDirectory(Path.Combine(clone.FullName, "traffic-state"),
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.Copy(Path.Combine(state, "owner.json"), Path.Combine(copiedState.FullName, "owner.json"));
             using var copied = new TrafficProcessOwner(settings with { LkgDirectory = clone.FullName, InstanceId = Guid.NewGuid() });
             copied.Open();
             Assert.Null(copied.PreviousStoppedInstance);
             using var next = new TrafficProcessOwner(settings with { InstanceId = Guid.NewGuid() });
             next.Open();
             Assert.Equal(settings.InstanceId, next.PreviousStoppedInstance);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public async Task LocalStopReceiptSurvivesUnavailableControlPlaneAndIsDeliveredOnlyForItsNode()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var node = Guid.NewGuid();
+            var environment = Guid.NewGuid();
+            var received = new List<Guid>();
+            var online = false;
+            var builder = WebApplication.CreateBuilder();
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            builder.Logging.ClearProviders();
+            await using var server = builder.Build();
+            server.MapPost("/internal/v1/nodes/register", (RegisterNodeRequest request) =>
+                Results.Ok(new RegisteredNode(node, environment, request.InstanceId)));
+            var route = $"/internal/v1/nodes/{node}/traffic-admission";
+            server.MapGet(route, () => Results.Ok(new TrafficAdmissionPolicy(node, environment, "gateway", 1, false, [])));
+            server.MapPost(route + "/ack", () => Results.NoContent());
+            server.MapPost(route + "/stopped", (TrafficInstanceStopped stop) =>
+            {
+                received.Add(stop.InstanceId);
+                return online ? Results.NoContent() : Results.StatusCode(503);
+            });
+            await server.StartAsync();
+            var secret = Path.Combine(dir.FullName, "node.secret");
+            await File.WriteAllTextAsync(secret, Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
+            var settings = new GatewaySettings(environment, "gateway", secret, dir.FullName, new Uri(GatewayFixture.Url(server)), false, Guid.NewGuid());
+            using (var owner = new TrafficProcessOwner(settings))
+            using (var client = new NodeClient(settings, traffic: new(settings, NullLogger<TrafficAdmissionStore>.Instance, owner), trafficOwner: owner))
+            {
+                await client.RegisterAsync();
+                await Assert.ThrowsAsync<HttpRequestException>(() => client.StopTrafficAsync(default));
+                Assert.Empty(owner.Pending(Guid.NewGuid()));
+                var receipt = Assert.Single(owner.Pending(node));
+                var file = Path.Combine(dir.FullName, "traffic-state", receipt.Name);
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(file));
+                using var data = JsonDocument.Parse(await File.ReadAllBytesAsync(file));
+                Assert.Equal(node, data.RootElement.GetProperty("nodeId").GetGuid());
+                Assert.Equal(settings.InstanceId, data.RootElement.GetProperty("instanceId").GetGuid());
+            }
+            online = true;
+            var next = settings with { InstanceId = Guid.NewGuid() };
+            using var replacement = new TrafficProcessOwner(next);
+            using var nextClient = new NodeClient(next, traffic: new(next, NullLogger<TrafficAdmissionStore>.Instance, replacement), trafficOwner: replacement);
+            await nextClient.RegisterAsync();
+            Assert.Equal(new[] { settings.InstanceId, settings.InstanceId }, received);
+            Assert.Empty(replacement.Pending(node));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public async Task LegacyRegistrationMarkerRequiresFreshOnlinePolicyBeforeAdmission()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var settings = new GatewaySettings(Guid.NewGuid(), "gateway", "", dir.FullName, new Uri("http://localhost"), false, Guid.NewGuid());
+            var node = Guid.NewGuid();
+            var policy = new TrafficAdmissionPolicy(node, settings.EnvironmentId, settings.NodeName, 3, false, []);
+            TrafficAdmissionStore Open() => new(settings, NullLogger<TrafficAdmissionStore>.Instance);
+            await Open().ApplyAsync(node, policy, default);
+            var legacy = Path.Combine(dir.FullName, "traffic-registration-required");
+            await File.WriteAllBytesAsync(legacy, []);
+            var waiting = Open();
+            Assert.False(waiting.CanServe);
+            await waiting.ApplyAsync(node, policy, default);
+            Assert.True(waiting.CanServe);
+            Assert.False(File.Exists(legacy));
+            Assert.True(Open().CanServe);
         }
         finally { dir.Delete(true); }
     }

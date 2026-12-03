@@ -9,30 +9,66 @@ public sealed class TrafficAdmissionStore
 {
     private sealed record Applied(TrafficAdmissionPolicy Policy, FrozenSet<Guid> Disabled);
     private readonly GatewaySettings settings;
+    private readonly TrafficProcessOwner? owner;
     private readonly string path;
     private Applied? current;
     private readonly string quarantinePath;
     private int quarantined;
     private int stopped;
 
-    public TrafficAdmissionStore(GatewaySettings settings, ILogger<TrafficAdmissionStore> log)
+    public TrafficAdmissionStore(GatewaySettings settings, ILogger<TrafficAdmissionStore> log, TrafficProcessOwner? owner = null)
     {
-        this.settings = settings;
+        this.settings = settings; this.owner = owner;
         path = Path.Combine(settings.LkgDirectory, "traffic-admission.json");
         quarantinePath = Path.Combine(settings.LkgDirectory, "traffic-registration-required");
-        quarantined = File.Exists(quarantinePath) ? 1 : 0;
         try
         {
-            using var stream = File.OpenRead(path);
-            var policy = JsonSerializer.Deserialize<TrafficAdmissionPolicy>(stream, CanonicalJson.Options);
-            current = Validate(policy);
+            if (OperatingSystem.IsLinux())
+            {
+                OnVolume(dir => {
+                    quarantined = dir.HasQuarantine() ? 1 : 0;
+                    var policy = dir.ReadPolicy(stream => JsonSerializer.Deserialize<TrafficAdmissionPolicy>(stream, CanonicalJson.Options));
+                    if (policy is not null) current = Validate(policy);
+                });
+            }
+            else
+            {
+                TrafficDirectory.VerifiedPortableRoot(settings.LkgDirectory);
+                quarantined = PortableMarkerExists() ? 1 : 0;
+                if (new FileInfo(path).LinkTarget is not null) throw new IOException("Unexpected traffic policy link.");
+                using var stream = File.OpenRead(path);
+                current = Validate(JsonSerializer.Deserialize<TrafficAdmissionPolicy>(stream, CanonicalJson.Options));
+            }
         }
         catch (FileNotFoundException) { }
         catch (DirectoryNotFoundException) { }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
+            quarantined = 1;
             log.LogWarning("Local traffic admission policy is unavailable ({Reason}); waiting for the control plane.", e.GetType().Name);
         }
+    }
+
+    private void OnVolume(Action<TrafficDirectory> action)
+    {
+        try
+        {
+            if (owner is not null) { owner.WithDirectory(action); return; }
+            using var directory = TrafficDirectory.Open(settings.LkgDirectory);
+            action(directory);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Volatile.Write(ref quarantined, 1);
+            throw;
+        }
+    }
+
+    private bool PortableMarkerExists()
+    {
+        try { _ = File.GetAttributes(quarantinePath); return true; }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
     }
 
     public bool CanServe => IsAvailable && Volatile.Read(ref current) is { Policy.Isolated: false };
@@ -46,17 +82,28 @@ public sealed class TrafficAdmissionStore
     internal void Quarantine()
     {
         Volatile.Write(ref quarantined, 1);
+        if (OperatingSystem.IsLinux()) { OnVolume(dir => dir.Write(TrafficDirectory.Quarantine, [])); return; }
+        TrafficDirectory.VerifiedPortableRoot(settings.LkgDirectory);
         Directory.CreateDirectory(settings.LkgDirectory);
-        using var marker = new FileStream(quarantinePath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read);
-        marker.Flush(true);
+        try
+        {
+            using var marker = new FileStream(quarantinePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            marker.Flush(true);
+        }
+        catch (IOException) when (PortableMarkerExists()) { }
         LkgStore.SyncDirectory(settings.LkgDirectory);
     }
 
     private void ReleaseQuarantine()
     {
         if (Volatile.Read(ref quarantined) == 0 || Volatile.Read(ref stopped) != 0) return;
-        File.Delete(quarantinePath);
-        LkgStore.SyncDirectory(settings.LkgDirectory);
+        if (OperatingSystem.IsLinux()) OnVolume(dir => dir.ClearQuarantine());
+        else
+        {
+            TrafficDirectory.VerifiedPortableRoot(settings.LkgDirectory);
+            if (new FileInfo(quarantinePath).LinkTarget is not null) throw new IOException("Unexpected traffic marker link.");
+            File.Delete(quarantinePath); LkgStore.SyncDirectory(settings.LkgDirectory);
+        }
         Volatile.Write(ref quarantined, 0);
     }
 
@@ -94,6 +141,20 @@ public sealed class TrafficAdmissionStore
                 return;
             }
         }
+        if (OperatingSystem.IsLinux())
+        {
+            OnVolume(dir => {
+                dir.WritePolicy(stream => {
+                    ct.ThrowIfCancellationRequested();
+                    JsonSerializer.Serialize(stream, policy, CanonicalJson.Options);
+                    ct.ThrowIfCancellationRequested();
+                });
+            });
+            Volatile.Write(ref current, next);
+            ReleaseQuarantine();
+            return;
+        }
+        TrafficDirectory.VerifiedPortableRoot(settings.LkgDirectory);
         Directory.CreateDirectory(settings.LkgDirectory);
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
