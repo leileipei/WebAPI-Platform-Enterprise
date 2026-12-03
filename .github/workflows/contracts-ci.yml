@@ -50,3 +50,39 @@ jobs:
         env:
           WEBAPI_CONTRACT_SPLIT_POSTGRES: ${{ matrix.suite == 'integration' && '1' || '0' }}
         run: bash scripts/check-contracts.sh "$WEBAPI_CONTRACT_SUITE"
+
+  windows-gateway-stop:
+    name: windows-gateway-stop
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install the repository SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Verify native gateway stop and recovery
+        shell: pwsh
+        run: |
+          $class = 'WebApi.Gateway.Tests.TrafficAdmissionRuntimeTests'
+          $cases = @(
+            "$class.ExplicitStopSurvivesHostBootChangeAndIsDeliveredOnlyForItsRegisteredNode"
+            "$class.ARestoredSignedStopRequiresTheRecordedEnrollmentWithoutInferringTheVolumesLastOwner"
+          )
+          $filter = ($cases | ForEach-Object { "FullyQualifiedName=$_" }) -join '|'
+          $receiptDir = Join-Path $env:RUNNER_TEMP 'gateway-stop-results'
+          dotnet test tests/WebApi.Gateway.Tests/WebApi.Gateway.Tests.csproj --configuration Release -p:RestoreLockedMode=true --filter $filter --results-directory $receiptDir --logger 'trx;LogFileName=gateway-stop.trx'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$receipt = Get-Content -Raw (Join-Path $receiptDir 'gateway-stop.trx')
+          $rows = @($receipt.SelectNodes("//*[local-name()='UnitTestResult']"))
+          if ($rows.Count -ne $cases.Count) { throw "Expected $($cases.Count) cases, received $($rows.Count)." }
+          foreach ($caseName in $cases) {
+            $passedCases = @($rows | Where-Object { $_.GetAttribute('testName') -eq $caseName -and $_.GetAttribute('outcome') -eq 'Passed' })
+            if ($passedCases.Count -ne 1) { throw "Missing a passing result for $caseName." }
+          }
+          Write-Host "Verified Windows gateway stop run: $($rows.Count) passed, 0 skipped, $($rows.Count) total."
