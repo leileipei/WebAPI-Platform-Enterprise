@@ -106,3 +106,12 @@ fieldset.form-grid{border:0;padding:0;margin:0;min-width:0}.form-grid .checkline
 .editor-drawer.overlay{justify-content:flex-end;align-items:stretch;padding:0}
 .editor-drawer>.dialog{border-radius:0;width:min(38rem,100%);max-height:none;height:100%;overscroll-behavior:contain}
 .login-deployment{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:20px;color:var(--muted);font-size:12px}
+.catalog-heading,.catalog-heading .actions,.catalog-selection,.catalog-filter-actions,.catalog-directory .pagination{flex-wrap:wrap}
+.catalog-filters{flex-wrap:wrap;align-items:flex-end;gap:12px 16px}
+.catalog-filters label{display:grid;gap:5px;min-width:0;flex:1 1 10rem;color:#53647c;font-size:13px}
+.catalog-filters .catalog-search{flex:2 1 20rem}
+.catalog-filters input,.catalog-filters select{width:100%;max-width:none}
+.catalog-selection{align-items:center;padding:0 16px 16px}
+.catalog-paths{min-width:8rem;white-space:normal;overflow-wrap:anywhere}
+.catalog-paths code{display:block;line-height:1.6}
+.catalog-directory .pagination{gap:12px}

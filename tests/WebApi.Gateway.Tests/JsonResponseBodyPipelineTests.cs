@@ -4,7 +4,6 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -15,19 +14,27 @@ using WebApi.Gateway.Policies;
 using WebApi.Gateway.Tests.Support;
 using WebApi.Infrastructure.Persistence.Entities;
 using WebApi.Infrastructure.Policies;
+using Yarp.ReverseProxy.Transforms;
+using Yarp.ReverseProxy.Transforms.Builder;
 using Xunit;
 using static WebApi.Gateway.Tests.Support.RecordingTelemetrySink;
 namespace WebApi.Gateway.Tests;
 public sealed class JsonResponseBodyPipelineTests
 {
-    private sealed class CancellationWitness(TaskCompletionSource observed):IStartupFilter
+    private sealed class HeldRequestWitness(
+        TaskCompletionSource<TrafficExecutionContext> started,
+        TaskCompletionSource aborted) : ITransformProvider
     {
-        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next)=>app=>
+        public void ValidateRoute(TransformRouteValidationContext context) { }
+        public void ValidateCluster(TransformClusterValidationContext context) { }
+
+        public void Apply(TransformBuilderContext route) => route.AddRequestTransform(request =>
         {
-            app.Use(async(HttpContext context,RequestDelegate handler)=>
-            {using var registration=context.Request.Path=="/orders"?context.RequestAborted.Register(()=>observed.TrySetResult()):default;await handler(context);});
-            next(app);
-        };
+            var http = request.HttpContext;
+            if (http.Request.Path == "/orders" && TrafficExecutionContext.From(http) is { } execution && started.TrySetResult(execution))
+                http.Response.RegisterForDispose(http.RequestAborted.Register(() => aborted.TrySetResult()));
+            return ValueTask.CompletedTask;
+        });
     }
     internal static string Config(bool both=false,bool headers=false,int limit=1024,string? operations=null)
     {
@@ -133,18 +140,29 @@ public sealed class JsonResponseBodyPipelineTests
     public async Task JsonResponse_HeldReadPublishAndCancel_UsesFrozenGenerationAndReleases(bool cancel)
     {
         var started=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);var release=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);var serverAborted=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);var hold=1;var sink=new RecordingTelemetrySink();
-        await using var f=new GatewayFixture{ConfigureGateway=b=>{b.Configuration["GatewayPolicies:Transform:MaxConcurrentBodyTransforms"]="1";b.Services.AddSingleton<IStartupFilter>(new CancellationWitness(serverAborted));},ConfigureBackendA=a=>a.Use(async(HttpContext ctx,RequestDelegate next)=>
+        var requestExecution = new TaskCompletionSource<TrafficExecutionContext>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var f=new GatewayFixture{ConfigureGateway=b=>
+        {
+            b.Configuration["GatewayPolicies:Transform:MaxConcurrentBodyTransforms"]="1";
+            b.Services.AddSingleton<ITransformProvider>(new HeldRequestWitness(requestExecution, serverAborted));
+        },ConfigureBackendA=a=>a.Use(async(HttpContext ctx,RequestDelegate next)=>
         {
             if(Interlocked.Exchange(ref hold,0)==1){ctx.Response.ContentType="application/json";await ctx.Response.WriteAsync("{\"data\":{\"stock\":10},",ctx.RequestAborted);await ctx.Response.Body.FlushAsync(ctx.RequestAborted);started.TrySetResult();await release.Task.WaitAsync(ctx.RequestAborted);await ctx.Response.WriteAsync("\"debug\":\"old\"}",ctx.RequestAborted);}
             else await SendBody(ctx,"{\"data\":{\"stock\":10},\"debug\":\"old\"}"u8.ToArray());
         })};Telemetry(f,sink);await f.InitializeAsync();var policy=await TransformPipelineTests.BindAsync(f,Config());var original=await f.PublishAsync();await f.ApplyBothAsync(original);
-        using var abort=new CancellationTokenSource(TimeSpan.FromSeconds(20));using var message=new HttpRequestMessage(HttpMethod.Get,"/orders");message.Headers.Add("X-API-Key",f.Credential);var pending=f.Clients[0].SendAsync(message,abort.Token);await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var budget=f.Gateways[0].Services.GetRequiredService<BodyTransformBudget>();var entered=false;
-        for(var i=0;i<100;i++){if(budget.TryAcquire(out var free)){free!.Dispose();await Task.Delay(10);}else{entered=true;break;}}Assert.True(entered);
-        await using(var db=f.Control.Context()){var saved=await db.Set<Policy>().SingleAsync(p=>p.Id==policy.Id);saved.Config=Config().Replace("\"/result\"","\"/latest\"",StringComparison.Ordinal);saved.VersionNo++;await db.SaveChangesAsync();}
-        var current=await f.PublishAsync();await f.ApplyBothAsync(current);var store=f.Gateways[0].Services.GetRequiredService<RuntimeGenerationStore>();using(var old=store.Acquire(original.Envelope.DeploymentSequence))Assert.Equal(original.Envelope,old.Generation.Envelope);
+        using var abort=new CancellationTokenSource(TimeSpan.FromSeconds(20));using var message=new HttpRequestMessage(HttpMethod.Get,"/orders");message.Headers.Add("X-API-Key",f.Credential);var pending=f.Clients[0].SendAsync(message,abort.Token);
+        var budget=f.Gateways[0].Services.GetRequiredService<BodyTransformBudget>();
+        var store=f.Gateways[0].Services.GetRequiredService<RuntimeGenerationStore>();
         try
         {
+            await started.Task.WaitAsync(abort.Token);
+            var execution = await requestExecution.Task.WaitAsync(abort.Token);
+            // Observe this request without competing for its only transform slot.
+            while (execution.BodyLease is null && !pending.IsCompleted)
+                await Task.Delay(10, abort.Token);
+            Assert.NotNull(execution.BodyLease);
+            await using(var db=f.Control.Context()){var saved=await db.Set<Policy>().SingleAsync(p=>p.Id==policy.Id);saved.Config=Config().Replace("\"/result\"","\"/latest\"",StringComparison.Ordinal);saved.VersionNo++;await db.SaveChangesAsync();}
+            var current=await f.PublishAsync();await f.ApplyBothAsync(current);using(var old=store.Acquire(original.Envelope.DeploymentSequence))Assert.Equal(original.Envelope,old.Generation.Envelope);
             if(cancel){abort.Cancel();await Assert.ThrowsAnyAsync<OperationCanceledException>(async()=>await pending);await serverAborted.Task.WaitAsync(TimeSpan.FromSeconds(5));}
             else{release.TrySetResult();using var response=await pending;response.EnsureSuccessStatusCode();using var json=JsonDocument.Parse(await response.Content.ReadAsStringAsync());Assert.True(json.RootElement.TryGetProperty("result",out _));Assert.False(json.RootElement.TryGetProperty("latest",out _));Assert.Equal(original.Envelope.DeploymentSequence.ToString(),response.Headers.GetValues("X-WebApi-Deployment-Sequence").Single());}
         }

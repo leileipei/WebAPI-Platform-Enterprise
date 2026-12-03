@@ -9,9 +9,17 @@ const dist=process.env.WEBAPI_CONSOLE_DIST;
 const id=n=>'b7100000-0000-4000-8000-'+String(n).padStart(12,'0');
 const [org,project,env,other,api,version,cluster,routeId,release,owner]=Array.from({length:10},(_,i)=>id(i+1));
 const permissions=['api.read','api.version.read','api.version.write','api.schema.read','api.schema.write','route.read','route.write','metrics.read','policy.read','cluster.read','release.read'];
-const item={id:api,organizationId:org,projectId:project,code:'Z999',name:'冷库校正',lifecycleStatus:'Draft',workingRevision:1,
- ownerUserId:owner,ownerName:'仓储负责人',methods:['GET'],versions:['2.1'],tags:['inventory'],health:'Healthy'};
-const prior=Array.from({length:50},(_,i)=>({...item,id:id(100+i),name:'部件'+i,code:'A'+i}));
+const group={id:id(20),projectId:project,name:'仓储服务',parentId:null,sortOrder:1,revision:1};
+const emptyGroup={...group,id:id(21),name:'待接入服务'};
+const foreignGroup={...group,id:id(22),projectId:id(23),name:'外部项目服务'};
+const item={id:api,organizationId:org,projectId:project,groupId:group.id,code:'Z999',name:'冷库校正',lifecycleStatus:'Draft',workingRevision:1,
+ ownerUserId:owner,ownerName:'仓储负责人',methods:['GET'],paths:['/inventory','/inventory/stock-counts'],releaseState:'InReview',versions:['2.1'],tags:['inventory'],health:'Healthy'};
+const prior=Array.from({length:50},(_,i)=>({...item,id:id(100+i),name:'部件'+i,code:'A'+i,paths:['/inventory']}));
+Object.assign(prior[0],{releaseState:'Published',paths:['/warehouses/{warehouseId}/bins/{binId}/inventory/{stockKeepingUnit}/count','/inventory']});
+Object.assign(prior[1],{releaseState:'Deprecated',paths:[]});
+Object.assign(prior[2],{releaseState:null,paths:null});
+Object.assign(prior[3],{releaseState:'Draft'});
+delete prior[4].releaseState;
 const releases=[{id:release,releaseNo:'REL-123',status:'Succeeded',createdAt:'2026-11-01T00:00:00Z'}];
 const basicRoute={id:routeId,apiVersionId:version,environmentId:env,path:'/inventory',methods:['GET'],clusterId:cluster,routeName:'盘点',priority:350,timeoutMs:8500,enabled:true,revision:3,requireApiKey:true};
 let browser;
@@ -32,8 +40,9 @@ async function fixture(t,perms=permissions){
   if(path==='/auth/me')return reply({id:owner,displayName:'仓储负责人',...organizationPermissions(org,perms),scopes:[{scope:{organizationId:org},accessMode:'read_write'}]});
   if(path==='/scope-tree')return reply({organizations:[{id:org,name:'测试组织'}],projects:[{id:project,organizationId:org,name:'库存项目'}],environments:[{id:env,projectId:project,name:'开发环境'},{id:other,projectId:project,name:'目标环境'}]});
   if(path==='/auth/csrf')return reply({token:'test'});
-  if(path.endsWith('/api-groups'))return reply([]);
+  if(path.endsWith('/api-groups'))return reply([group,emptyGroup,foreignGroup]);
   if(path==='/projects/'+project+'/apis'){
+   if(url.searchParams.get('groupId')===emptyGroup.id)return reply(data([]));
    if(url.searchParams.has('q')||url.searchParams.has('method'))return reply(data([item]));
    const page=Number(url.searchParams.get('page')||1);return reply(data(page===1?prior:[item],51,page));
   }
@@ -63,6 +72,83 @@ test('directory searches beyond page one and exports authorized selections from 
  assert.ok(seen.some(r=>r.path.endsWith('/apis')&&r.query.q==='冷库校正'&&r.query.page==='1'));
  await page.getByLabel('方法',{exact:true}).selectOption('GET');await page.getByText('冷库校正',{exact:true}).waitFor();
  assert.ok(seen.some(r=>r.query.method==='GET'&&r.query.q==='冷库校正'&&r.query.environmentId===env));
+});
+test('project group and path filters persist through paging and export, and reset clears selections',async t=>{
+ const {page,seen}=await fixture(t);await page.goto('http://127.0.0.1/apis');
+ await page.getByRole('cell',{name:group.name,exact:true}).waitFor();
+ const groups=page.getByRole('combobox',{name:'分组',exact:true});
+ assert.equal(await groups.count(),1,'目录需要按项目分组名称筛选');
+ assert.deepEqual(await groups.locator('option').allTextContents(),['全部',group.name,emptyGroup.name]);
+ const load=(action,matches)=>Promise.all([page.waitForResponse(response=>{
+  const url=new URL(response.url());
+  return url.pathname==='/api/v1/projects/'+project+'/apis'&&matches(url.searchParams);
+ }),action()]);
+ await load(()=>groups.selectOption({label:group.name}),q=>q.get('groupId')===group.id&&q.get('page')==='1');
+ await load(()=>button(page,'下一页').click(),q=>q.get('groupId')===group.id&&q.get('page')==='2');
+ await page.getByRole('cell',{name:item.code,exact:true}).waitFor();
+ const search=page.getByRole('textbox',{name:'搜索 API'});
+ await load(()=>search.fill('/inventory/stock-counts'),q=>q.get('q')==='/inventory/stock-counts'&&q.get('groupId')===group.id&&q.get('page')==='1');
+ await load(()=>page.getByLabel('方法',{exact:true}).selectOption('GET'),q=>q.get('method')==='GET');
+ await page.getByRole('checkbox',{name:'选择 Z999',exact:true}).check();
+ const downloaded=page.waitForEvent('download');await button(page,'批量导出（1）').click();
+ const exported=JSON.parse(await readFile(await(await downloaded).path(),'utf8'));
+ assert.deepEqual(exported.map(row=>row.id),[api]);
+ const request=seen.find(r=>r.path==='/projects/'+project+'/apis/export');
+ assert.deepEqual(request.query,{directory:'true',environmentId:env,q:'/inventory/stock-counts',groupId:group.id,method:'GET'});
+ assert.deepEqual(request.body,{ids:[api]});
+ await load(()=>groups.selectOption({label:emptyGroup.name}),q=>q.get('groupId')===emptyGroup.id);
+ await page.getByText('共 0 条 · 每页 50 条',{exact:true}).waitFor();
+ assert.ok(await button(page,'批量导出（0）').isDisabled());
+ await load(()=>button(page,'重置筛选').click(),q=>!q.has('groupId')&&!q.has('q')&&!q.has('method')&&q.get('page')==='1');
+ await page.getByRole('checkbox',{name:'选择 A0',exact:true}).waitFor();
+ assert.deepEqual([await groups.inputValue(),await search.inputValue(),await page.getByLabel('方法',{exact:true}).inputValue()],['','','']);
+});
+test('directory displays all route paths and the independent release state for each API',async t=>{
+ const {page}=await fixture(t);await page.goto('http://127.0.0.1/apis');
+ await page.getByRole('checkbox',{name:'选择 A0',exact:true}).waitFor();
+ const table=page.getByRole('table').filter({has:page.getByRole('columnheader',{name:'API 名称',exact:true})});
+ const headers=await table.getByRole('columnheader').allTextContents();
+ for(const name of ['请求路径','发布状态','生命周期'])assert.ok(headers.includes(name),'目录缺少'+name+'列');
+ const cell=(code,header)=>table.getByRole('row').filter({has:page.getByRole('cell',{name:code,exact:true})}).getByRole('cell').nth(headers.indexOf(header));
+ for(const path of prior[0].paths)await cell('A0','请求路径').getByText(path,{exact:true}).waitFor();
+ assert.ok(await cell('A0','请求路径').evaluate(element=>element.scrollWidth<=element.clientWidth),'完整路径应在单元格内换行显示');
+ for(const [code,state] of [['A0','已发布'],['A1','已废弃'],['A2','—'],['A3','草稿'],['A4','—'],['A5','评审中']]){
+  assert.equal(await cell(code,'生命周期').innerText(),'Draft');
+  assert.equal(await cell(code,'发布状态').innerText(),state);
+ }
+ for(const code of ['A1','A2'])assert.equal(await cell(code,'请求路径').innerText(),'—');
+});
+test('directory search shows the entered path at 1440px and all filters fit a narrow viewport',async t=>{
+ const {page}=await fixture(t);await page.setViewportSize({width:1440,height:960});await page.goto('http://127.0.0.1/apis');
+ await page.getByRole('checkbox',{name:'选择 A0',exact:true}).waitFor();
+ const search=page.getByRole('textbox',{name:'搜索 API'});
+ await search.fill('/inventory/stock-counts');
+ const available=await search.evaluate(input=>{
+  const style=getComputedStyle(input),canvas=document.createElement('canvas').getContext('2d');
+  canvas.font=style.fontSize+' '+style.fontFamily;
+  return {visible:input.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight),required:canvas.measureText(input.value).width};
+ });
+ assert.ok(available.visible>=available.required,JSON.stringify(available));
+ await page.setViewportSize({width:390,height:844});
+ const controls=page.locator('main .filter-bar').locator('input, select, button');
+ const clipped=await controls.evaluateAll(elements=>elements.filter(element=>{
+  const box=element.getBoundingClientRect(),parent=element.closest('.card').getBoundingClientRect();
+  return box.width<40||box.left<parent.left||box.right>Math.min(innerWidth,parent.right);
+ }).map(element=>element.labels?.[0]?.innerText||element.ariaLabel||element.textContent));
+ assert.deepEqual(clipped,[],'窄屏筛选控件均需可见且可操作');
+ await button(page,'重置筛选').click();
+ await page.getByRole('checkbox',{name:'选择 A0',exact:true}).waitFor();
+});
+test('an API-only reader can use project groups without seeing environment route paths',async t=>{
+ const {page,seen}=await fixture(t,['api.read']);await page.goto('http://127.0.0.1/apis');
+ await page.getByRole('cell',{name:group.name,exact:true}).waitFor();
+ const groups=page.getByRole('combobox',{name:'分组',exact:true});
+ assert.ok(await groups.count(),'目录读者应能选择本项目分组');
+ await groups.selectOption(group.id);
+ await page.getByRole('checkbox',{name:'选择 A0',exact:true}).waitFor();
+ assert.ok(await page.getByLabel('方法',{exact:true}).isDisabled());
+ assert.equal(await page.getByText('/inventory',{exact:true}).count(),0);
+ assert.equal(seen.some(r=>r.path.endsWith('/routes')||r.path.endsWith('/releases')),false);
 });
 test('API overview uses the current environment and the saved parameter schema follows the selected type',async t=>{
  const {page,seen}=await fixture(t);await page.goto('http://127.0.0.1/apis/'+api);
