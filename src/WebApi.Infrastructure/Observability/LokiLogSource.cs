@@ -6,6 +6,8 @@ public sealed record SourceLogBatch(IReadOnlyList<SourceLog> Rows,bool Capped,lo
 public sealed class LokiLogSource(ObservationSourceClient client,ObservationSourceSettings settings)
 {
     public const int ProviderLimit=5000;
+    private const int ScanBatchSize = 256;
+    private sealed record ProviderBatch(List<SourceLog> Rows, int Count, int BeforeOldest, long? Oldest, bool Rejected);
     public PreparedLogFilter Prepare(LogFilter filter)
     {
         if(filter.PolicyDecision is not null&&!WebApi.Contracts.Policies.PolicyDecisionValues.Types.Any(t=>WebApi.Contracts.Policies.PolicyDecisionValues.Allowed(t,filter.PolicyDecision))||filter.Status is not null&&!Regex.IsMatch(filter.Status,"^(?:[1-5][0-9]{2}|[1-5]xx|ClientAborted)$",RegexOptions.CultureInvariant)||filter.MinDurationMs is <0||filter.MaxDurationMs is <0||filter.MinDurationMs is double a&&!double.IsFinite(a)||filter.MaxDurationMs is double b&&!double.IsFinite(b)||filter.MinDurationMs>filter.MaxDurationMs||filter.Keyword is {Length:>256}||filter.Keyword?.Any(char.IsControl)==true||filter.TraceId is not null&&(!Regex.IsMatch(filter.TraceId,"^[a-fA-F0-9]{32}$")||filter.TraceId.All(x=>x=='0')))throw Invalid();
@@ -14,22 +16,64 @@ public sealed class LokiLogSource(ObservationSourceClient client,ObservationSour
     }
     public async Task<SourceLogBatch> QueryAsync(TrustedObservationScope scope,TimeRange range,PreparedLogFilter filter,CursorBoundary? cursor,CancellationToken ct,Guid? logId=null)
     {
-        var end=cursor is null?Nano(range.End):Math.Min(Nano(range.End),checked(cursor.Nanoseconds+1));
-        using var document=await client.GetAsync(settings.LokiUrl,"loki/api/v1/query_range",new Dictionary<string,string>{{"query",Query(scope,filter,logId)},{"start",Nano(range.Start).ToString(CultureInfo.InvariantCulture)},{"end",end.ToString(CultureInfo.InvariantCulture)},{"limit",ProviderLimit.ToString(CultureInfo.InvariantCulture)},{"direction","backward"}},ct);
+        var pageSize = filter.Filter.Limit;
+        var limit = logId.HasValue ? 2 : Math.Max(ObservationCursorCodec.MaximumBoundaryIds, pageSize + (cursor?.BoundaryIds.Count ?? 0)) + 1;
+        var start = Nano(range.Start);
+        var end = cursor is null ? Nano(range.End) : Math.Min(Nano(range.End), checked(cursor.Nanoseconds + 1));
+        var query = Query(scope, filter, logId);
+        var remaining = ProviderLimit;
+        var rows = new Dictionary<Guid, SourceLog>();
+        var rejected = false;
+        while (true)
+        {
+            var batch = await ReadBatchAsync(scope, filter, cursor, logId, query, start, end, limit, ct);
+            rejected |= batch.Rejected;
+            foreach (var row in batch.Rows)
+                if (!rows.TryGetValue(row.Value.Id, out var previous) || row.Nanoseconds > previous.Nanoseconds)
+                    rows[row.Value.Id] = row;
+
+            var capped = batch.Count == limit;
+            // All ties at the page boundary must be known before ordering that timestamp by log ID.
+            if (!capped || limit == remaining ||
+                rows.Count > pageSize && rows.Values.Count(row => row.Nanoseconds > batch.Oldest) >= pageSize)
+            {
+                var ordered = rows.Values.OrderByDescending(row => row.Nanoseconds).ThenByDescending(row => row.Value.Id).ToArray();
+                return new(ordered, capped, batch.Oldest, rejected);
+            }
+            if (batch.BeforeOldest > 0 && batch.Oldest is long oldest && oldest >= start && oldest < end)
+            {
+                // Re-read the oldest nanosecond inclusively. Loki may have cut through a tie across streams.
+                remaining -= batch.BeforeOldest;
+                end = oldest + 1;
+                limit = Math.Min(remaining, ScanBatchSize);
+            }
+            else
+            {
+                // A single crowded timestamp needs a larger batch before the scan can advance.
+                limit = Math.Min(remaining, limit * 2);
+            }
+        }
+    }
+    private async Task<ProviderBatch> ReadBatchAsync(TrustedObservationScope scope, PreparedLogFilter filter, CursorBoundary? cursor,
+        Guid? logId, string query, long start, long end, int limit, CancellationToken ct)
+    {
+        using var document=await client.GetAsync(settings.LokiUrl,"loki/api/v1/query_range",new Dictionary<string,string>{{"query",query},{"start",start.ToString(CultureInfo.InvariantCulture)},{"end",end.ToString(CultureInfo.InvariantCulture)},{"limit",limit.ToString(CultureInfo.InvariantCulture)},{"direction","backward"}},ct);
         try{
             var root=document.RootElement;if(root.GetProperty("status").GetString()!="success"||root.GetProperty("data").GetProperty("resultType").GetString()!="streams")throw ObservationSourceSettings.Unavailable("logs");
-            var streams=root.GetProperty("data").GetProperty("result");var rows=new List<SourceLog>();var count=0;long? oldest=null;var rejected=false;
+            var streams=root.GetProperty("data").GetProperty("result");var rows=new List<SourceLog>();var count=0;long? oldest=null;var atOldest=0;var rejected=false;
             foreach(var stream in streams.EnumerateArray()){
                 var labels=stream.GetProperty("stream");var allowed=labels.TryGetProperty("service_name",out var service)&&service.GetString()=="webapi-gateway"&&labels.TryGetProperty("webapi_environment_id",out var env)&&Guid.TryParse(env.GetString(),out var environment)&&scope.EnvironmentIds.Contains(environment);
                 foreach(var row in stream.GetProperty("values").EnumerateArray()){
-                    if(++count>ProviderLimit)throw ObservationSourceSettings.Unavailable("logs");var ns=long.Parse(row[0].GetString()!,CultureInfo.InvariantCulture);oldest=oldest is null?ns:Math.Min(oldest.Value,ns);
-                    if(!allowed||ns<Nano(range.Start)||ns>=Nano(range.End)||row.GetArrayLength()<2){rejected=true;continue;}
+                    if(++count>limit)throw ObservationSourceSettings.Unavailable("logs");var ns=long.Parse(row[0].GetString()!,CultureInfo.InvariantCulture);
+                    if (oldest is null || ns < oldest) { oldest = ns; atOldest = 1; }
+                    else if (ns == oldest) atOldest++;
+                    if(!allowed||ns<start||ns>=end||row.GetArrayLength()<2){rejected=true;continue;}
                     var environmentId=Guid.Parse(labels.GetProperty("webapi_environment_id").GetString()!);var meta=row.GetArrayLength()>=3?row[2]:labels;var dto=Project(meta,ns,environmentId,scope,out var policyRejected);rejected|=policyRejected;if(dto is null){rejected=true;continue;}
                     if(logId is Guid id&&dto.Id!=id||!Matches(dto,meta,filter)||cursor is not null&&(ns>cursor.Nanoseconds||ns==cursor.Nanoseconds&&cursor.BoundaryIds.Contains(dto.Id)))continue;
                     rows.Add(new(ns,dto));
                 }
             }
-            return new(rows.GroupBy(x=>x.Value.Id).Select(x=>x.OrderByDescending(r=>r.Nanoseconds).First()).OrderByDescending(x=>x.Nanoseconds).ThenByDescending(x=>x.Value.Id).ToArray(),count==ProviderLimit,oldest,rejected);
+            return new(rows,count,count-atOldest,oldest,rejected);
         }catch(Exception e)when(e is JsonException or FormatException or OverflowException or ArgumentOutOfRangeException or InvalidOperationException or KeyNotFoundException){throw ObservationSourceSettings.Unavailable("logs");}
     }
     private static AccessLogDto? Project(JsonElement m,long ns,Guid environment,TrustedObservationScope scope,out bool policyRejected)

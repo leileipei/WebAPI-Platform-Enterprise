@@ -29,6 +29,55 @@ public sealed class ObservationLogsTests
     private static string Url(LogFixture f,int limit=2,string? cursor=null,Guid? environment=null)=>$"/api/v1/observability/logs?organizationId={f.Api.Organization.Id}&projectId={f.Api.Project.Id}&environmentId={environment??f.Api.Environment.Id}&start={Uri.EscapeDataString(f.Source.Start.ToString("O"))}&end={Uri.EscapeDataString(f.Source.End.ToString("O"))}&limit={limit}"+(cursor is null?"":"&cursor="+Uri.EscapeDataString(cursor));
     private static async Task<ObservationEnvelope<CursorPage<AccessLogDto>>> PageAsync(HttpClient client,string url){using var r=await client.GetAsync(url);r.EnsureSuccessStatusCode();return (await r.Content.ReadFromJsonAsync<ObservationEnvelope<CursorPage<AccessLogDto>>>())!;}
     [Fact]
+    public async Task DenseHourReturnsStablePagesWithinTheSourceResponseBudget()
+    {
+        await using var f = await FixtureAsync(rows: 0);
+        f.Source.Flattened = true;
+        f.Source.ExtraMetadata["resource_context"] = new string('x', 1200);
+        var start = f.Source.Start.ToUnixTimeMilliseconds() * 1_000_000;
+        for (var i = 0; i < 7200; i++)
+            f.Source.Rows.Add(new(new Guid(i + 1, 0, 0, new byte[8]),
+                start + 100_000_000 + i * 500_000_000L, "GET", "/orders", "logs-node"));
+
+        var first = await PageAsync(f.Api.Client, Url(f, 50));
+        Assert.True(first.Coverage.Complete);
+        Assert.NotNull(first.Data!.NextCursor);
+        var second = await PageAsync(f.Api.Client, Url(f, 50, first.Data.NextCursor));
+        Assert.True(second.Coverage.Complete);
+        Assert.NotNull(second.Data!.NextCursor);
+        Assert.Equal(f.Source.Rows.TakeLast(100).Reverse().Select(x => x.Id),
+            first.Data.Items.Concat(second.Data.Items).Select(x => x.Id));
+    }
+
+    [Fact]
+    public async Task FilteredPageIncludesOlderMatchesAfterLocalValidation()
+    {
+        await using var f = await FixtureAsync(4400, false);
+        f.Source.Flattened = true;
+        f.Source.ExtraMetadata["resource_context"] = new string('x', 1600);
+        for (var i = 0; i < 4200; i++)
+            f.Source.Rows[i] = f.Source.Rows[i] with { Path = i % 2 == 0 ? "/another" : "invalid" };
+        var page = await PageAsync(f.Api.Client, Url(f, 10) + "&keyword=orders");
+        Assert.Equal(f.Source.Rows.Skip(4200).Take(10).Select(x => x.Id), page.Data!.Items.Select(x => x.Id));
+        Assert.Equal("source_rows_rejected", page.Coverage.Reason);
+        Assert.False(page.Coverage.Truncated);
+        Assert.NotNull(page.Data.NextCursor);
+    }
+
+    [Fact]
+    public async Task SourceCapWithUnencodableFilteredBoundaryReturnsAPartialPage()
+    {
+        await using var f = await FixtureAsync(5001, false);
+        for (var i = 0; i < f.Source.Rows.Count; i++)
+            f.Source.Rows[i] = i < 70 ? f.Source.Rows[i] with { Nano = f.Source.Nano }
+                : f.Source.Rows[i] with { Path = "/another" };
+        var page = await PageAsync(f.Api.Client, Url(f, 100) + "&keyword=orders");
+        Assert.Equal(70, page.Data!.Items.Count);
+        Assert.True(page.Coverage.Truncated);
+        Assert.Equal("cursor_boundary_limit", page.Coverage.Reason);
+        Assert.Null(page.Data.NextCursor);
+    }
+    [Fact]
     public async Task SharedApplicationLogsRequireEnvironmentIdentityIncludingAtExportCompletion()
     {
         await using var s = await FixtureAsync(1);
