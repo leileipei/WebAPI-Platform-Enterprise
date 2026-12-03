@@ -5,13 +5,13 @@ import {synchronizeConsoleProxyTrust} from '../security/proxy-trust.mjs';
 import {notificationVolumes,notificationStateName,notificationBackupRequiredInputs,copyNotificationBackup,restoreNotificationBackup} from '../notifications/runtime-secrets.mjs';
 import {copyCacheBackup,restoreCacheBackup,cacheReceiptName} from '../gateway-policies/runtime-secrets.mjs';
 import{copySsoBackup,restoreSsoBackup,ssoConfigName}from'./sso-deployment.mjs';
-import fs from'node:fs/promises';import{constants}from'node:fs';import path from'node:path';import{createHash,randomBytes}from'node:crypto';import{initializeState,saveState,writePrivate,loadState,validateState,withRuntimeLock,safeFile,ownedDirectory}from'./state.mjs';import{docker,inspectResources,assertOwnership,restoreVolumeIdentity}from'./docker.mjs';
+import fs from'node:fs/promises';import{constants}from'node:fs';import path from'node:path';import{randomBytes}from'node:crypto';import{initializeState,saveState,writePrivate,loadState,validateState,withRuntimeLock,safeFile,ownedDirectory}from'./state.mjs';import{docker,inspectResources,assertOwnership,restoreVolumeIdentity}from'./docker.mjs';
 import{validateFixture}from'./fixture-guard.mjs';
 import{runtimeServices,loadRelease,waitForRuntime}from'./lifecycle.mjs';import{prepareContext}from'./context.mjs';
 import {prepareMigrationEvidenceVolume,markMigrationEvidenceVolumeReady} from './migration-evidence-volume.mjs';
 import {validateMigrationEvidenceArchive,hashMigrationEvidenceArchive} from './migration-evidence-archive.mjs';
 import {freezeMigrationEvidenceArchive,verifyFrozenMigrationEvidenceArchive} from './migration-evidence-freeze.mjs';
-import {restoreInputNames,requireRestoreSourceCoverage,readVerifiedRestoreInput,freezeRestoreInputs,verifyFrozenRestoreInputs,restoreInputSecretModes} from './restore-input-snapshot.mjs';
+import {hashBackupFile,restoreInputNames,requireRestoreSourceCoverage,readVerifiedRestoreInput,freezeRestoreInputs,verifyFrozenRestoreInputs,restoreInputSecretModes} from './restore-input-snapshot.mjs';
 import {readRestoreManifest,parseRestoreManifest} from './restore-manifest.mjs';
 import {createRestoreIntent,writeRestoreReference,writeRestoreCompletion} from './restore-intent.mjs';
 import {ensureDirectoryDurable,withRestoreTargetLock} from './restore-target-lock.mjs';
@@ -314,7 +314,37 @@ async function writeBackup(ctx,target){
  await ctx.compose('exec','-T','postgres','pg_dump','-U','webapi','-d','webapi','--format=custom','--file=/tmp/local-runtime.dump');const pg=(await inspectResources(ctx.state)).find(r=>r.Kind==='container'&&r.Config?.Labels?.['com.docker.compose.service']==='postgres');await docker(['cp',pg.Id+':/tmp/local-runtime.dump',path.join(target,'postgres.dump')]);await fs.chmod(path.join(target,'postgres.dump'),0o600);await ctx.compose('stop','postgres','redis');
  const args=['run','--rm','--user','0:0','--mount',`type=bind,src=${target},dst=/backup`];for(const name of volumes)args.push('--mount',`type=volume,src=${ctx.state.projectName}_${name},dst=/volumes/${name},readonly`);if(ctx.migrationEvidenceSupported)args.push('--mount',`type=bind,src=${path.join(ctx.directory,'artifacts',ctx.release.sourceRevision,'deploy/runtime/archive-migration-evidence.sh')},dst=/archive-evidence,readonly`);args.push(ctx.release.dependencyImages.sdk,'bash','-c','set -e; umask 077; for name in '+volumes.join(' ')+'; do if [ "$name" = migration-evidence ]; then bash /archive-evidence /volumes/$name /backup/$name.tar; else tar --numeric-owner -cf /backup/$name.tar -C /volumes/$name .; fi; done');await docker(args);
  const evidenceInspection=ctx.migrationEvidenceSupported?await inspectMigrationEvidenceArchive(path.join(target,'migration-evidence.tar'),ctx.release.imageId):null;
- await fs.cp(path.join(ctx.directory,'secrets'),path.join(target,'secrets'),{recursive:true});await fs.copyFile(path.join(ctx.directory,'release.json'),path.join(target,'release.json'));await writePrivate(path.join(target,'runtime.json'),ctx.state);await copySsoBackup(ctx.directory,target,ctx.state);await copyCacheBackup(ctx.directory,target,ctx.state);await copyLoginProtectionBackup(ctx.directory,target,ctx.state);const notificationHashes=await copyNotificationBackup(ctx.directory,target,ctx.state);const usageJournal=await writeUsageBackupInventory(target,volumes);const hashes={...notificationHashes,[usageJournal.path]:usageJournal.sha256};if(ctx.pipeline){await fs.copyFile(path.join(ctx.directory,'pipeline-runtime.json'),path.join(target,'pipeline-runtime.json'));await fs.chmod(path.join(target,'pipeline-runtime.json'),0o600);hashes['pipeline-runtime.json']=createHash('sha256').update(await fs.readFile(path.join(target,'pipeline-runtime.json'))).digest('hex');}if(ctx.delivery){await fs.copyFile(path.join(ctx.directory,'delivery-runtime.json'),path.join(target,'delivery-runtime.json'));await fs.chmod(path.join(target,'delivery-runtime.json'),0o600);hashes['delivery-runtime.json']=createHash('sha256').update(await fs.readFile(path.join(target,'delivery-runtime.json'))).digest('hex');}for(const file of ['postgres.dump',...volumes.map(n=>n+'.tar'),'runtime.json','release.json']){await fs.chmod(path.join(target,file),0o600);hashes[file]=file==='migration-evidence.tar'?evidenceInspection.sha256:createHash('sha256').update(await fs.readFile(path.join(target,file))).digest('hex');}for(const file of await fs.readdir(path.join(target,'secrets')))hashes['secrets/'+file]=createHash('sha256').update(await fs.readFile(path.join(target,'secrets',file))).digest('hex');for(const file of [ssoConfigName,cacheReceiptName,loginProtectionReceiptName,...['local-demo-api-approver.password','local-demo-security-reviewer.password','consumer-api-key'].map(n=>'demo/'+n)]){try{hashes[file]=createHash('sha256').update(await fs.readFile(path.join(target,file))).digest('hex');}catch(e){if(e.code!=='ENOENT')throw e;}}await writePrivate(path.join(target,'backup-manifest.json'),{schemaVersion:1,sourceRevision:ctx.release.sourceRevision,files:hashes,usageJournal,...(evidenceInspection?{migrationEvidence:evidenceInspection}:{}),...(ctx.delivery?{delivery:ctx.delivery}:{}),...(ctx.pipeline?{pipeline:ctx.pipeline}:{})});return hashes;});
+ await fs.cp(path.join(ctx.directory,'secrets'),path.join(target,'secrets'),{recursive:true});
+ await fs.copyFile(path.join(ctx.directory,'release.json'),path.join(target,'release.json'));
+ await writePrivate(path.join(target,'runtime.json'),ctx.state);
+ await copySsoBackup(ctx.directory,target,ctx.state);
+ await copyCacheBackup(ctx.directory,target,ctx.state);
+ await copyLoginProtectionBackup(ctx.directory,target,ctx.state);
+ const notificationHashes=await copyNotificationBackup(ctx.directory,target,ctx.state);
+ const usageJournal=await writeUsageBackupInventory(target,volumes);
+ const hashes={...notificationHashes,[usageJournal.path]:usageJournal.sha256};
+ for(const [enabled,name] of [[ctx.pipeline,'pipeline-runtime.json'],[ctx.delivery,'delivery-runtime.json']]){
+  if(!enabled)continue;
+  const file=path.join(target,name);
+  await fs.copyFile(path.join(ctx.directory,name),file);
+  await fs.chmod(file,0o600);
+  hashes[name]=await hashBackupFile(file);
+ }
+ for(const name of ['postgres.dump',...volumes.map(volume=>volume+'.tar'),'runtime.json','release.json']){
+  const file=path.join(target,name);
+  await fs.chmod(file,0o600);
+  hashes[name]=name==='migration-evidence.tar'?evidenceInspection.sha256:await hashBackupFile(file);
+ }
+ for(const name of await fs.readdir(path.join(target,'secrets'))){
+  hashes['secrets/'+name]=await hashBackupFile(path.join(target,'secrets',name));
+ }
+ for(const name of [ssoConfigName,cacheReceiptName,loginProtectionReceiptName,...['local-demo-api-approver.password','local-demo-security-reviewer.password','consumer-api-key'].map(n=>'demo/'+n)]){
+  try{hashes[name]=await hashBackupFile(path.join(target,name));}
+  catch(error){if(error.code!=='ENOENT')throw error;}
+ }
+ await writePrivate(path.join(target,'backup-manifest.json'),{schemaVersion:1,sourceRevision:ctx.release.sourceRevision,files:hashes,usageJournal,...(evidenceInspection?{migrationEvidence:evidenceInspection}:{}),...(ctx.delivery?{delivery:ctx.delivery}:{}),...(ctx.pipeline?{pipeline:ctx.pipeline}:{})});
+ return hashes;
+ });
 }
 export async function restoreColdBackup({target,projectName,directory,ports,notificationPorts,contextFactory,capabilityResolver=resolveRestoreReleaseCapabilities,restoreBudget,storageVerifier}){
  validateFixture(projectName,directory);target=normalizedRestoreTarget(target);

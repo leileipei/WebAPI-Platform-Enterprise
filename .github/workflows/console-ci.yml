@@ -65,6 +65,7 @@ jobs:
           tests/runtime/acceptance-credentials.test.mjs
           tests/runtime/installation-admin.test.mjs
           tests/runtime/local-runtime-cli.test.mjs
+          tests/runtime/gateway-stop-handoff.test.mjs
           tests/runtime/comparison-runner.test.mjs
           tests/runtime/comparison-cleanup.test.mjs
           tests/runtime/comparison-scenario.test.mjs

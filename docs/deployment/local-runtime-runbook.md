@@ -30,6 +30,31 @@
 
 配置失败可以留下待核对提案和部分实际应用状态，不能宣称自动回滚。恢复/迁移标记及 owner 不一致时保留现场；不要通过删除标记、改写状态或更换目录接管资源。
 
+## 传统网关第一次升级的停机交接
+
+新网关正常退出时会向控制面提交当前实例的停机回执，节点事件记录来源 `gateway-process`。传统网关如 `d337b4b` 没有这个上报能力。计划升级时，先部署带交接命令的控制面、RuntimeTool 和配套维护脚本，保留旧网关原容器运行。每个网关须独占自己的本地 LKG 卷，且凭据使用日志的检查点持续写入。分别使用各节点的 `lkg-a`、`lkg-b`，保持原卷和节点凭据的私有权限。
+
+1. 在上游入口摘除目标节点，等待已接收的业务请求完成。从控制台节点详情取得已登记的节点 ID，在原 Docker 主机运行以下命令。工具从原网关正在更新的检查点读取实例 ID，并向控制面核实这个实例当前属于该节点。保存返回的 `handoffId` 和完整 `containerId`。
+
+   ```bash
+   ./scripts/local-runtime.sh prepare-gateway-stop --directory "$RUNTIME_DIR" --service gateway-a --node-id "$NODE_ID"
+   ```
+
+2. 停止返回的确切容器，保留已退出容器供核对。使用相同运行目录、节点服务和交接编号提交证明。
+
+   ```bash
+   docker stop "$CONTAINER_ID"
+   ./scripts/local-runtime.sh confirm-gateway-stop --directory "$RUNTIME_DIR" --service gateway-a --handoff-id "$HANDOFF_ID"
+   ```
+
+   工具核对 Docker 引擎、Linux 启动标识、容器及其启动代次、私有卷和退出时间。确认后，命令返回 `reported: true`、原实例 ID、来源 `managed-compose` 和 `evidenceSha256`。可用 `gateway-stop-handoffs/<handoffId>/stopped.json` 文件的 SHA-256 对照控制面的 `traffic.instance.stopped` 节点事件。保留该目录内的 `prepared.json`、`stopped.json` 和 `delivered.json`，随后才移除旧容器。
+
+3. 控制面暂时不可用时，工具先在原主机写入经过校验的 `stopped.json`。恢复后以同一命令重交。若需迁移管理宿主，应按原安装的私有资料迁移流程保留原 owner、项目、节点登记凭据和两份签名文件。若原主机已重启、容器已移除且没有经过核验的停机证明，或检查点无法证明原实例，控制面继续保留待确认状态。
+
+标准冷恢复会创建新的安装 owner 和 Compose 项目。需要让传统网关的停机记录随冷备恢复时，先在原安装完成交接，核对控制面节点事件的实例 ID 与文件摘要，再制作数据库备份。宿主上的 `gateway-stop-handoffs` 签名文件属于原安装；恢复到新安装后，以备份内已持久化的节点事件为准。
+
+旧版按原快照和它支持的凭证协议处理请求。降级前必须先在上游入口摘流，恢复接流前验证应用停用及节点隔离的实际效果。日常 CI 在隔离项目中验证交接逻辑。
+
 ## 冷备份的实际范围和服务状态
 
 当前[备份实现](../../scripts/runtime/acceptance-backup.mjs)依据实际 context 计算范围，不是永远只有七个卷。基础业务库、两份 LKG、会话密钥和观测存储之外，通知、交付、流水线、报告、缓存秘密及迁移证据等可能带来额外卷、回执和配置。

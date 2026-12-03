@@ -1,3 +1,4 @@
+using WebApi.Gateway.Storage;
 using System.Diagnostics;
 using System.Globalization;
 using WebApi.Contracts.Policies;
@@ -22,7 +23,7 @@ public sealed class ApiKeyMiddleware(RequestDelegate next, IGovernanceAdmissionS
     private static readonly Rejection SecurityUnavailable = new(StatusCodes.Status503ServiceUnavailable, "security_state_unavailable");
 
     public async Task InvokeAsync(HttpContext ctx, RuntimeGenerationStore store, JwtTokenVerifier verifier,
-        ICredentialUsageRecorder usage, CredentialUsageAccumulator accumulator, TimeProvider clock)
+        ICredentialUsageRecorder usage, CredentialUsageAccumulator accumulator, TimeProvider clock, TrafficAdmissionStore traffic)
     {
         var execution = TrafficExecutionContext.From(ctx) ?? throw new InvalidOperationException("Routing policy context unavailable.");
         var generation = execution.Generation;
@@ -138,7 +139,7 @@ public sealed class ApiKeyMiddleware(RequestDelegate next, IGovernanceAdmissionS
                 if (authPolicy is null || !indexes.JwtApplications.TryGetValue((authPolicy.Id, claims.ApplicationClaimValue), out var applicationId))
                     return InvalidJwt;
                 indexes.Applications.TryGetValue(applicationId, out app);
-                if (app?.Status != "Active") return ApiNotGranted;
+                if (app?.Status != "Active" || !traffic.AllowsApplication(app.Id)) return ApiNotGranted;
             }
             else if (mode == AuthenticationMode.ApiKey)
             {
@@ -149,7 +150,7 @@ public sealed class ApiKeyMiddleware(RequestDelegate next, IGovernanceAdmissionS
                     app = credential.Application;
                     key = credential.Credential;
                 }
-                if (app?.Status != "Active" || key?.Status != "Active" || !WithinWindow(now, key.ValidFrom, key.ExpiresAt) || !ApiKeySecret.Verify(key.Hash, parts[1]))
+                if (app?.Status != "Active" || !traffic.AllowsApplication(app.Id) || key?.Status != "Active" || !WithinWindow(now, key.ValidFrom, key.ExpiresAt) || !ApiKeySecret.Verify(key.Hash, parts[1]))
                     return InvalidApiKey;
                 usedCredential = key;
             }

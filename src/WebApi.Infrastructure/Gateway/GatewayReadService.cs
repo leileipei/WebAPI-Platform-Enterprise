@@ -26,7 +26,11 @@ public sealed class GatewayReadService(WebApiDbContext db,AuthorizationService a
     }
     private static string Tag(GatewayNode n)=>$"\"{n.InstanceId}:{n.Enabled}\"";
     private static GatewayNodeDto Dto(GatewayNode n,EnvironmentRecord env)=>Dto(n,env.DesiredConfigVersion,env.DeploymentSequence);
-    private static GatewayNodeDto Dto(GatewayNode n,long? desiredVersion,long deploymentSequence)=>new(n.Id,n.EnvironmentId,n.NodeName,n.InstanceId,n.AppVersion,n.Enabled,n.Status,n.LastHeartbeatAt is null||n.LastHeartbeatAt<DateTimeOffset.UtcNow.AddSeconds(-120),n.CurrentConfigVersion,n.CurrentDeploymentSequence,n.TargetConfigVersion,n.LastHeartbeatAt,Tag(n),desiredVersion,deploymentSequence,SnapshotSchemaCapabilities.Read(n),NodeDiagnosticReport.Read(n));
+    private static GatewayNodeDto Dto(GatewayNode n,long? desiredVersion,long deploymentSequence)
+    {
+        var traffic = NodeTrafficState.Read(n);
+        return new GatewayNodeDto(n.Id,n.EnvironmentId,n.NodeName,n.InstanceId,n.AppVersion,n.Enabled,n.Status,n.LastHeartbeatAt is null||n.LastHeartbeatAt<DateTimeOffset.UtcNow.AddSeconds(-120),n.CurrentConfigVersion,n.CurrentDeploymentSequence,n.TargetConfigVersion,n.LastHeartbeatAt,Tag(n),desiredVersion,deploymentSequence,SnapshotSchemaCapabilities.Read(n),NodeDiagnosticReport.Read(n), traffic.Isolated, traffic.Confirmed(n), traffic.Tag(n), traffic.RetiringInstances?.Length ?? 0);
+    }
     public async Task<PageResult<GatewayNodeDto>> NodesAsync(Guid env,ActorContext actor,int page=1,int size=50,CancellationToken ct=default)
     {
         await RequireReadScopeAsync(env,"gateway.read",actor,ct);page=Math.Clamp(page,1,1000000);size=Math.Clamp(size,1,100);
@@ -81,6 +85,43 @@ public sealed class GatewayReadService(WebApiDbContext db,AuthorizationService a
         var result=rows.Select(v=>{latest.TryGetValue(v.VersionNo,out var release);return new SnapshotInfo(v.VersionNo,v.SnapshotHash!,v.SizeBytes??throw new InvalidOperationException("Sequence contains no elements"),v.CreatedAt,v.Status,release?.Id,release?.DeploymentSequence,release?.Status);}).ToArray();
         return new(result,total,page,size);
     }
+    public async Task<GatewayNodeDto> SetTrafficIsolationAsync(Guid id, bool isolated, string? etag, ActorContext actor, CancellationToken ct)
+    {
+        var original = await db.Set<GatewayNode>().AsNoTracking().SingleOrDefaultAsync(n => n.Id == id, ct) ?? throw ScopeResolver.Missing();
+        var scope = await scopes.EnvironmentAsync(original.EnvironmentId, ct);
+        var requested = await commands.ExecuteAsync(actor, scope, "gateway.traffic.isolation", async (_, token) =>
+        {
+            await auth.RequireAsync(actor, "gateway.operate", new("node", id, scope), token);
+            await db.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM environments WHERE id={original.EnvironmentId} FOR UPDATE", token);
+            var node = await db.Set<GatewayNode>().SingleAsync(n => n.Id == id, token);
+            var state = NodeTrafficState.Read(node);
+            if (state.Tag(node) != etag) throw new ApiException(412, "stale_revision", "节点实例或流量策略已更新，请刷新。");
+            if (!node.Enabled) throw new ApiException(409, "node_identity_disabled", "请先恢复节点身份以接收流量策略。");
+            if (state.Isolated != isolated)
+            {
+                state = state with { Isolated = isolated, Revision = checked(state.Revision + 1) };
+                state.Write(node);
+                db.Add(new GatewayNodeEvent {
+                    GatewayNodeId = id, EventType = isolated ? "traffic.isolate" : "traffic.restore",
+                    Message = isolated ? "请求摘除节点流量" : "请求恢复节点流量",
+                    Detail = System.Text.Json.JsonSerializer.Serialize(new { instanceId = node.InstanceId, revision = state.Revision })
+                });
+            }
+            return (node.InstanceId, state.Revision);
+        }, ct);
+        var latest = await NodeTrafficAdmission.WaitForConfirmationAsync(
+            () => db.Set<GatewayNode>().AsNoTracking().SingleAsync(n => n.Id == id, ct),
+            node =>
+            {
+                var state = NodeTrafficState.Read(node);
+                return node.InstanceId == requested.InstanceId && state.Revision == requested.Revision && !state.Confirmed(node);
+            }, ct);
+        if (latest.InstanceId != requested.InstanceId || NodeTrafficState.Read(latest).Isolated != isolated)
+            throw new ApiException(409, "node_traffic_changed", "节点实例或摘流状态已变化，请刷新。");
+        var env = await db.Set<EnvironmentRecord>().AsNoTracking().SingleAsync(e => e.Id == latest.EnvironmentId, ct);
+        return Dto(latest, env);
+    }
+
     public async Task<GatewayNodeDto> SetEnabledAsync(Guid id,bool enabled,string? etag,ActorContext actor,CancellationToken ct=default)
     {
         var original=await db.Set<GatewayNode>().AsNoTracking().SingleOrDefaultAsync(n=>n.Id==id,ct)??throw ScopeResolver.Missing();var scope=await scopes.EnvironmentAsync(original.EnvironmentId,ct);

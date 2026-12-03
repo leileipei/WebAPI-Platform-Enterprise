@@ -1,3 +1,5 @@
+using System.Data;
+using WebApi.Infrastructure.Gateway;
 using WebApi.Infrastructure.CredentialUsage;
 using WebApi.Infrastructure.CredentialSecurity;
 using Microsoft.EntityFrameworkCore;
@@ -32,17 +34,81 @@ public sealed partial class ApplicationService(WebApiDbContext db,AuthorizationS
     }
     public async Task<ApplicationDetailDto> DetailAsync(Guid id,ActorContext actor,CancellationToken ct=default)
     {
+        await using var transaction = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct) : null;
         var scope=await scopes.ApplicationAsync(id,ct);if(!await auth.CanAsync(actor,"app.read",new("application",id,scope),ct)) throw ScopeResolver.Missing();var app=await db.Set<ApplicationRecord>().AsNoTracking().SingleAsync(a=>a.Id==id,ct);
         var credentialEntities=await db.Set<ApplicationCredential>().AsNoTracking().Where(c=>c.ApplicationId==id).ToArrayAsync(ct);var lastUsed=usage is null?new Dictionary<Guid,DateTimeOffset?>():await usage.VisibleLastUsedAsync(id,credentialEntities.Select(c=>c.Id).ToArray(),actor,ct);var credentials=credentialEntities.Select(c=>Dto(c,lastUsed.GetValueOrDefault(c.Id))).ToArray();
         var (permissions, runtime) = await ReadVisiblePermissionsAsync(id, actor, ct);
-        return new(Dto(app), credentials, permissions, runtime);
+        var application = Dto(app);
+        var activation = await ApplicationTrafficProjection.ReadStatusAsync(db, application, false, ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
+        return new(application with { Activation = activation }, credentials, permissions, runtime);
     }
     public async Task<CommandResult<ApplicationDto>> CreateAsync(SaveApplicationRequest request,ActorContext actor,CancellationToken ct=default)
-    {var scope=await InputScopeAsync(request,ct);return await commands.ExecuteAsync(actor,scope,"app.create",async(_,token)=>{await auth.RequireAsync(actor,"app.write",new("scope",request.ProjectId??request.OrganizationId,scope),token);Validate(request);var app=new ApplicationRecord {OrganizationId=request.OrganizationId,ProjectId=request.ProjectId,Code=request.Code,Name=request.Name,Owner=request.Owner,Status=request.Status};db.Add(app);return new CommandResult<ApplicationDto>(Dto(app),RevisionTag.Format(app.Revision));},ct);}
+    {
+        var scope = await InputScopeAsync(request, ct);
+        var result = await commands.ExecuteAsync(actor, scope, "app.create", async (_, token) =>
+        {
+            await auth.RequireAsync(actor, "app.write", new("scope", request.ProjectId ?? request.OrganizationId, scope), token);
+            Validate(request);
+            var app = new ApplicationRecord { OrganizationId = request.OrganizationId, ProjectId = request.ProjectId,
+                Code = request.Code, Name = request.Name, Owner = request.Owner, Status = request.Status };
+            db.Add(app);
+            if (app.Status == "Disabled") await ApplicationTrafficProjection.InvalidateAsync(db, app, token);
+            return new CommandResult<ApplicationDto>(Dto(app), RevisionTag.Format(app.Revision));
+        }, ct);
+        return request.Status == "Disabled" ? await ConfirmAsync(result, true, ct) : result;
+    }
     public async Task<CommandResult<ApplicationDto>> SaveAsync(Guid id,SaveApplicationRequest request,string? tag,ActorContext actor,CancellationToken ct=default)
-    {var scope=await scopes.ApplicationAsync(id,ct);return await commands.ExecuteAsync(actor,scope,"app.update",async(_,token)=>{await auth.RequireAsync(actor,"app.write",new("application",id,scope),token);var a=await db.Set<ApplicationRecord>().SingleAsync(a=>a.Id==id,token);RevisionTag.Require(tag,a.Revision);if(a.OrganizationId!=request.OrganizationId||a.ProjectId!=request.ProjectId) throw new ApiException(422,"application_scope_immutable","应用不能直接移动到其他组织或项目。");Validate(request);a.Code=request.Code;a.Name=request.Name;a.Owner=request.Owner;a.Status=request.Status;a.Revision++;a.UpdatedAt=DateTimeOffset.UtcNow;return new CommandResult<ApplicationDto>(Dto(a),RevisionTag.Format(a.Revision));},ct);}
+    {
+        var scope = await scopes.ApplicationAsync(id, ct);
+        var statusChanged = false;
+        var result = await commands.ExecuteAsync(actor, scope, "app.update", async (_, token) =>
+        {
+            await auth.RequireAsync(actor, "app.write", new("application", id, scope), token);
+            var app = await db.Set<ApplicationRecord>().SingleAsync(a => a.Id == id, token);
+            RevisionTag.Require(tag, app.Revision);
+            if (app.OrganizationId != request.OrganizationId || app.ProjectId != request.ProjectId)
+                throw new ApiException(422, "application_scope_immutable", "应用不能直接移动到其他组织或项目。");
+            Validate(request);
+            statusChanged = app.Status != request.Status;
+            if (statusChanged) await ApplicationTrafficProjection.InvalidateAsync(db, app, token);
+            app.Code = request.Code;
+            app.Name = request.Name;
+            app.Owner = request.Owner;
+            app.Status = request.Status;
+            app.Revision++;
+            app.UpdatedAt = DateTimeOffset.UtcNow;
+            return new CommandResult<ApplicationDto>(Dto(app), RevisionTag.Format(app.Revision));
+        }, ct);
+        return await ConfirmAsync(result, statusChanged, ct);
+    }
+
+    private async Task<CommandResult<ApplicationDto>> ConfirmAsync(CommandResult<ApplicationDto> result,
+        bool statusChanged, CancellationToken ct)
+    {
+        var activation = await NodeTrafficAdmission.WaitForConfirmationAsync(
+            () => ApplicationTrafficProjection.ReadStatusAsync(db, result.Value, statusChanged, ct),
+            status => status == "GatewayPending", ct);
+        return result with { Value = result.Value with { Activation = activation } };
+    }
     public async Task DeleteAsync(Guid id,string? tag,ActorContext actor,CancellationToken ct=default)
-    {var scope=await scopes.ApplicationAsync(id,ct);await commands.ExecuteAsync(actor,scope,"app.delete",async(_,token)=>{await auth.RequireAsync(actor,"app.write",new("application",id,scope),token);var a=await db.Set<ApplicationRecord>().SingleAsync(a=>a.Id==id,token);RevisionTag.Require(tag,a.Revision);await mappings.RequireNotReferencedAsync(id,token);if(await db.Set<ApplicationCredential>().AnyAsync(c=>c.ApplicationId==id,token)||await db.Set<ApplicationApiPermission>().AnyAsync(p=>p.ApplicationId==id,token)) throw new ApiException(409,"application_in_use","应用存在凭证或授权，请先停用。");db.Remove(a);return true;},ct);}
+    {
+        var scope = await scopes.ApplicationAsync(id, ct);
+        await commands.ExecuteAsync(actor, scope, "app.delete", async (_, token) =>
+        {
+            await auth.RequireAsync(actor, "app.write", new("application", id, scope), token);
+            var app = await db.Set<ApplicationRecord>().SingleAsync(a => a.Id == id, token);
+            RevisionTag.Require(tag, app.Revision);
+            await mappings.RequireNotReferencedAsync(id, token);
+            if (await db.Set<ApplicationCredential>().AnyAsync(c => c.ApplicationId == id, token) ||
+                await db.Set<ApplicationApiPermission>().AnyAsync(p => p.ApplicationId == id, token))
+                throw new ApiException(409, "application_in_use", "应用存在凭证或授权，请先停用。");
+            if (app.Status == "Disabled") await ApplicationTrafficProjection.InvalidateAsync(db, app, token, deleted: true);
+            db.Remove(app);
+            return true;
+        }, ct);
+    }
     internal static void ValidateWindow(DateTimeOffset from,DateTimeOffset? expires) {if(from==DateTimeOffset.MinValue||expires<=from) throw new ApiException(422,"invalid_validity_window","有效期结束必须晚于开始时间。");}
     public async Task<CredentialDto> CredentialAsync(Guid id,ActorContext actor,CancellationToken ct=default)
     {var c=await db.Set<ApplicationCredential>().AsNoTracking().SingleOrDefaultAsync(c=>c.Id==id,ct)??throw ScopeResolver.Missing();var scope=await scopes.ApplicationAsync(c.ApplicationId,ct);if(!await auth.CanAsync(actor,"app.read",new("credential",id,scope),ct)) throw ScopeResolver.Missing();var last=usage is null?null:(await usage.VisibleLastUsedAsync(c.ApplicationId,[c.Id],actor,ct)).GetValueOrDefault(c.Id);return Dto(c,last);}

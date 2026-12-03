@@ -4,11 +4,27 @@ import {execFile} from "node:child_process";
 import {promisify} from "node:util";
 import {createHash} from "node:crypto";
 import {hashHarnessFiles} from "./sources.mjs";
-import {validateOwner} from "./owner.mjs";
+import {gatewayNames,validateOwner} from "./owner.mjs";
+import {resourceId} from "./management.mjs";
 import {quotas} from "./environment.mjs";
 const exec=promisify(execFile);
 const sdk='mcr.microsoft.com/dotnet/sdk@sha256:e70cdb7f80b0348f5cb85f19a8f670fca061f033d57eed12fa003d58b0e06317';
 export async function privateJson(file,value){await fs.writeFile(file,JSON.stringify(value,null,2)+'\n',{mode:0o600});await fs.chmod(file,0o600);}
+export async function writeGatewayHostConfigs(directory,seed,common,controlPlane) {
+  const environment=resourceId(seed,'environment',1);
+  const enrollments={};
+  for(const [index,name] of gatewayNames.entries()){
+    const secret='/private/'+name+'-secret';
+    enrollments[`Nodes:Enrollments:${index}:EnvironmentId`]=environment;
+    enrollments[`Nodes:Enrollments:${index}:NodeName`]=name;
+    enrollments[`Nodes:Enrollments:${index}:SecretFile`]=secret;
+    await privateJson(path.join(directory,'host-'+name+'.json'),{...common,'Gateway:EnvironmentId':environment,
+      'Gateway:NodeName':name,'Gateway:SecretFile':secret,'Gateway:LkgDirectory':'/private/lkg-'+name,
+      'Gateway:ControlPlaneUrl':'http://controlplane:8080','Gateway:AutomaticUpdates':'false'});
+  }
+  await privateJson(path.join(directory,'host-controlplane.json'),{...common,...controlPlane,...enrollments});
+  return environment;
+}
 export async function evidence(file,value){await fs.writeFile(file,JSON.stringify(value,null,2)+'\n');}
 export async function command(name,args,options={}){return exec(name,args,{maxBuffer:16*1024*1024,...options});}
 export async function docker(args,options={}){return command('docker',args,options);}
@@ -93,8 +109,8 @@ export async function activateGatewayFixture({manifest,output,url,node,token,pro
   if(response.ok)return;
   const body=await response.text();await privateJson(path.join(manifest.directory,'activation-response-'+node+'-'+sequence+'.json'),{status:response.status,body});
   let value;try{value=JSON.parse(body);}catch{}
-  const stages=['request-parse','file-check','file-read','snapshot-parse','activate'];
-  const types=['JsonException','IOException','FileNotFoundException','DirectoryNotFoundException','InvalidDataException','ApiException','ArgumentException','ArgumentNullException','ArgumentOutOfRangeException','PathTooLongException'];
+  const stages=['request-parse','file-check','file-read','snapshot-parse','node-admission','activate'];
+  const types=['JsonException','IOException','FileNotFoundException','DirectoryNotFoundException','InvalidDataException','ApiException','ArgumentException','ArgumentNullException','ArgumentOutOfRangeException','PathTooLongException','HttpRequestException','OperationCanceledException','TaskCanceledException'];
   const selected={owner:manifest.owner,node,profile,sequence,status:response.status,stage:stages.includes(value?.stage)?value.stage:null,errorType:types.includes(value?.errorType)?value.errorType:null,diagnosticRetained:value?.diagnosticRetained===true};
   await evidence(path.join(output,'gateway-activation-failure.json'),selected);
   throw Error('Real gateway activation failed: '+response.status+(selected.stage?' at '+selected.stage:''));

@@ -4,6 +4,7 @@ import {randomUUID,randomBytes} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 const exec=promisify(execFile);
+export const gatewayNames=['gateway-a','gateway-b'];
 export function validateOwner(manifest,labels){
   return /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(manifest?.owner??'')&&
     manifest.project===`webapi-performance-${manifest.owner}`&&
@@ -13,7 +14,7 @@ export async function createOwner(root){
   const owner=randomUUID(),project=`webapi-performance-${owner}`;
   const directory=path.join(await fs.realpath(root),project);
   await fs.mkdir(directory,{recursive:true,mode:0o700});await fs.chmod(directory,0o700);
-  for(const name of ['postgres-password','login-hmac','probe-token','admin-password','gateway-secret'])
+  for(const name of ['postgres-password','login-hmac','probe-token','admin-password',...gatewayNames.map(node=>node+'-secret')])
     await fs.writeFile(path.join(directory,name),randomBytes(32).toString(name==='login-hmac'?'base64':'base64url'),{mode:0o600,flag:'wx'});
   const manifest={schemaVersion:1,owner,project,directory,createdAt:new Date().toISOString()};
   await fs.writeFile(path.join(directory,'owner.json'),JSON.stringify(manifest,null,2)+'\n',{mode:0o600,flag:'wx'});

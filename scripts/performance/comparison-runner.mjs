@@ -11,12 +11,11 @@ import {prepareIndexExperiment} from './index-experiment.mjs';
 import {retainSqlAudit} from './audit.mjs';
 import {captureDatabaseFixture,restoreDatabaseFixture,verifyFixtureRestore} from './database-fixture.mjs';
 import {scanPublicEvidence,removePrivateOwner} from './secrets.mjs';
-import {resourceId} from './management.mjs';
 import {validateClassificationManifest} from './classification.mjs';
 import {verifyEnvironment} from './environment.mjs';
 import {verifyBaselineCompletion} from './completion.mjs';
 import {runWithContainerResources} from './resources.mjs';
-import {privateJson,evidence,docker,pickSubnet,assembleValidation,build,command,waitReady,runPrivateWorkload,activateGatewayFixture} from './runner-support.mjs';
+import {privateJson,writeGatewayHostConfigs,evidence,docker,pickSubnet,assembleValidation,build,command,waitReady,runPrivateWorkload,activateGatewayFixture} from './runner-support.mjs';
 const appServices=['controlplane','backend','gateway-a','gateway-b'];
 export async function afterManagementPreflight({preflight,prepareManagement,measureGateway}){
   const proof=await prepareManagement();if(proof?.complete!==true)throw Error('Comparison management preflight incomplete');
@@ -77,12 +76,11 @@ export async function runComparison(options,repo){
     const environment={...process.env,PERF_OWNER:owner.owner,PERF_DIRECTORY:owner.directory,PERF_RESULT_DIRECTORY:options.output,PERF_HARNESS_DIRECTORY:sourceDirectory,PERF_IMAGE:images.baseline.imageId,PERF_SUBNET:await pickSubnet()};
     owner.composeEnvironment=Object.fromEntries(['PERF_IMAGE','PERF_SUBNET','PERF_RESULT_DIRECTORY','PERF_HARNESS_DIRECTORY'].map(k=>[k,environment[k]]));await privateJson(path.join(owner.directory,'owner.json'),owner);
     const compose=(...args)=>docker(['compose','-p',owner.project,'-f',composeFile,...args],{env:environment});
-    const password=(await fs.readFile(path.join(owner.directory,'postgres-password'),'utf8')).trim(),seed=20261009,envId=resourceId(seed,'environment',0);
+    const password=(await fs.readFile(path.join(owner.directory,'postgres-password'),'utf8')).trim(),seed=20261009;
     if(sourceAudit)for(const variant of ['baseline','candidate'])await fs.mkdir(path.join(owner.directory,'sql-audit',variant),{mode:0o700,recursive:true});
     const common={urls:'http://0.0.0.0:8080','Performance:PrivateDirectory':'/private','Redis:Connection':'redis:6379,abortConnect=false','Observability:Enabled':'false','Upstream:AllowedOrigins:0':'http://backend:8080'};
     await privateJson(path.join(owner.directory,'host-backend.json'),common);
-    await privateJson(path.join(owner.directory,'host-controlplane.json'),{...common,'ConnectionStrings:WebApi':`Host=postgres;Database=webapi_performance;Username=webapi;Password=${password};Maximum Pool Size=32;Timeout=30;Include Error Detail=false`,'Authentication:LoginProtection:HmacSecretFile':'/private/login-hmac','Authentication:LoginProtection:RedisPrefix':'performance-'+owner.owner,'DataProtection:KeysDirectory':'/private/data-protection','DataProtection:ApplicationName':owner.project});
-    for(const name of ['gateway-a','gateway-b'])await privateJson(path.join(owner.directory,'host-'+name+'.json'),{...common,'Gateway:EnvironmentId':envId,'Gateway:NodeName':name,'Gateway:SecretFile':'/private/gateway-secret','Gateway:LkgDirectory':'/private/lkg-'+name,'Gateway:ControlPlaneUrl':'http://controlplane:8080','Gateway:AutomaticUpdates':'false'});
+    const envId=await writeGatewayHostConfigs(owner.directory,seed,common,{'ConnectionStrings:WebApi':`Host=postgres;Database=webapi_performance;Username=webapi;Password=${password};Maximum Pool Size=32;Timeout=30;Include Error Detail=false`,'Authentication:LoginProtection:HmacSecretFile':'/private/login-hmac','Authentication:LoginProtection:RedisPrefix':'performance-'+owner.owner,'DataProtection:KeysDirectory':'/private/data-protection','DataProtection:ApplicationName':owner.project});
     const windowStart=new Date(Date.now()-60000).toISOString(),windowEnd=new Date(Date.now()+20*3600000).toISOString();
     for(const scale of scales)await privateJson(path.join(owner.directory,'spec-'+scale+'.json'),{scale,seed,windowStart,windowEnd});
     await compose('up','-d','--wait','postgres','redis');const postgresId=(await compose('ps','--quiet','postgres')).stdout.trim();

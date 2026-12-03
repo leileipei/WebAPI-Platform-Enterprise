@@ -116,7 +116,8 @@ test('application list opens distinguishable credential windows while keeping ed
   const {page,row,status,errors} = await openCredentials(t,credentials,{list:true});
   assert.deepEqual(await Promise.all(credentials.map(key => status(key).innerText())),['待生效','有效期内','已过期','已撤销']);
   await page.getByRole('columnheader',{name:/工作配置.*浏览器时间/}).waitFor();
-  assert.match(await page.locator('.notice').first().innerText(), /网关认证采用已发布/);
+  const admissionNotice = page.getByText(/停用应用后，网关逐台确认/);
+  assert.match(await admissionNotice.innerText(), /按已发布配置中的凭证、有效期与授权校验/);
   assert.equal(await row(expired).getByRole('button',{name:'轮换',exact:true}).isEnabled(),true);
   assert.equal(await row(revoked).getByRole('button',{name:'轮换',exact:true}).isDisabled(),true);
   const table = await page.getByRole('table').innerText();

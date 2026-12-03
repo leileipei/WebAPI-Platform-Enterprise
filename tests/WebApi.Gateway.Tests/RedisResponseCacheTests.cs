@@ -42,7 +42,7 @@ public sealed class RedisResponseCacheTests
         private static async Task<string[]> Read(Task<RedisResult> command)
             =>((RedisResult[])(await command)!).Select(v=>(string)v!).ToArray();
         // Observe issued commands; do not retry writes or change the store's decision timeout.
-        public Task<string[][]> DrainAsync()=>Task.WhenAll(writes.ToArray()).WaitAsync(TimeSpan.FromSeconds(10));
+        public Task<string[][]> DrainAsync()=>Task.WhenAll(writes.ToArray()).WaitAsync(TimeSpan.FromSeconds(35));
     }
     [Fact]
     public async Task TwoNodesReadSameCompleteEntryAndRejectCorruptPayload()
@@ -54,7 +54,12 @@ public sealed class RedisResponseCacheTests
     public async Task ConcurrentWritesCannotExceed64MiBOr2000Entries(int bodyBytes)
     {
         using var f = new CacheEligibilityTests.SettingsFixture(); using var mux = await ConnectionMultiplexer.ConnectAsync("redis:6379");
-        using var nodeA=await ConnectionMultiplexer.ConnectAsync(f.Settings.RedisConnection);using var nodeB=await ConnectionMultiplexer.ConnectAsync(f.Settings.RedisConnection);
+        // The witness collects all 2,101 server replies, including writes that outlive
+        // the store's request deadline. Allow the pipelined Redis work to drain.
+        var observation = ConfigurationOptions.Parse(f.Settings.RedisConnection);
+        observation.AsyncTimeout = 30_000;
+        using var nodeA = await ConnectionMultiplexer.ConnectAsync(observation);
+        using var nodeB = await ConnectionMultiplexer.ConnectAsync(observation);
         var executorA=new ObservedRedisExecutor(nodeA);var executorB=new ObservedRedisExecutor(nodeB);
         using var a = new RedisResponseCacheStore(executorA,f.Settings); using var b = new RedisResponseCacheStore(executorB,f.Settings);
         try

@@ -1,3 +1,5 @@
+using WebApi.Gateway.Configuration;
+using WebApi.Gateway.Workers;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
@@ -73,6 +75,41 @@ public sealed class JwtAuthorizationPipelineTests
         for (var i = 0; i < 2; i++) { using var response = await f.RequestBearerAsync(Token(key), i); response.EnsureSuccessStatusCode(); }
         Assert.Equal(2, limiter.Requests.Count); Assert.All(limiter.Requests, r => Assert.Equal(f.Control.Application.Id, r.ApplicationId));
     }
+    [Fact]
+    public async Task DisabledApplicationStopsJwtOnBothRegisteredGateways()
+    {
+        using var key = new SigningKey();
+        await using var fixture = new GatewayFixture();
+        await fixture.InitializeAsync();
+        await Bind(fixture, key);
+        await fixture.ApplyBothAsync(await fixture.PublishAsync());
+        var path = "/api/v1/applications/" + fixture.Control.Application.Id;
+        using var current = await fixture.Control.Client.GetAsync(path);
+        var app = fixture.Control.Application;
+        var update = fixture.Control.WriteAsync(HttpMethod.Put, path, new {
+            app.OrganizationId, app.ProjectId, app.Code, app.Name, app.Owner, status = "Disabled"
+        }, current.Headers.ETag!.Tag);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        while (!update.IsCompleted)
+        {
+            foreach (var gateway in fixture.Gateways)
+            {
+                var services = gateway.Services;
+                await services.GetRequiredService<NodeClient>()
+                    .HeartbeatAsync(services.GetRequiredService<RuntimeGenerationStore>(), timeout.Token);
+            }
+            await Task.Delay(100, timeout.Token);
+        }
+        using var confirmed = await update;
+        Assert.Equal(HttpStatusCode.OK, confirmed.StatusCode);
+        Assert.Equal("GatewayConfirmed", (await confirmed.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("activation").GetString());
+        foreach (var node in new[] { 0, 1 })
+        {
+            using var response = await fixture.RequestBearerAsync(Token(key), node);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        }
+    }
+
     [Fact]
     public async Task WrongTokenCannotFallbackToApiKeyOrAnonymous()
     {

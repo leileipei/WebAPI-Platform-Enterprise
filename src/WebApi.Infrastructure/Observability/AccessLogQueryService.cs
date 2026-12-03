@@ -15,7 +15,7 @@ public sealed class AccessLogQueryService(ObservationScopeResolver resolver,Loki
         if(scope.EnvironmentIds.Count==0)return new(SourceState.NoData,range,null,new(false,[],"no_accessible_environments",false),null,new([],null,false));
         var batchTask=source.QueryAsync(scope,range,prepared,cursor,ct);var collectionTask=coverage.QueryAsync(scope,range,"logs",ct);await Task.WhenAll(batchTask,collectionTask);var batch=await batchTask;var collection=await collectionTask;
         var take=batch.Rows.Take(filter.Limit).ToArray();var more=batch.Rows.Count>take.Length;var boundary=take.LastOrDefault()?.Nanoseconds;var ids=boundary is null?[]:take.Where(x=>x.Nanoseconds==boundary.Value).Select(x=>x.Value.Id).Concat(cursor?.Nanoseconds==boundary?cursor.BoundaryIds:[]).Distinct().ToArray();
-        var ambiguous=batch.Capped&&(boundary is null||batch.OldestNanoseconds>=boundary);var tokenLimit=more&&ids.Length>ObservationCursorCodec.MaximumBoundaryIds;var truncated=ambiguous||tokenLimit;string? next=null;
+        var ambiguous=batch.Capped&&(boundary is null||batch.OldestNanoseconds>=boundary);var tokenLimit=(more||batch.Capped)&&ids.Length>ObservationCursorCodec.MaximumBoundaryIds;var truncated=ambiguous||tokenLimit;string? next=null;
         if(!truncated&&boundary is long ns&&(more||batch.Capped))next=cursors.Encode("logs",actor.UserId,scope,range,prepared.Hash,ns,ids);
         var reason=ambiguous?"provider_boundary_cap":tokenLimit?"cursor_boundary_limit":batch.RejectedRows?"source_rows_rejected":collection.Coverage.Reason;
         var state=truncated||batch.RejectedRows?SourceState.Partial:collection.State==SourceState.Partial?SourceState.Partial:take.Length==0?SourceState.NoData:SourceState.Available;

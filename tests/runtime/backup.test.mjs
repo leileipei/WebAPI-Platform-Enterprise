@@ -1,4 +1,26 @@
 import test from'node:test';import assert from'node:assert/strict';import{backupStopServices}from'../../scripts/runtime/acceptance-backup.mjs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {verifyDeliveryBackup} from '../../scripts/gateway-policies/delivery.mjs';
+
+test('delivery verifies a PostgreSQL archive past 2 GiB through its final byte', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'webapi-backup-hash-'));
+  t.after(() => fs.rm(directory, {recursive: true, force: true}));
+  const file = path.join(directory, 'pg.tar');
+  const archive = await fs.open(file, 'wx', 0o600);
+  try {
+    await archive.write(Buffer.from('x'), 0, 1, 2 ** 31);
+  } finally {
+    await archive.close();
+  }
+  // SHA-256 of 2 GiB of zeros followed by 'x', calculated independently with OpenSSL.
+  const files = {'pg.tar': '4ec7c05249cde176c7277af25f400dc66e87fabf7158179a191562d4338c42d3'};
+  await fs.writeFile(path.join(directory, 'backup-manifest.json'), JSON.stringify({files}), {mode: 0o600});
+  assert.deepEqual(await verifyDeliveryBackup(directory), {files: 1, volumes: 1, hashReadback: true});
+  await fs.truncate(file, 2 ** 31);
+  await assert.rejects(verifyDeliveryBackup(directory));
+});
 
 test('backup keeps the read-only console proxy online while stopping database writers', () => {
   const stopped = backupStopServices({binding: {}, demoEnabled: true});

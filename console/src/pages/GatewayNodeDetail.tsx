@@ -3,9 +3,10 @@ import {Link,useWorkspace} from '../Shell';
 import {useSession} from '../auth/SessionProvider';
 import {apiRequest} from '../api/client';
 import {OperationStatus,type GatewayOperation} from '../gateway/OperationStatus';
+import {NodeTrafficControl,type TrafficNode} from '../gateway/NodeTrafficControl';
 import {Details,Editor,Feedback,Pagination,Table,usePaged,useRemote,type Field} from '../ui';
 
-type GatewayNode = {id:string;environmentId:string;nodeName:string;enabled:boolean;eTag:string;offline:boolean;diagnostics?:{instanceId:string;observedAt:string;cpuPercent:number|null;workingSetBytes:number;lastKnownGoodVersion:number|null}};
+type GatewayNode = TrafficNode & {nodeName:string;eTag:string;diagnostics?:{instanceId:string;observedAt:string;cpuPercent:number|null;workingSetBytes:number;lastKnownGoodVersion:number|null}};
 const fields:Field[]=[{key:'enabled',label:'启用节点身份',type:'checkbox',
   help:'停用后，该身份无法再次注册、发送心跳或确认配置。停止运行中的代理进程需通过运维操作。'}];
 
@@ -61,6 +62,7 @@ export function GatewayNodeDetail({id}:{id:string}) {
     <div className="breadcrumb"><Link to="/nodes">网关节点</Link> / 节点详情</div>
     <div className="page-head"><div><h1>{node?.nodeName||'节点详情'}</h1><p>身份停用与运行进程分别管理</p></div>
       <div className="actions">
+        {node && <NodeTrafficControl node={node} verified={!remote.loading&&!remote.error} lastRead={remote.updated} reload={remote.reload}/>}
         {node && <a className="btn" href={'/api/v1/gateway-nodes/'+node.id+'/diagnostics'} download>下载诊断包</a>}
         <button className="btn" disabled={!writable||!node?.enabled||node.offline||!node.diagnostics||busy} onClick={retryNode}>重试当前配置</button>
         <button className="btn" disabled={!writable} onClick={()=>node && setEdit(node)}>编辑身份状态</button>
