@@ -1,3 +1,4 @@
+import {hashBackupFile} from '../runtime/restore-input-snapshot.mjs';
 import assert from 'node:assert/strict';import {validateBridgeReceipt} from './bridge.mjs';
 import fs from 'node:fs/promises';import path from 'node:path';import {createHash,randomUUID,randomBytes} from 'node:crypto';
 import {loadState,writePrivate,withRuntimeLock,validGuid} from '../runtime/state.mjs';
@@ -108,7 +109,7 @@ export async function runDataPreservingRecovery({candidate,bridge,cloneDirectory
   rule=await client.request('/observability/alert-rules/'+rule.id+'/enable',{method:'POST',headers:{'If-Match':'"'+rule.revision+'"'}});
   assert.equal(await sql("SELECT count(*) FROM alert_events WHERE rule_id='"+rule.id+"';"),'0','Old-worker proof requires a fresh occurrence');
   const manifestBytes=await fs.readFile(path.join(backupDirectory,'backup-manifest.json')),manifest=JSON.parse(manifestBytes);assert.equal(manifest.sourceRevision,release.sourceRevision);
-  for(const[file,hash]of Object.entries(manifest.files)){assert(!path.isAbsolute(file)&&!file.split('/').includes('..'));assert.equal(sha(await fs.readFile(path.join(backupDirectory,file))),hash,'Cold archive '+file);}
+  for(const[file,hash]of Object.entries(manifest.files)){assert(!path.isAbsolute(file)&&!file.split('/').includes('..'));assert.equal(await hashBackupFile(path.join(backupDirectory,file)),hash,'Cold archive '+file);}
   const before=await snapshot();await writePrivate(path.join(fixtureDirectory,'protected-before-private.json'),before);
   const secretBefore=await loadNotificationSecrets(path.join(cloneDirectory,'notification-secrets'),state.ownerId,state.projectName);
   const ssoConfigBefore=sha(await fs.readFile(path.join(cloneDirectory,'sso-deployment.json')));

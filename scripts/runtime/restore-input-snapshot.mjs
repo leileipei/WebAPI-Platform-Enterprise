@@ -53,6 +53,26 @@ async function readHash(handle,opened,copy){
  return hash.digest('hex');
 }
 
+async function hashUnchangedFile(file, before) {
+ const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+ try {
+  const opened = await handle.stat({bigint: true});
+  if (!same(before, opened)) throw unsafe();
+  const hash = await readHash(handle, opened);
+  const after = await handle.stat({bigint: true}), named = await fs.lstat(file, {bigint: true});
+  if (!same(opened, after) || !same(opened, named)) throw unsafe();
+  return hash;
+ } finally {
+  await handle.close();
+ }
+}
+
+export async function hashBackupFile(file) {
+ const before = await fs.lstat(file, {bigint: true});
+ if (!before.isFile() || before.size > maxSafeSize) throw unsafe();
+ return hashUnchangedFile(file, before);
+}
+
 export async function readVerifiedRestoreInput(source,name,manifest,{maxBytes=4*1024*1024}={}){
  if(!path.isAbsolute(source)||!Number.isSafeInteger(maxBytes)||maxBytes<1||!restoreInputNames(manifest).includes(name))throw unsafe();
  await rootDirectory(source);const {file,before}=await privateInput(source,name);
@@ -149,20 +169,12 @@ export async function verifyFrozenRestoreInputs(snapshot){
   const record=snapshot.files[name];if(!record||!/^[a-f0-9]{64}$/.test(record.sha256??'')||!record.identity)throw unsafe();
   const {file,before}=await privateInput(directory,name);
   if((before.mode&0o777n)!==0o400n||fields.some(key=>before[key].toString()!==record.identity[key]))throw unsafe();
-  const handle=await fs.open(file,constants.O_RDONLY|constants.O_NOFOLLOW);
-  try{
-   const opened=await handle.stat({bigint:true});if(!same(before,opened)||await readHash(handle,opened)!==record.sha256)throw unsafe();
-   const after=await handle.stat({bigint:true}),named=await fs.lstat(file,{bigint:true});if(!same(opened,after)||!same(opened,named))throw unsafe();
-  }finally{await handle.close();}
+  if(await hashUnchangedFile(file,before)!==record.sha256)throw unsafe();
  }
  const index=await privateInput(directory,indexName);
  if((index.before.mode&0o777n)!==0o400n||!/^[a-f0-9]{64}$/.test(snapshot.index.sha256??'')||!snapshot.index.identity||
     fields.some(key=>index.before[key].toString()!==snapshot.index.identity[key]))throw unsafe();
- const handle=await fs.open(index.file,constants.O_RDONLY|constants.O_NOFOLLOW);
- try{
-  const opened=await handle.stat({bigint:true});if(!same(index.before,opened)||await readHash(handle,opened)!==snapshot.index.sha256)throw unsafe();
-  const after=await handle.stat({bigint:true}),named=await fs.lstat(index.file,{bigint:true});if(!same(opened,after)||!same(opened,named))throw unsafe();
- }finally{await handle.close();}
+ if(await hashUnchangedFile(index.file,index.before)!==snapshot.index.sha256)throw unsafe();
 }
 
 // Snapshot files are read-only; copied runtime secrets retain their original

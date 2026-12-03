@@ -1,3 +1,4 @@
+import {hashBackupFile} from '../runtime/restore-input-snapshot.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -39,7 +40,7 @@ export async function runNotificationColdRecovery({cloneDirectory,backupDirector
  assert.equal(await executeNotificationSql(state,pg,"SELECT count(*) FROM notification_deliveries WHERE status='Sending';"),'0','Drain actual sends before cold backup');
  const protocol=(await fixtureRequest(cloneDirectory,state,'/owner/observations')).protocol,keys=await keyHashes(state,release),secrets=await loadNotificationSecrets(path.join(cloneDirectory,'notification-secrets'),state.ownerId,state.projectName);
  await coldBackup(ctx,backupDirectory);const manifestBytes=await fs.readFile(path.join(backupDirectory,'backup-manifest.json')),manifest=JSON.parse(manifestBytes);assert.equal(manifest.sourceRevision,release.sourceRevision);
- for(const [file,expected]of Object.entries(manifest.files)){assert(!path.isAbsolute(file)&&!file.split('/').includes('..'));assert.equal(sha(await fs.readFile(path.join(backupDirectory,file))),expected,'Backup archive checksum');}
+ for(const [file,expected]of Object.entries(manifest.files)){assert(!path.isAbsolute(file)&&!file.split('/').includes('..'));assert.equal(await hashBackupFile(path.join(backupDirectory,file)),expected,'Backup archive checksum');}
  const originalStatus=await until(()=>getRuntimeStatus(state,{directory:cloneDirectory}),s=>s.phase==='Ready'&&s.notifications.fixture==='Available',60);
  const restored=await restoreColdBackup({target:backupDirectory,projectName:restoreProjectName,directory:restoreDirectory,ports,notificationPorts,contextFactory:prepareContext,restoreBudget,storageVerifier});
  await restored.ctx.compose('up','-d',...runtimeServices(restored.state,restored.ctx.notification));await waitForRuntime(restored.ctx);
