@@ -71,18 +71,26 @@ public sealed class CatalogService(WebApiDbContext db,AuthorizationService auth,
     private sealed record ApiIdentity(Guid Id);
     private sealed record VersionIdentity(Guid Id, Guid ApiId);
 
-    private static bool CandidateIncludesApi(byte[] bytes, bool workingDraft, Guid environmentId, Api api, HashSet<Guid> versionIds)
+    private static CandidateMembership? ReadCandidateMembership(byte[] bytes)
     {
-        if (!Utf8.IsValid(bytes)) return false;
-        CandidateMembership? candidate;
-        try { candidate = JsonSerializer.Deserialize<CandidateMembership>(bytes, CanonicalJson.Options); }
-        catch (JsonException) { return false; }
-        if (candidate is null) return false;
-        if (workingDraft) return candidate.VersionIds?.Any(versionIds.Contains) == true;
-        return candidate.EnvironmentId == environmentId && candidate.OrganizationId == api.OrganizationId &&
-            candidate.ProjectId == api.ProjectId && candidate.Versions?.Any(v =>
-                v?.Api?.Id == api.Id && v.Version is { } version && version.Id != Guid.Empty && version.ApiId == api.Id) == true;
+        if (!Utf8.IsValid(bytes)) return null;
+        try { return JsonSerializer.Deserialize<CandidateMembership>(bytes, CanonicalJson.Options); }
+        catch (JsonException) { return null; }
     }
+
+    internal static IEnumerable<Guid> FrozenApiIds(byte[] bytes, Guid environmentId, Guid organizationId, Guid projectId)
+    {
+        var candidate = ReadCandidateMembership(bytes);
+        if (candidate is null || candidate.EnvironmentId != environmentId || candidate.OrganizationId != organizationId ||
+            candidate.ProjectId != projectId || candidate.Versions is null) yield break;
+        foreach (var member in candidate.Versions)
+            if (member?.Api is { } api && member.Version is { } version && version.Id != Guid.Empty && version.ApiId == api.Id)
+                yield return api.Id;
+    }
+
+    private static bool CandidateIncludesApi(byte[] bytes, bool workingDraft, Guid environmentId, Api api, HashSet<Guid> versionIds) =>
+        workingDraft ? ReadCandidateMembership(bytes)?.VersionIds?.Any(versionIds.Contains) == true :
+            FrozenApiIds(bytes, environmentId, api.OrganizationId, api.ProjectId).Contains(api.Id);
 
     private async Task<Guid?> PendingReleaseAsync(Api api,VersionDto[] versions,Guid[] environments,ActorContext actor,CancellationToken ct)
     {
