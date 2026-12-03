@@ -20,6 +20,8 @@ public sealed class NodeClient : IDisposable
     private Guid? registeredId;
     private readonly SemaphoreSlim trafficDelivery = new(1,1);
     private readonly SemaphoreSlim stopDelivery = new(1,1);
+    private readonly ILogger<NodeClient>? logger;
+    private long nextStopScan;
     private readonly string[] snapshotSchemas;
     private readonly string[]? securityCapabilities;
     private readonly HttpClient? securityClient;
@@ -30,14 +32,15 @@ public sealed class NodeClient : IDisposable
     private readonly object sampleLock = new();
     private long previousTimestamp;
     private TimeSpan previousCpu;
-    public NodeClient(GatewaySettings settings,GatewaySecurityEvidence? governance=null,VerifiedLkgVersion? lkgVersion=null,TrafficAdmissionStore? traffic=null,TrafficProcessOwner? trafficOwner=null)
+    public NodeClient(GatewaySettings settings,GatewaySecurityEvidence? governance=null,VerifiedLkgVersion? lkgVersion=null,TrafficAdmissionStore? traffic=null,TrafficProcessOwner? trafficOwner=null,ILogger<NodeClient>? logger=null)
     {
-        this.settings=settings;this.lkgVersion=lkgVersion;this.traffic=traffic;this.trafficOwner=trafficOwner;
+        this.settings=settings;this.lkgVersion=lkgVersion;this.traffic=traffic;this.trafficOwner=trafficOwner;this.logger=logger;
         if(governance is not null&&settings.ControlPlaneUrl.Scheme!="https"&&!settings.ControlPlaneUrl.IsLoopback)
             throw new InvalidOperationException("Governance node credentials require an HTTPS control plane.");
         snapshotSchemas=governance is null?["2.0","2.1","2.2","2.3"]:["2.0","2.1","2.2","2.3","2.4"];
         securityCapabilities=governance is null?null:["security-ledger-v1"];
         var secret=File.ReadAllText(settings.SecretFile).Trim();if(secret.Length is <32 or >1024||secret.Any(char.IsWhiteSpace)) throw new InvalidOperationException("Invalid gateway node secret file.");
+        trafficOwner?.BindEnrollment(secret);
         client=CreateClient(TimeSpan.FromSeconds(3));
         if(governance is not null) securityClient=CreateClient(TimeSpan.FromSeconds(16));
 
@@ -67,9 +70,9 @@ public sealed class NodeClient : IDisposable
                 throw new InvalidDataException("Invalid node registration receipt.");
             registeredId = receipt.NodeId;
             trafficOwner?.Registered(receipt.NodeId);
-            await FlushStopReceiptsAsync(receipt.NodeId, ct);
             await SynchronizeTrafficAsync(receipt.NodeId, ct);
             NodeId = receipt.NodeId;
+            await FlushStopReceiptsAsync(receipt.NodeId, ct);
         }
         finally { registration.Release(); }
     }
@@ -106,6 +109,7 @@ public sealed class NodeClient : IDisposable
         await RegisterAsync(ct);var generation=store.Current;var ready=generation is not null && (traffic?.CanServe ?? true) && GovernanceReadiness.CanUse(generation,governance);using var response=await client.PostAsJsonAsync($"/internal/v1/nodes/{NodeId}/heartbeat",new NodeHeartbeat(settings.InstanceId,generation?.Envelope.ConfigVersion??0,generation?.Envelope.DeploymentSequence??0,ready?"Ready":"NotReady",snapshotSchemas,securityCapabilities,SampleDiagnostics(),traffic is null ? null : traffic.Revision ?? -1),ct);await EnsureCurrentAsync(response,NodeId,ct);
         if(response.Headers.Contains("X-WebApi-Traffic-Update")) await SynchronizeTrafficAsync(NodeId!.Value,ct);
         if(response.Headers.Contains("X-WebApi-Pending-Operation")) maintenance.Writer.TryWrite(true);
+        await FlushStopReceiptsAsync(NodeId!.Value, ct);
     }
     private async Task EnsureCurrentAsync(HttpResponseMessage response, Guid? nodeId, CancellationToken ct)
     {
@@ -117,14 +121,7 @@ public sealed class NodeClient : IDisposable
     {
         if (response.StatusCode == HttpStatusCode.Conflict && traffic is not null)
         {
-            string? code = null;
-            try
-            {
-                var problem = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
-                if (problem.ValueKind == JsonValueKind.Object && problem.TryGetProperty("code", out var field))
-                    code = field.GetString();
-            }
-            catch (Exception e) when (e is JsonException or NotSupportedException) { }
+            var code = await ReadConflictCodeAsync(response, ct);
             if (code is "node_instance_changed" or "retired_node_instance")
             {
                 traffic.Stop();
@@ -132,6 +129,19 @@ public sealed class NodeClient : IDisposable
                 if (nodeId is Guid id) await ReportStopAsync(id, ct);
             }
         }
+    }
+
+    private static async Task<string?> ReadConflictCodeAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        try
+        {
+            var problem = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
+            if (problem.ValueKind == JsonValueKind.Object && problem.TryGetProperty("code", out var field) &&
+                field.ValueKind == JsonValueKind.String && field.GetString() is { Length: > 0 and <= 64 } code &&
+                code.All(c => char.IsAsciiLetterOrDigit(c) || c == '_')) return code;
+        }
+        catch (Exception e) when (e is JsonException or NotSupportedException) { }
+        return null;
     }
 
     internal async Task StopTrafficAsync(CancellationToken ct)
@@ -142,31 +152,54 @@ public sealed class NodeClient : IDisposable
 
     private async Task ReportStopAsync(Guid nodeId, CancellationToken ct)
     {
-        if (trafficOwner?.SaveStop(nodeId) == true) await FlushStopReceiptsAsync(nodeId, ct);
-        else await SendStopAsync(nodeId, settings.InstanceId, ct);
-    }
-
-    private async Task FlushStopReceiptsAsync(Guid nodeId, CancellationToken ct)
-    {
-        if (traffic is null || trafficOwner is null) return;
         await stopDelivery.WaitAsync(ct);
         try
         {
-            foreach (var stop in trafficOwner.Pending(nodeId))
-            {
-                await SendStopAsync(nodeId, stop.Instance, ct);
-                trafficOwner.Delivered(stop);
-            }
+            var stored = trafficOwner?.SaveStop(nodeId) == true ? trafficOwner.CurrentStop(nodeId) : null;
+            using var response = await SendStopAsync(nodeId, settings.InstanceId, ct);
+            response.EnsureSuccessStatusCode();
+            if (stored is not null) trafficOwner!.Delivered(stored);
         }
         finally { stopDelivery.Release(); }
     }
 
-    private async Task SendStopAsync(Guid nodeId, Guid instance, CancellationToken ct)
+    private async Task FlushStopReceiptsAsync(Guid nodeId, CancellationToken ct)
     {
-        using var response = await client.PostAsJsonAsync($"/internal/v1/nodes/{nodeId}/traffic-admission/stopped",
-            new TrafficInstanceStopped(instance), ct);
-        response.EnsureSuccessStatusCode();
+        if (traffic is null || trafficOwner is null || Stopwatch.GetTimestamp() < Volatile.Read(ref nextStopScan)) return;
+        if (!await stopDelivery.WaitAsync(0, ct)) return;
+        try
+        {
+            var now = Stopwatch.GetTimestamp();
+            if (now < nextStopScan) return;
+            Volatile.Write(ref nextStopScan, now + 30 * Stopwatch.Frequency);
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            budget.CancelAfter(TimeSpan.FromSeconds(2));
+            var batch = trafficOwner.Pending(nodeId, continueScan:true);
+            await Task.WhenAll(batch.Select(stop => RetryHistoricalStopAsync(nodeId, stop, budget.Token)));
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { logger?.LogWarning("Historical stop receipts are awaiting verification ({Reason}).", e.GetType().Name); }
+        finally { stopDelivery.Release(); }
     }
+
+    private async Task RetryHistoricalStopAsync(Guid nodeId, TrafficProcessOwner.PendingStop stop, CancellationToken ct)
+    {
+        try
+        {
+            using var response = await SendStopAsync(nodeId, stop.Instance, ct);
+            if (response.IsSuccessStatusCode) { trafficOwner!.Delivered(stop); return; }
+            var code = response.StatusCode == HttpStatusCode.Conflict ? await ReadConflictCodeAsync(response, ct) : null;
+            logger?.LogWarning("Historical stop for instance {Instance} retained after control plane returned {Status} ({Code}).",
+                stop.Instance, (int)response.StatusCode, code);
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException or UnauthorizedAccessException)
+        { logger?.LogWarning("Historical stop for instance {Instance} retained ({Reason}).", stop.Instance, e.GetType().Name); }
+    }
+
+    private Task<HttpResponseMessage> SendStopAsync(Guid nodeId, Guid instance, CancellationToken ct) =>
+        client.PostAsJsonAsync($"/internal/v1/nodes/{nodeId}/traffic-admission/stopped",
+            new TrafficInstanceStopped(instance), ct);
 
     internal ValueTask<bool> WaitForOperationAsync(CancellationToken ct) => maintenance.Reader.ReadAsync(ct);
 

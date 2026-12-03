@@ -105,9 +105,8 @@ public sealed class TrafficAdmissionRuntimeTests
     }
 
     [Fact]
-    public async Task LocalStopReceiptSurvivesUnavailableControlPlaneAndIsDeliveredOnlyForItsNode()
+    public async Task ExplicitStopSurvivesHostBootChangeAndIsDeliveredOnlyForItsRegisteredNode()
     {
-        if (!OperatingSystem.IsLinux()) return;
         var dir = Directory.CreateTempSubdirectory();
         try
         {
@@ -133,7 +132,9 @@ public sealed class TrafficAdmissionRuntimeTests
             var secret = Path.Combine(dir.FullName, "node.secret");
             await File.WriteAllTextAsync(secret, Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
             var settings = new GatewaySettings(environment, "gateway", secret, dir.FullName, new Uri(GatewayFixture.Url(server)), false, Guid.NewGuid());
-            using (var owner = new TrafficProcessOwner(settings))
+            var oldBoot = Guid.NewGuid();
+            var newBoot = Guid.NewGuid();
+            using (var owner = new TrafficProcessOwner(settings, () => oldBoot))
             using (var client = new NodeClient(settings, traffic: new(settings, NullLogger<TrafficAdmissionStore>.Instance, owner), trafficOwner: owner))
             {
                 await client.RegisterAsync();
@@ -141,20 +142,145 @@ public sealed class TrafficAdmissionRuntimeTests
                 Assert.Empty(owner.Pending(Guid.NewGuid()));
                 var receipt = Assert.Single(owner.Pending(node));
                 var file = Path.Combine(dir.FullName, "traffic-state", receipt.Name);
-                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(file));
+                if (!OperatingSystem.IsWindows())
+                    Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(file));
                 using var data = JsonDocument.Parse(await File.ReadAllBytesAsync(file));
                 Assert.Equal(node, data.RootElement.GetProperty("nodeId").GetGuid());
                 Assert.Equal(settings.InstanceId, data.RootElement.GetProperty("instanceId").GetGuid());
             }
             online = true;
             var next = settings with { InstanceId = Guid.NewGuid() };
-            using var replacement = new TrafficProcessOwner(next);
+            using var replacement = new TrafficProcessOwner(next, () => newBoot);
             using var nextClient = new NodeClient(next, traffic: new(next, NullLogger<TrafficAdmissionStore>.Instance, replacement), trafficOwner: replacement);
             await nextClient.RegisterAsync();
+            Assert.Null(replacement.PreviousStoppedInstance);
             Assert.Equal(new[] { settings.InstanceId, settings.InstanceId }, received);
             Assert.Empty(replacement.Pending(node));
         }
         finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public void ARestoredSignedStopRequiresTheRecordedEnrollmentWithoutInferringTheVolumesLastOwner()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var node = Guid.NewGuid();
+            var settings = new GatewaySettings(Guid.NewGuid(), "gateway", Path.Combine(dir.FullName, "node.secret"),
+                Path.Combine(dir.FullName, "original"), new Uri("http://localhost"), false, Guid.NewGuid());
+            File.WriteAllText(settings.SecretFile, Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
+            using (var owner = new TrafficProcessOwner(settings))
+            {
+                owner.Open(); owner.Registered(node); Assert.True(owner.SaveStop(node));
+            }
+            foreach (var correctEnrollment in new[] { true, false })
+            {
+                var disk = Path.Combine(dir.FullName, correctEnrollment ? "restored" : "other-enrollment");
+                var target = Path.Combine(disk, "traffic-state");
+                if (OperatingSystem.IsWindows()) Directory.CreateDirectory(target);
+                else Directory.CreateDirectory(target, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                foreach (var file in Directory.GetFiles(Path.Combine(settings.LkgDirectory, "traffic-state"), "*.json"))
+                    File.Copy(file, Path.Combine(target, Path.GetFileName(file)));
+                var secret = settings.SecretFile;
+                if (!correctEnrollment)
+                {
+                    secret = Path.Combine(disk,"node.secret");
+                    File.WriteAllText(secret, Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
+                }
+                using var restored = new TrafficProcessOwner(settings with { LkgDirectory = disk, SecretFile = secret, InstanceId = Guid.NewGuid() });
+                restored.Open(); Assert.Null(restored.PreviousStoppedInstance);
+                restored.Registered(node);
+                if (correctEnrollment) Assert.Equal(settings.InstanceId, Assert.Single(restored.Pending(node)).Instance);
+                else Assert.Empty(restored.Pending(node));
+                Assert.Single(Directory.GetFiles(target,"stopped-*.json"));
+            }
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public async Task AnUnknownHistoricalStopDoesNotDelayIsolationOrAnotherRegisteredStop()
+    {
+        await using var fixture = new GatewayFixture();
+        var requests = new StopRequestCounter();
+        fixture.ConfigureControl = builder => builder.Services.AddSingleton<IStartupFilter>(requests);
+        await fixture.InitializeAsync();
+        var release = await fixture.PublishAsync();
+        await fixture.ApplyBothAsync(release);
+        var current = fixture.Gateways[0].Services;
+        var settings = current.GetRequiredService<GatewaySettings>();
+        var node = current.GetRequiredService<NodeClient>().NodeId!.Value;
+        var unknownAfterRestore = Guid.NewGuid();
+        var disk = Path.Combine(fixture.Directory, "restored-node");
+        foreach (var stopped in new[] { unknownAfterRestore, settings.InstanceId })
+        {
+            var historical = settings with { LkgDirectory = disk, InstanceId = stopped };
+            using var history = new TrafficProcessOwner(historical);
+            history.Open();
+            history.Registered(node);
+            Assert.True(history.SaveStop(node));
+        }
+        await using (var db = fixture.Control.Context())
+        {
+            var record = await db.Set<GatewayNode>().SingleAsync(n => n.Id == node);
+            var metadata = System.Text.Json.Nodes.JsonNode.Parse(record.Metadata!)!;
+            var admission = metadata["trafficAdmission"]!;
+            admission["revision"] = admission["revision"]!.GetValue<long>() + 1;
+            admission["isolated"] = true;
+            record.Metadata = metadata.ToJsonString();
+            await db.SaveChangesAsync();
+        }
+        fixture.ConfigureGateway = builder => builder.Configuration["Gateway:LkgDirectory"] = disk;
+        await fixture.RestartAsync(0, register:false);
+        var replacement = fixture.Gateways[0].Services;
+        await replacement.GetRequiredService<NodeClient>().RegisterAsync();
+        Assert.True((await replacement.GetRequiredService<ConfigWatcher>().AcceptAsync(release)).Applied);
+        using var blocked = await fixture.RequestAsync(0);
+        using var ready = await fixture.Clients[0].GetAsync("/health/ready");
+        using var live = await fixture.Clients[0].GetAsync("/health/live");
+        using var peer = await fixture.RequestAsync(1);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, blocked.StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, ready.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, live.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, peer.StatusCode);
+        var remaining = Assert.Single(replacement.GetRequiredService<TrafficProcessOwner>().Pending(node));
+        Assert.Equal(unknownAfterRestore, remaining.Instance);
+        Assert.Equal(1, requests.Conflicts);
+        var attempts = requests.Attempts;
+        Assert.True(attempts >= 2);
+        await Heartbeat(fixture, 0);
+        await Heartbeat(fixture, 0);
+        Assert.Equal(attempts, requests.Attempts);
+        await using var verification = fixture.Control.Context();
+        var applied = await verification.Set<GatewayNode>().SingleAsync(n => n.Id == node);
+        using var properties = JsonDocument.Parse(applied.Metadata!);
+        var traffic = properties.RootElement.GetProperty("trafficAdmission");
+        Assert.Equal(traffic.GetProperty("revision").GetInt64(), traffic.GetProperty("appliedRevision").GetInt64());
+        Assert.Equal(replacement.GetRequiredService<GatewaySettings>().InstanceId, traffic.GetProperty("appliedInstance").GetGuid());
+    }
+
+    private sealed class StopRequestCounter : IStartupFilter
+    {
+        internal int Attempts;
+        internal int Conflicts;
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use(async (context, onward) =>
+            {
+                if (context.Request.Path.Value?.EndsWith("/traffic-admission/stopped", StringComparison.Ordinal) == true)
+                {
+                    Interlocked.Increment(ref Attempts);
+                    context.Response.OnStarting(() =>
+                    {
+                        if (context.Response.StatusCode == 409) Interlocked.Increment(ref Conflicts);
+                        return Task.CompletedTask;
+                    });
+                }
+                await onward();
+            });
+            next(app);
+        };
     }
 
     [Fact]
