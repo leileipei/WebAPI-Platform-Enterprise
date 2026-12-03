@@ -99,9 +99,36 @@ public sealed class PerformanceHostTests
         var directory=Path.Combine(Path.GetTempPath(),"performance-host-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(directory);
         using var keys=PerformanceJwtMaterial.LoadOrCreate(directory);
         var token=Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-        await File.WriteAllTextAsync(Path.Combine(directory,"probe-token"),token);await File.WriteAllTextAsync(Path.Combine(directory,"gateway-secret"),token);
-        if(!OperatingSystem.IsWindows())foreach(var name in new[]{"probe-token","gateway-secret"})File.SetUnixFileMode(Path.Combine(directory,name),UnixFileMode.UserRead|UnixFileMode.UserWrite);
+        var nodeNames = new[] { "gateway-a", "gateway-b" };
+        await File.WriteAllTextAsync(Path.Combine(directory,"probe-token"),token);
+        foreach (var name in nodeNames)
+            await File.WriteAllTextAsync(Path.Combine(directory,name+"-secret"),Convert.ToHexString(RandomNumberGenerator.GetBytes(32)));
+        await File.WriteAllTextAsync(Path.Combine(directory,"login-hmac"),Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)));
+        if(!OperatingSystem.IsWindows())foreach(var name in new[]{"probe-token","gateway-a-secret","gateway-b-secret","login-hmac"})File.SetUnixFileMode(Path.Combine(directory,name),UnixFileMode.UserRead|UnixFileMode.UserWrite);
         var now=DateTimeOffset.UtcNow;var spec=new DatasetSpec(100,20261009,now.AddMinutes(-1),now.AddHours(20));
+        var environment = PerformanceDataset.ResourceId(spec.Seed,"environment",1);
+        await using var database = new PostgresDatabase();
+        await database.InitializeAsync();
+        await using (var db = database.Context())
+        {
+            await db.Database.MigrateAsync();
+            await PerformanceDataset.CreateAsync(db,spec,directory,CancellationToken.None);
+        }
+        var controlConfig = new Dictionary<string,string?> {
+            ["urls"]="http://127.0.0.1:0", ["Performance:PrivateDirectory"]=directory, ["ConnectionStrings:WebApi"]=database.ConnectionString,
+            ["Redis:Connection"]=Environment.GetEnvironmentVariable("WEBAPI_TEST_REDIS")??"redis:6379",
+            ["Authentication:LoginProtection:HmacSecretFile"]=Path.Combine(directory,"login-hmac"),
+            ["Authentication:LoginProtection:RedisPrefix"]="performance-test-"+Guid.NewGuid().ToString("N"),
+            ["DataProtection:KeysDirectory"]=Path.Combine(directory,"data-protection"), ["DataProtection:ApplicationName"]=Path.GetFileName(directory)
+        };
+        for (var i=0; i<nodeNames.Length; i++)
+        {
+            controlConfig[$"Nodes:Enrollments:{i}:EnvironmentId"]=environment.ToString();
+            controlConfig[$"Nodes:Enrollments:{i}:NodeName"]=nodeNames[i];
+            controlConfig[$"Nodes:Enrollments:{i}:SecretFile"]=Path.Combine(directory,nodeNames[i]+"-secret");
+        }
+        await using var control = PerformanceHosts.Build("controlplane",controlConfig);
+        await control.StartAsync();
         await using var backend=PerformanceHosts.Build("backend",new Dictionary<string,string?> { ["urls"]="http://127.0.0.1:0" });await backend.StartAsync();var origin=Address(backend);
         foreach(var (profile,mode,algorithm) in new[]{("anonymous",AuthenticationMode.Anonymous,"RS256"),("apikey",AuthenticationMode.ApiKey,"RS256"),("rs256",AuthenticationMode.JWT,"RS256"),("es256",AuthenticationMode.JWT,"ES256")}) {
             var snapshot=PerformanceDataset.BuildSnapshot(spec,mode,algorithm,keys);
@@ -109,7 +136,7 @@ public sealed class PerformanceHostTests
             await File.WriteAllBytesAsync(Path.Combine(directory,profile+".json"),CanonicalJson.Serialize(snapshot));
             if(!OperatingSystem.IsWindows())File.SetUnixFileMode(Path.Combine(directory,profile+".json"),UnixFileMode.UserRead|UnixFileMode.UserWrite);
         }
-        Dictionary<string,string?> Config(string name)=>new() { ["urls"]="http://127.0.0.1:0",["Performance:PrivateDirectory"]=directory,["Gateway:EnvironmentId"]=PerformanceDataset.ResourceId(spec.Seed,"environment",0).ToString(),["Gateway:NodeName"]=name,["Gateway:SecretFile"]=Path.Combine(directory,"gateway-secret"),["Gateway:LkgDirectory"]=Path.Combine(directory,name),["Gateway:ControlPlaneUrl"]="http://127.0.0.1:1",["Gateway:AutomaticUpdates"]="false",["Upstream:AllowedOrigins:0"]=origin,["Observability:Enabled"]="false" };
+        Dictionary<string,string?> Config(string name)=>new() { ["urls"]="http://127.0.0.1:0",["Performance:PrivateDirectory"]=directory,["Gateway:EnvironmentId"]=environment.ToString(),["Gateway:NodeName"]=name,["Gateway:SecretFile"]=Path.Combine(directory,name+"-secret"),["Gateway:LkgDirectory"]=Path.Combine(directory,name),["Gateway:ControlPlaneUrl"]=Address(control),["Gateway:AutomaticUpdates"]="false",["CredentialUsage:Enabled"]="false",["Upstream:AllowedOrigins:0"]=origin,["Observability:Enabled"]="false" };
         try {
             await using var a=PerformanceHosts.Build("gateway",Config("gateway-a"));await using var b=PerformanceHosts.Build("gateway",Config("gateway-b"));await a.StartAsync();await b.StartAsync();
             foreach(var host in new[]{a,b}) {
@@ -124,6 +151,7 @@ public sealed class PerformanceHostTests
                 foreach(var profile in new[]{"anonymous","apikey","rs256","es256"}) {
                     using var apply=new HttpRequestMessage(HttpMethod.Post,"/__perf/apply") {Content=JsonContent.Create(new {profile,sequence=++sequence})};apply.Headers.Add("X-Performance-Token",token);
                     using var applied=await client.SendAsync(apply);Assert.True(applied.StatusCode==HttpStatusCode.OK,$"{profile}: {applied.StatusCode}, {await applied.Content.ReadAsStringAsync()}");
+                    Assert.Equal(HttpStatusCode.OK,(await client.GetAsync("/health/ready")).StatusCode);
                     using var request=new HttpRequestMessage(HttpMethod.Get,"/r/0");
                     if(profile=="apikey")request.Headers.Add("X-API-Key","ak_00000."+keys.CredentialSecret(0));
                     if(profile is "rs256" or "es256")request.Headers.Add("Authorization","Bearer "+keys.Token(profile.ToUpperInvariant(),"app00000",spec.WindowStart,spec.WindowEnd));
@@ -162,6 +190,30 @@ public sealed class PerformanceHostTests
                     if(!OperatingSystem.IsWindows())foreach(var retained in new[]{file,payloadFile})Assert.Equal(UnixFileMode.UserRead|UnixFileMode.UserWrite,File.GetUnixFileMode(retained));
                 });
             }
+            await using var verification = database.Context();
+            var registered = await verification.Set<GatewayNode>().Where(n=>n.EnvironmentId==environment).OrderBy(n=>n.NodeName).ToArrayAsync();
+            Assert.Equal(nodeNames,registered.Select(n=>n.NodeName));
+            Assert.NotEqual(registered[0].InstanceId,registered[1].InstanceId);
+            foreach (var node in registered)
+            {
+                using var metadata=JsonDocument.Parse(node.Metadata!);
+                var admission=metadata.RootElement.GetProperty("trafficAdmission");
+                Assert.Equal(Guid.Parse(node.InstanceId!),admission.GetProperty("appliedInstance").GetGuid());
+                Assert.Equal(admission.GetProperty("revision").GetInt64(),admission.GetProperty("appliedRevision").GetInt64());
+            }
+            Assert.Equal(spec.Scale,await verification.Set<GatewayNode>().CountAsync(n=>n.EnvironmentId==PerformanceDataset.ResourceId(spec.Seed,"environment",0)));
+
+            var unregistered=Config("gateway-a");
+            unregistered["Gateway:NodeName"]="unregistered";
+            unregistered["Gateway:LkgDirectory"]=Path.Combine(directory,"unregistered");
+            await using var denied=PerformanceHosts.Build("gateway",unregistered);
+            await denied.StartAsync();
+            using var unaffiliated=new HttpClient { BaseAddress=new Uri(Address(denied)) };
+            using var applyDenied=new HttpRequestMessage(HttpMethod.Post,"/__perf/apply") { Content=JsonContent.Create(new {profile="anonymous",sequence=1}) };
+            applyDenied.Headers.Add("X-Performance-Token",token);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable,(await unaffiliated.SendAsync(applyDenied)).StatusCode);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable,(await unaffiliated.GetAsync("/health/ready")).StatusCode);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable,(await unaffiliated.GetAsync("/r/0")).StatusCode);
         }finally{Directory.Delete(directory,true);}
     }
     [Fact]

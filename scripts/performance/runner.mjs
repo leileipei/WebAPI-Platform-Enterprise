@@ -6,14 +6,13 @@ import {exportInputs} from './sources.mjs';
 import {buildMatrix} from './matrix.mjs';
 import {cellKey} from './report.mjs';
 import {scanPublicEvidence,removePrivateOwner} from './secrets.mjs';
-import {resourceId} from './management.mjs';
 import {verifyEnvironment} from './environment.mjs';
 import {retainSqlAudit} from './audit.mjs';
 import {validateClassificationManifest} from './classification.mjs';
 import {verifyBaselineCompletion} from './completion.mjs';
 import {runWithContainerResources,verifyResourceDiagnosticCompletion} from './resources.mjs';
 import {verifyExplainCompletion} from './explain.mjs';
-import {privateJson,evidence,docker,pickSubnet,assembleValidation,build,waitReady,runPrivateWorkload,retainOwnerFailureDiagnostics,activateGatewayFixture} from "./runner-support.mjs";
+import {privateJson,writeGatewayHostConfigs,evidence,docker,pickSubnet,assembleValidation,build,waitReady,runPrivateWorkload,retainOwnerFailureDiagnostics,activateGatewayFixture} from "./runner-support.mjs";
 export async function runPerformance(options,repo){
   if(options.mode==='compare'||options.mode==='validate'&&options.diagnostic==='compare')return (await import('./comparison-runner.mjs')).runComparison(options,repo);
   if(options.mode==='migration'||options.mode==='validate'&&options.diagnostic==='migration')return (await import('./migration-runner.mjs')).runMigration(options,repo);
@@ -52,15 +51,13 @@ export async function runPerformance(options,repo){
     const secret=(await fs.readFile(path.join(manifest.directory,'postgres-password'),'utf8')).trim();
     const connection=`Host=postgres;Database=webapi_performance;Username=webapi;Password=${secret};Maximum Pool Size=32;Timeout=30;Include Error Detail=false`;
     const seed=20261009;const cryptoStart=options.windowStart??new Date(Date.now()-60000).toISOString(),cryptoEnd=options.windowEnd??new Date(Date.now()+20*3600000).toISOString();
-    const envId=resourceId(seed,'environment',0);
     const common={'urls':'http://0.0.0.0:8080','Performance:PrivateDirectory':'/private','Redis:Connection':'redis:6379,abortConnect=false','Observability:Enabled':'false','Upstream:AllowedOrigins:0':'http://backend:8080'};
     const auditConfig=diagnostic?{'Performance:ExplainEnabled':'true','Performance:DiagnosticMode':'explain'}:{};if(options['sql-audit']){
       if(options.mode!=='validate')throw Error('SQL audit is not permitted during measurement');
       await fs.mkdir(path.join(manifest.directory,'sql-audit'),{mode:0o700});auditConfig['Performance:SqlAuditDirectory']='/private/sql-audit';
     }
     await privateJson(path.join(manifest.directory,'host-backend.json'),common);
-    await privateJson(path.join(manifest.directory,'host-controlplane.json'),{...common,...auditConfig,'ConnectionStrings:WebApi':connection,'Authentication:LoginProtection:HmacSecretFile':'/private/login-hmac','Authentication:LoginProtection:RedisPrefix':'performance-'+manifest.owner,'DataProtection:KeysDirectory':'/private/data-protection','DataProtection:ApplicationName':manifest.project});
-    for(const name of ['gateway-a','gateway-b'])await privateJson(path.join(manifest.directory,`host-${name}.json`),{...common,'Gateway:EnvironmentId':envId,'Gateway:NodeName':name,'Gateway:SecretFile':'/private/gateway-secret','Gateway:LkgDirectory':'/private/lkg-'+name,'Gateway:ControlPlaneUrl':'http://controlplane:8080','Gateway:AutomaticUpdates':'false'});
+    const envId=await writeGatewayHostConfigs(manifest.directory,seed,common,{...auditConfig,'ConnectionStrings:WebApi':connection,'Authentication:LoginProtection:HmacSecretFile':'/private/login-hmac','Authentication:LoginProtection:RedisPrefix':'performance-'+manifest.owner,'DataProtection:KeysDirectory':'/private/data-protection','DataProtection:ApplicationName':manifest.project});
     await compose('up','-d','--wait','postgres','redis');
     const scales=resourceDiagnostic?[100,10000]:options.mode==='validate'?[100]:diagnostic?[100,10000]:[100,1000,10000];
     for(const scale of scales){

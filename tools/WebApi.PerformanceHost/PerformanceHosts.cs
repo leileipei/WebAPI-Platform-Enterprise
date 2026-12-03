@@ -9,6 +9,7 @@ using WebApi.ControlPlane;
 using WebApi.Domain.Runtime;
 using WebApi.Gateway;
 using WebApi.Gateway.Configuration;
+using WebApi.Gateway.Workers;
 using WebApi.Infrastructure.Persistence;
 
 namespace WebApi.PerformanceHost;
@@ -79,11 +80,15 @@ internal sealed class PerformanceStartupFilter(IConfiguration configuration,Requ
                         stage="file-read";bytes=await File.ReadAllBytesAsync(file,context.RequestAborted);
                         stage="snapshot-parse";var settings=context.RequestServices.GetRequiredService<GatewaySettings>();var snapshot=SnapshotValidator.ParsePayload(bytes,settings.EnvironmentId);
                         var envelope=new SnapshotEnvelope(Guid.NewGuid(),request.Sequence,snapshot.ConfigVersion,Convert.ToHexStringLower(SHA256.HashData(bytes)),bytes.Length);
+                        // Manual fixture activation still needs the gateway's authenticated control-plane policy.
+                        stage="node-admission";
+                        await context.RequestServices.GetRequiredService<NodeClient>().RegisterAsync(context.RequestAborted);
                         stage="activate";var result=await activation.ApplyAsync(envelope,bytes,context.RequestAborted);
                         context.Response.StatusCode=result.Applied?200:409;await context.Response.WriteAsJsonAsync(result,context.RequestAborted);return;
-                    }catch(Exception error)when(error is JsonException or IOException or InvalidDataException or ApiException or ArgumentException) {
+                    }catch(Exception error)when(error is JsonException or IOException or InvalidDataException or ApiException or ArgumentException ||
+                        stage=="node-admission" && (error is HttpRequestException || error is OperationCanceledException && !context.RequestAborted.IsCancellationRequested)) {
                         var retained=await RetainActivationFailure(directory,stage,error,request?.Sequence,bytes);
-                        context.Response.StatusCode=400;await context.Response.WriteAsJsonAsync(new {stage,errorType=error.GetType().Name,diagnosticRetained=retained},context.RequestAborted);return;
+                        context.Response.StatusCode=stage=="node-admission"?503:400;await context.Response.WriteAsJsonAsync(new {stage,errorType=error.GetType().Name,diagnosticRetained=retained},context.RequestAborted);return;
                     }
                 }
                 context.Response.StatusCode=404;return;

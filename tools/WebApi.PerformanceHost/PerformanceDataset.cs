@@ -29,7 +29,8 @@ public static partial class PerformanceDataset
     public static RuntimeSnapshot SnapshotLowerBound(DatasetSpec spec)
     {
         Guid Id(string kind,int i)=>ResourceId(spec.Seed,kind,i);
-        var env=Id("environment",0);var clusterCount=spec.Scale/10;var applicationCount=spec.Scale==10000?5000:spec.Scale;
+        // Live gateways use the project's test environment. The management paging fixture measures the dev environment's historical nodes.
+        var env=Id("environment",1);var clusterCount=spec.Scale/10;var applicationCount=spec.Scale==10000?5000:spec.Scale;
         var clusters=Enumerable.Range(0,clusterCount).Select(i=>new RuntimeCluster(Id("cluster",i),env,"RoundRobin",false,"/",30,
             [new(Id("destination",i*2),"http://backend:8080/",1),new(Id("destination",i*2+1),"http://backend:8080/",1)])).ToArray();
         var routes=Enumerable.Range(0,spec.Scale).Select(i=>new RuntimeRoute(Id("route",i),Id("api",i%applicationCount),Id("version",i%applicationCount),clusters[i%clusterCount].Id,$"/r/{i}",["GET"],0,30000,true)).ToArray();

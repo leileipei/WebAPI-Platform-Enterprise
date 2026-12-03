@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {validateOwner} from './owner.mjs';
+import {gatewayNames,validateOwner} from './owner.mjs';
 async function files(directory){
   const result=[];
   for(const entry of await fs.readdir(directory,{withFileTypes:true})){
@@ -12,7 +12,7 @@ async function files(directory){
 }
 export async function scanPublicEvidence(publicDirectory,privateDirectory){
   const values=new Set();
-  for(const name of ['postgres-password','login-hmac','probe-token','admin-password','gateway-secret','rsa.pem','ec.pem']){
+  for(const name of ['postgres-password','login-hmac','probe-token','admin-password','gateway-secret',...gatewayNames.map(node=>node+'-secret'),'rsa.pem','ec.pem']){
     try {const value=(await fs.readFile(path.join(privateDirectory,name),'utf8')).trim();if(value)values.add(value);}catch(error){if(error.code!=='ENOENT')throw error;}
   }
   const scales=path.join(privateDirectory,'scales');

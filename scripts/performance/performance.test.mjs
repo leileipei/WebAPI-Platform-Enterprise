@@ -89,6 +89,18 @@ test('owner_secrets_have_private_modes_and_standard_base64_hmac',async()=>{
     assert.equal(fs.statSync(owned.directory).mode&0o777,0o700);
     const secret=fs.readFileSync(path.join(owned.directory,'login-hmac'),'utf8');
     assert.match(secret,/^[A-Za-z0-9+/]{43}=$/);assert.equal(Buffer.from(secret,'base64').length,32);
+    const {writeGatewayHostConfigs}=await import('./runner-support.mjs');
+    const environment=await writeGatewayHostConfigs(owned.directory,20261009,{},{});
+    const config=name=>JSON.parse(fs.readFileSync(path.join(owned.directory,'host-'+name+'.json'),'utf8'));
+    const control=config('controlplane'), keys=new Set();
+    for(const [index,name] of ['gateway-a','gateway-b'].entries()){
+      const gateway=config(name), prefix='Nodes:Enrollments:'+index+':';
+      assert.equal(control[prefix+'NodeName'],gateway['Gateway:NodeName']);
+      assert.equal(control[prefix+'EnvironmentId'],environment);assert.equal(gateway['Gateway:EnvironmentId'],environment);
+      assert.equal(control[prefix+'SecretFile'],gateway['Gateway:SecretFile']);
+      keys.add(fs.readFileSync(path.join(owned.directory,path.basename(gateway['Gateway:SecretFile'])),'utf8'));
+    }
+    assert.equal(keys.size,2);assert.ok(!keys.has(fs.readFileSync(path.join(owned.directory,'probe-token'),'utf8')));
     for(const name of fs.readdirSync(owned.directory))assert.equal(fs.statSync(path.join(owned.directory,name)).mode&0o777,0o600);
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
@@ -202,6 +214,11 @@ test('evidence_secret_scan_reports_count_without_exposing_the_secret',async()=>{
   try {
     const secret='secret-canary-not-for-evidence';fs.writeFileSync(path.join(priv,'postgres-password'),secret);fs.writeFileSync(path.join(pub,'report.json'),JSON.stringify({leaked:secret}));
     const result=await scanPublicEvidence(pub,priv);assert.ok(result.violations>0);assert.equal(JSON.stringify(result).includes(secret),false);
+    for(const name of ['gateway-secret','gateway-a-secret','gateway-b-secret']){
+      const value='private-enrollment-'+name;fs.writeFileSync(path.join(priv,name),value);
+      fs.writeFileSync(path.join(pub,'report.json'),JSON.stringify({leaked:value}));
+      const found=await scanPublicEvidence(pub,priv);assert.equal(found.violations,1);assert.equal(JSON.stringify(found).includes(value),false);
+    }
     fs.writeFileSync(path.join(pub,'report.json'),'{}');assert.equal((await scanPublicEvidence(pub,priv)).violations,0);
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
@@ -307,13 +324,19 @@ test('startup_failure_diagnostics_validate_owner_before_logs_and_export_only_sel
 
 test('activation_failure_preserves_private_response_and_only_selected_public_metadata',async()=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'performance-activation-')),owner=await createOwner(root),output=path.join(root,'public');fs.mkdirSync(output);
- const canary='activation-private-canary',server=createServer((req,res)=>{res.writeHead(400,{'Content-Type':'application/json'});res.end(JSON.stringify({stage:'snapshot-parse',errorType:'ApiException',diagnosticRetained:true,exception:canary}));});
+ const canary='activation-private-canary';let failure={status:400,stage:'snapshot-parse',errorType:'ApiException'};
+ const server=createServer((req,res)=>{res.writeHead(failure.status,{'Content-Type':'application/json'});res.end(JSON.stringify({...failure,diagnosticRetained:true,exception:canary}));});
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  try{
   const {activateGatewayFixture}=await import('./runner-support.mjs');await assert.rejects(()=>activateGatewayFixture({manifest:owner,output,url:'http://127.0.0.1:'+server.address().port,node:'gateway-a',token:canary,profile:'no-grant',sequence:40}),/400/);
   const file=path.join(output,'gateway-activation-failure.json');assert.equal(fs.existsSync(file),true,'Failed activation must retain selected public stage metadata');
   const selected=JSON.parse(fs.readFileSync(file,'utf8'));assert.equal(selected.stage,'snapshot-parse');assert.equal(selected.errorType,'ApiException');assert.equal(selected.status,400);assert.equal(JSON.stringify(selected).includes(canary),false);
   const privateFile=path.join(owner.directory,'activation-response-gateway-a-40.json');assert.equal(fs.statSync(privateFile).mode&0o777,0o600);assert.equal(JSON.parse(fs.readFileSync(privateFile,'utf8')).body.includes(canary),true);
+  failure={status:503,stage:'node-admission',errorType:'HttpRequestException'};
+  await assert.rejects(()=>activateGatewayFixture({manifest:owner,output,url:'http://127.0.0.1:'+server.address().port,node:'gateway-b',token:canary,profile:'apikey',sequence:41}),/503 at node-admission/);
+  const admission=JSON.parse(fs.readFileSync(file,'utf8'));
+  assert.equal(admission.errorType,'HttpRequestException');assert.equal(admission.status,503);
+  assert.equal(JSON.stringify(admission).includes(canary),false);
  }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));fs.rmSync(root,{recursive:true,force:true});}
 });
 
