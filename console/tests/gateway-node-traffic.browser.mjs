@@ -122,6 +122,15 @@ for(const detail of [false,true]){
   await target.getByText('准入已允许 · 网关已降级',{exact:true}).waitFor();
  });
 
+ test((detail?'node detail':'node list')+' waits for overlapping old instances to confirm they have stopped',async t=>{
+  const {page,row,target}=await fixture(t,detail,{trafficConfirmed:false,pendingTrafficRetirements:1});
+  await target.getByText('流量策略待确认 · 1 个旧实例尚未确认停流',{exact:true}).waitFor();
+  row.pendingTrafficRetirements=0;
+  row.trafficConfirmed=true;
+  await page.clock.fastForward(5100);
+  await target.getByText('接流已生效',{exact:true}).waitFor();
+ });
+
  test((detail?'node detail':'node list')+' keeps the stored policy visible while a disabled identity cannot change it',async t=>{
   const {page,row,writes,target}=await fixture(t,detail,{enabled:false,trafficIsolated:false});
   const isolate=button(target,'隔离流量');

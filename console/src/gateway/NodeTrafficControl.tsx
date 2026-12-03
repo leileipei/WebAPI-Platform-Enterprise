@@ -12,12 +12,14 @@ export type TrafficNode = {
   instanceId?:string;
   trafficIsolated?:boolean;
   trafficConfirmed?:boolean;
+  pendingTrafficRetirements?:number;
   trafficETag?:string;
 };
 
 function trafficState(node:TrafficNode) {
   const unavailable = !node.enabled ? '身份停用' : node.offline ? '节点离线' : '';
   let status = '流量状态未上报';
+  if ((node.pendingTrafficRetirements ?? 0) > 0) return `流量策略待确认 · ${node.pendingTrafficRetirements} 个旧实例尚未确认停流`;
   if (typeof node.trafficIsolated==='boolean' && typeof node.trafficConfirmed==='boolean') {
     if (!node.trafficConfirmed) status=node.trafficIsolated?'摘流待确认':'恢复待确认';
     else if (unavailable) status=node.trafficIsolated?'上次确认已摘流':'上次确认可接流';
