@@ -38,7 +38,15 @@ async function fixture(t) {
     if (path === '/auth/csrf') return reply({token:'test-csrf'});
     if (path === '/scope-tree') return reply({...tree, environments:Object.values(records)});
     if (path.startsWith('/projects/') && path.endsWith('/environments')) {
-      const items = Object.values(records).filter(row => row.projectId === path.split('/')[2]);
+      const projectId=path.split('/')[2];
+      if (request.method()==='POST') {
+        const body=request.postDataJSON();
+        const created={...production,...body,id:'created',projectId,revision:1};
+        records.created=created;
+        writes.push({id:created.id,body,method:'POST'});
+        return reply(created,201);
+      }
+      const items = Object.values(records).filter(row => row.projectId === projectId);
       return reply({items, total:items.length, page:1, pageSize:50});
     }
     const row = records[path.split('/')[2]];
@@ -154,6 +162,48 @@ test('a scope change before the confirmed write is sent cancels the old environm
   await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
   assert.equal(writes.length,0,'the old environment must receive no write after the scope changes');
   assert.equal(records.prod.releasePolicyId,policyA);
+});
+
+test('a confirmed production write stops while the scope tree is still refreshing even when CSRF returns first', async t => {
+  const {page, records, writes, editor, confirmation, edit, review} = await fixture(t);
+  await edit(records.prod);
+  await editor.getByLabel(/^审批模板 ID/).fill(policyB);
+  await review();
+  const waitingCsrf=Promise.withResolvers(),waitingTree=Promise.withResolvers();
+  await page.route('**/api/v1/auth/csrf',route=>waitingCsrf.resolve(route),{times:1});
+  await button(confirmation,'确认保存').click();
+  const csrf=await waitingCsrf.promise;
+  await page.route('**/api/v1/scope-tree',route=>waitingTree.resolve(route),{times:1});
+  await button(page,'刷新会话与权限').dispatchEvent('click');
+  const scopeTree=await waitingTree.promise;
+  try {
+    assert.equal(await page.getByLabel('当前项目',{exact:true}).inputValue(),'project');
+    await csrf.fulfill({json:{token:'fixture-csrf'}});
+    await (await csrf.request().response())?.finished();
+    await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
+    assert.equal(writes.length,0,'the pending scope tree must invalidate the write before CSRF returns');
+    assert.equal(records.prod.releasePolicyId,policyA);
+    assert.equal(await editor.isVisible(),false);
+  } finally { await scopeTree.fallback(); }
+});
+
+test('the initial scope load permits normal environment creation and editing', async t => {
+  const {page, records, writes, editor, edit}=await fixture(t);
+  await button(page,'＋ 新建').click();
+  const create=page.getByRole('dialog',{name:'新建环境',exact:true});
+  await create.getByLabel(/^环境编码/).fill('NEW');
+  await create.getByLabel(/^环境名称/).fill('新建环境');
+  await button(create,'保存').click();
+  await create.waitFor({state:'hidden'});
+  assert.equal(writes[0].method,'POST');
+  assert.equal(records.created.projectId,'project');
+  await edit(records.created);
+  await editor.getByLabel(/^环境名称/).fill('已编辑环境');
+  await button(editor,'保存').click();
+  await editor.waitFor({state:'hidden'});
+  assert.equal(writes.length,2);
+  assert.equal(records.created.name,'已编辑环境');
+  assert.equal(records.created.revision,2);
 });
 
 test('a nonproduction policy edit and production display-only changes keep single-step save', async t => {

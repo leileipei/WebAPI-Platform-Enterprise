@@ -8,6 +8,7 @@ export type TrafficNode = {
   environmentId:string;
   enabled:boolean;
   offline:boolean;
+  status:string;
   instanceId?:string;
   trafficIsolated?:boolean;
   trafficConfirmed?:boolean;
@@ -20,7 +21,13 @@ function trafficState(node:TrafficNode) {
   if (typeof node.trafficIsolated==='boolean' && typeof node.trafficConfirmed==='boolean') {
     if (!node.trafficConfirmed) status=node.trafficIsolated?'摘流待确认':'恢复待确认';
     else if (unavailable) status=node.trafficIsolated?'上次确认已摘流':'上次确认可接流';
-    else status=node.trafficIsolated?'摘流已生效':'接流已生效';
+    else if (node.trafficIsolated) status='摘流已生效';
+    else switch (node.status) {
+      case 'Ready': status='接流已生效'; break;
+      case 'NotReady': status='准入已允许 · 网关未就绪'; break;
+      case 'Degraded': status='准入已允许 · 网关已降级'; break;
+      default: status='准入已允许 · 就绪状态未知';
+    }
   }
   return unavailable ? unavailable+' · '+status : status;
 }

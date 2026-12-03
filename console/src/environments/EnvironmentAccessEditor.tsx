@@ -24,7 +24,7 @@ function productionConfirmation(original:Record<string,any>, draft:Record<string
 
 export function EnvironmentAccessEditor({environment,onSaved,onClose}:{environment:Partial<Resource>&{projectId:string};onSaved:()=>void;onClose:()=>void}){
  const ws=useWorkspace(),session=useSession();const project=ws.tree.projects.find(p=>p.id===environment.projectId);const scope=project?.organizationId?{organizationId:project.organizationId,projectId:project.id,environmentId:environment.id||undefined}:undefined;
- const authorized=!!scope&&ws.projectId===environment.projectId&&ws.organizationId===scope.organizationId&&session.canAct('environment.write',scope),
+ const authorized=ws.scopeReady&&!!scope&&ws.projectId===environment.projectId&&ws.organizationId===scope.organizationId&&session.canAct('environment.write',scope),
    identity=JSON.stringify([environment.id||environment.projectId,ws.organizationId,ws.projectId,ws.environmentId,session.user?.id,session.user?.rolePermissions,session.user?.scopes]);
  const[state,dispatch]=useReducer(accessReducer,createAccessState(identity,authorized));const originalIdentity=useRef(identity);
  const requests=useRef<AbortController|null>(null);

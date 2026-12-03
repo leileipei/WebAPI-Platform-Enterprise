@@ -104,6 +104,24 @@ for(const detail of [false,true]){
   assert.deepEqual(writes.map(w=>w.body),[{isolated:false}]);
  });
 
+ test((detail?'node detail':'node list')+' distinguishes confirmed admission from a NotReady gateway and keeps isolation effective',async t=>{
+  const {page,row,target}=await fixture(t,detail,{status:'NotReady'});
+  const label='准入已允许 · 网关未就绪';
+  assert.ok(await target.getByText(label,{exact:true}).isVisible(),'an admission acknowledgement alone cannot make a NotReady node serve traffic');
+  assert.equal(await target.getByText('接流已生效',{exact:true}).count(),0);
+  await button(target,'隔离流量').click();
+  await target.getByText('摘流已生效',{exact:true}).waitFor();
+  assert.equal(await target.getByText(label,{exact:true}).count(),0);
+  await button(target,'恢复流量').click();
+  await target.getByText(label,{exact:true}).waitFor();
+  row.status='Ready';
+  await page.clock.fastForward(5100);
+  await target.getByText('接流已生效',{exact:true}).waitFor();
+  row.status='Degraded';
+  await page.clock.fastForward(5100);
+  await target.getByText('准入已允许 · 网关已降级',{exact:true}).waitFor();
+ });
+
  test((detail?'node detail':'node list')+' keeps the stored policy visible while a disabled identity cannot change it',async t=>{
   const {page,row,writes,target}=await fixture(t,detail,{enabled:false,trafficIsolated:false});
   const isolate=button(target,'隔离流量');
