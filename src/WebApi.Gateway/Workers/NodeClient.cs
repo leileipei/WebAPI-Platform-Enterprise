@@ -14,10 +14,14 @@ using WebApi.Gateway.Security;
 namespace WebApi.Gateway.Workers;
 public sealed class NodeClient : IDisposable
 {
-    private readonly GatewaySettings settings;private readonly HttpClient client;private readonly SemaphoreSlim registration=new(1,1);public Guid? NodeId {get;private set;}
+    private readonly GatewaySettings settings;private readonly HttpClient client;private readonly SemaphoreSlim registration=new(1,1);
+    private readonly object registrationState = new();
     private readonly TrafficAdmissionStore? traffic;
     private readonly TrafficProcessOwner? trafficOwner;
     private Guid? registeredId;
+    private Guid? activeNodeId;
+    private Guid? RegisteredId { get { lock (registrationState) return registeredId; } }
+    public Guid? NodeId { get { lock (registrationState) return activeNodeId; } }
     private readonly SemaphoreSlim trafficDelivery = new(1,1);
     private readonly SemaphoreSlim stopDelivery = new(1,1);
     private readonly ILogger<NodeClient>? logger;
@@ -64,14 +68,28 @@ public sealed class NodeClient : IDisposable
             using var response = await client.PostAsJsonAsync("/internal/v1/nodes/register",
                 new RegisterNodeRequest(settings.EnvironmentId,settings.NodeName,settings.InstanceId,appVersion,snapshotSchemas,
                     securityCapabilities,traffic is null ? null : 1,trafficOwner?.PreviousStoppedInstance), ct);
-            await EnsureCurrentAsync(response, registeredId, ct);
+            await EnsureCurrentAsync(response, RegisteredId, ct);
             var receipt = await response.Content.ReadFromJsonAsync<RegisteredNode>(ct);
             if (receipt is null || receipt.NodeId == Guid.Empty || receipt.EnvironmentId != settings.EnvironmentId || receipt.InstanceId != settings.InstanceId)
                 throw new InvalidDataException("Invalid node registration receipt.");
-            registeredId = receipt.NodeId;
-            trafficOwner?.Registered(receipt.NodeId);
+            lock (registrationState)
+            {
+                trafficOwner?.Registered(receipt.NodeId);
+                registeredId = receipt.NodeId;
+                if (traffic?.Stopped == true)
+                {
+                    // Shutdown can finish while the control plane is still returning this registration.
+                    trafficOwner?.SaveStop(receipt.NodeId);
+                    throw new InvalidOperationException("This gateway instance has stopped admitting traffic.");
+                }
+            }
             await SynchronizeTrafficAsync(receipt.NodeId, ct);
-            NodeId = receipt.NodeId;
+            lock (registrationState)
+            {
+                if (traffic?.Stopped == true)
+                    throw new InvalidOperationException("This gateway instance has stopped admitting traffic.");
+                activeNodeId = receipt.NodeId;
+            }
             await FlushStopReceiptsAsync(receipt.NodeId, ct);
         }
         finally { registration.Release(); }
@@ -105,7 +123,7 @@ public sealed class NodeClient : IDisposable
     public async Task<bool> AckAsync(SnapshotEnvelope envelope,bool success,string? code,CancellationToken ct)
     {await RegisterAsync(ct);using var response=await (securityClient??client).PostAsJsonAsync($"/internal/v1/nodes/{NodeId}/ack",new NodeAck(settings.InstanceId,envelope.ReleaseId,envelope.ConfigVersion,envelope.DeploymentSequence,envelope.PayloadHash,DateTimeOffset.UtcNow,success,code),ct);if(response.StatusCode==HttpStatusCode.Conflict) {await ObserveRetirementAsync(response,NodeId,ct);return false;}response.EnsureSuccessStatusCode();return true;}
     public async Task HeartbeatAsync(RuntimeGenerationStore store,CancellationToken ct,IGovernanceAdmissionStateProvider? governance=null)
-    {if (traffic?.Stopped == true) { if (registeredId is Guid id) await FlushStopReceiptsAsync(id,ct); return; }
+    {if (traffic?.Stopped == true) { if (RegisteredId is Guid id) await FlushStopReceiptsAsync(id,ct); return; }
         await RegisterAsync(ct);var generation=store.Current;var ready=generation is not null && (traffic?.CanServe ?? true) && GovernanceReadiness.CanUse(generation,governance);using var response=await client.PostAsJsonAsync($"/internal/v1/nodes/{NodeId}/heartbeat",new NodeHeartbeat(settings.InstanceId,generation?.Envelope.ConfigVersion??0,generation?.Envelope.DeploymentSequence??0,ready?"Ready":"NotReady",snapshotSchemas,securityCapabilities,SampleDiagnostics(),traffic is null ? null : traffic.Revision ?? -1),ct);await EnsureCurrentAsync(response,NodeId,ct);
         if(response.Headers.Contains("X-WebApi-Traffic-Update")) await SynchronizeTrafficAsync(NodeId!.Value,ct);
         if(response.Headers.Contains("X-WebApi-Pending-Operation")) maintenance.Writer.TryWrite(true);
@@ -147,15 +165,16 @@ public sealed class NodeClient : IDisposable
     internal async Task StopTrafficAsync(CancellationToken ct)
     {
         traffic?.Stop();
-        if (traffic is not null && registeredId is Guid id) await ReportStopAsync(id, ct);
+        if (traffic is not null && RegisteredId is Guid id) await ReportStopAsync(id, ct);
     }
 
     private async Task ReportStopAsync(Guid nodeId, CancellationToken ct)
     {
+        var saved = trafficOwner?.SaveStop(nodeId) == true;
         await stopDelivery.WaitAsync(ct);
         try
         {
-            var stored = trafficOwner?.SaveStop(nodeId) == true ? trafficOwner.CurrentStop(nodeId) : null;
+            var stored = saved ? trafficOwner!.CurrentStop(nodeId) : null;
             using var response = await SendStopAsync(nodeId, settings.InstanceId, ct);
             response.EnsureSuccessStatusCode();
             if (stored is not null) trafficOwner!.Delivered(stored);

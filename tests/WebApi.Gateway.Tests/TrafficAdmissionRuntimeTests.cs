@@ -15,10 +15,11 @@ using WebApi.Gateway.Tests.Support;
 using WebApi.Gateway.Workers;
 using WebApi.Infrastructure.Persistence.Entities;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace WebApi.Gateway.Tests;
 
-public sealed class TrafficAdmissionRuntimeTests
+public sealed class TrafficAdmissionRuntimeTests(ITestOutputHelper output)
 {
     [Theory]
     [InlineData(412, 1, 2, true)]
@@ -161,6 +162,77 @@ public sealed class TrafficAdmissionRuntimeTests
     }
 
     [Fact]
+    public async Task CancelledShutdownPersistsTheRegisteredStopBeforeNetworkDelivery()
+        => await CheckInterruptedStopAsync(registrationInFlight: false);
+
+    [Fact]
+    public async Task ARegistrationReceiptArrivingAfterShutdownPersistsTheStoppedInstance()
+        => await CheckInterruptedStopAsync(registrationInFlight: true);
+
+    private static async Task CheckInterruptedStopAsync(bool registrationInFlight)
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        var registerArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var returnRegistration = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var node = Guid.NewGuid();
+            var environment = Guid.NewGuid();
+            var old = Guid.NewGuid();
+            var delivered = new List<Guid>();
+            var applied = new List<Guid>();
+            var builder = WebApplication.CreateBuilder();
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            builder.Logging.ClearProviders();
+            await using var server = builder.Build();
+            server.MapPost("/internal/v1/nodes/register", async (RegisterNodeRequest request) => {
+                if (registrationInFlight && request.InstanceId == old)
+                {
+                    registerArrived.TrySetResult();
+                    await returnRegistration.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                return Results.Ok(new RegisteredNode(node, environment, request.InstanceId));
+            });
+            var route = $"/internal/v1/nodes/{node}/traffic-admission";
+            server.MapGet(route, () => Results.Ok(new TrafficAdmissionPolicy(node, environment, "gateway", 1, false, [])));
+            server.MapPost(route + "/ack", (TrafficAdmissionAck ack) => { applied.Add(ack.InstanceId); return Results.NoContent(); });
+            server.MapPost(route + "/stopped", (TrafficInstanceStopped stop) => { delivered.Add(stop.InstanceId); return Results.NoContent(); });
+            await server.StartAsync();
+            var secret = Path.Combine(dir.FullName, "node.secret");
+            await File.WriteAllTextAsync(secret, Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
+            var settings = new GatewaySettings(environment, "gateway", secret, dir.FullName, new Uri(GatewayFixture.Url(server)), false, old);
+            using (var owner = new TrafficProcessOwner(settings))
+            using (var client = new NodeClient(settings, traffic: new(settings, NullLogger<TrafficAdmissionStore>.Instance, owner), trafficOwner: owner))
+            {
+                var registration = client.RegisterAsync();
+                if (registrationInFlight)
+                {
+                    await registerArrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    await client.StopTrafficAsync(new CancellationToken(canceled: true));
+                    returnRegistration.TrySetResult();
+                    await Assert.ThrowsAsync<InvalidOperationException>(() => registration);
+                    Assert.Null(client.NodeId);
+                }
+                else
+                {
+                    await registration;
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.StopTrafficAsync(new CancellationToken(canceled: true)));
+                }
+                Assert.Equal(old, Assert.Single(owner.Pending(node)).Instance);
+                Assert.Empty(delivered);
+            }
+            var next = settings with { InstanceId = Guid.NewGuid() };
+            using var replacement = new TrafficProcessOwner(next);
+            using var nextClient = new NodeClient(next, traffic: new(next, NullLogger<TrafficAdmissionStore>.Instance, replacement), trafficOwner: replacement);
+            await nextClient.RegisterAsync();
+            Assert.Equal(registrationInFlight ? new[] { next.InstanceId } : new[] { old, next.InstanceId }, applied);
+            Assert.Equal(old, Assert.Single(delivered));
+            Assert.Empty(replacement.Pending(node));
+        }
+        finally { returnRegistration.TrySetResult(); dir.Delete(true); }
+    }
+
+    [Fact]
     public void ARestoredSignedStopRequiresTheRecordedEnrollmentWithoutInferringTheVolumesLastOwner()
     {
         var dir = Directory.CreateTempSubdirectory();
@@ -247,6 +319,7 @@ public sealed class TrafficAdmissionRuntimeTests
         var remaining = Assert.Single(replacement.GetRequiredService<TrafficProcessOwner>().Pending(node));
         Assert.Equal(unknownAfterRestore, remaining.Instance);
         Assert.Equal(1, requests.Conflicts);
+        Assert.True(requests.Confirmed > 0);
         var attempts = requests.Attempts;
         Assert.True(attempts >= 2);
         await Heartbeat(fixture, 0);
@@ -258,12 +331,16 @@ public sealed class TrafficAdmissionRuntimeTests
         var traffic = properties.RootElement.GetProperty("trafficAdmission");
         Assert.Equal(traffic.GetProperty("revision").GetInt64(), traffic.GetProperty("appliedRevision").GetInt64());
         Assert.Equal(replacement.GetRequiredService<GatewaySettings>().InstanceId, traffic.GetProperty("appliedInstance").GetGuid());
+        output.WriteLine($"Historical stops: HTTP 409={requests.Conflicts}, HTTP 204={requests.Confirmed}, unknown receipt retained={remaining.Instance == unknownAfterRestore}. " +
+            $"Isolated gateway: business={(int)blocked.StatusCode}, ready={(int)ready.StatusCode}, live={(int)live.StatusCode}; peer business={(int)peer.StatusCode}. " +
+            $"Immediate heartbeat retries={requests.Attempts - attempts}.");
     }
 
     private sealed class StopRequestCounter : IStartupFilter
     {
         internal int Attempts;
         internal int Conflicts;
+        internal int Confirmed;
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
         {
             app.Use(async (context, onward) =>
@@ -274,6 +351,7 @@ public sealed class TrafficAdmissionRuntimeTests
                     context.Response.OnStarting(() =>
                     {
                         if (context.Response.StatusCode == 409) Interlocked.Increment(ref Conflicts);
+                        if (context.Response.StatusCode == 204) Interlocked.Increment(ref Confirmed);
                         return Task.CompletedTask;
                     });
                 }
