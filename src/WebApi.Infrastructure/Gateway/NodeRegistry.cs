@@ -13,6 +13,8 @@ namespace WebApi.Infrastructure.Gateway;
 public sealed class NodeRegistry(WebApiDbContext db,NodeIdentityService identities,
     IGovernanceRecoveryContinuity? continuity=null,GovernanceDeliverySettings? governanceDelivery=null,PublishSettings? publication=null)
 {
+    public bool TrafficUpdateRequired { get; private set; }
+
     public async Task<RegisteredNode> RegisterAsync(RegisterNodeRequest request,string secret,CancellationToken ct=default)
     {
         var hash=identities.EnrollmentHash(request.EnvironmentId,request.NodeName,secret);if(!Regex.IsMatch(request.NodeName,"^[a-zA-Z0-9_.-]{1,128}$")||request.AppVersion.Length is <1 or >64) throw new ApiException(422,"invalid_node","节点名称或版本格式不合法。");
@@ -24,11 +26,37 @@ public sealed class NodeRegistry(WebApiDbContext db,NodeIdentityService identiti
         var node=await db.Set<GatewayNode>().SingleOrDefaultAsync(n=>n.EnvironmentId==request.EnvironmentId&&n.NodeName==request.NodeName,ct);
         if(node is null) {node=new() {EnvironmentId=request.EnvironmentId,NodeName=request.NodeName,IdentityHash=hash,Status="NotReady"};db.Add(node);}
         else if(!node.Enabled||node.IdentityHash!=hash) throw NodeIdentityService.Denied();
+        var trafficState = NodeTrafficState.Read(node);
+        if (request.TrafficProtocol != 1 && (trafficState.Protocol == 1 || trafficState.AppliedRevision.HasValue || trafficState.Revision > 0 ||
+            await (from env in db.Set<EnvironmentRecord>() join project in db.Set<Project>() on env.ProjectId equals project.Id
+                from app in db.Set<ApplicationRecord>()
+                where env.Id == request.EnvironmentId && app.OrganizationId == project.OrganizationId &&
+                    (app.ProjectId == null || app.ProjectId == env.ProjectId) && app.Status == "Disabled" select app.Id).AnyAsync(ct)))
+            throw new ApiException(409, "gateway_traffic_capability_required", "请使用支持流量准入确认的网关程序。");
+        if (request.TrafficProtocol == 1 && trafficState.Protocol != 1)
+        {
+            trafficState = trafficState with { Protocol = 1 };
+            trafficState.Write(node);
+        }
+        if (trafficState.StoppedInstance == request.InstanceId)
+            throw new ApiException(409, "retired_node_instance", "节点实例已停止，请以新的实例标识注册。");
         var priorInstance=node.InstanceId;
         var instanceChanged=node.InstanceId!=request.InstanceId.ToString();
         if(instanceChanged)
         {
             if(!string.IsNullOrEmpty(priorInstance)) await GatewayOperationService.CancelAsync(db,node.Id,ct);
+            if (Guid.TryParse(priorInstance, out var previousTrafficInstance))
+            {
+                trafficState = trafficState.AfterReplacement(previousTrafficInstance);
+                if (request.TrafficProtocol == 1 && request.PreviousStoppedInstance is Guid stopped &&
+                    trafficState.RetiringInstances is { } retiring && retiring.Contains(stopped))
+                {
+                    trafficState = trafficState with { RetiringInstances = retiring.Where(id => id != stopped).ToArray() };
+                    db.Add(new GatewayNodeEvent { GatewayNodeId = node.Id, EventType = "traffic.instance.handover",
+                        Message = "独占节点卷已交接", Detail = JsonSerializer.Serialize(new { stoppedInstanceId = stopped, instanceId = request.InstanceId }) });
+                }
+                trafficState.Write(node);
+            }
             var instanceText=request.InstanceId.ToString();
             var retired=await db.Database.SqlQuery<bool>($"""
                 SELECT EXISTS(SELECT 1 FROM gateway_node_events WHERE gateway_node_id={node.Id} AND event_type='registered' AND detail->>'instanceId'={instanceText})
@@ -88,6 +116,8 @@ public sealed class NodeRegistry(WebApiDbContext db,NodeIdentityService identiti
     public async Task<bool> HeartbeatAsync(NodeIdentity identity,NodeHeartbeat heartbeat,CancellationToken ct=default)
     {
         await using var tx=await db.Database.BeginTransactionAsync(ct);await LockAsync(identity.EnvironmentId,ct);var node=await identities.RevalidateAsync(identity,heartbeat.InstanceId,ct);
+        if (NodeTrafficState.Read(node).StoppedInstance == heartbeat.InstanceId)
+            throw new ApiException(409, "retired_node_instance", "节点实例已停止。");
         if(heartbeat.Status is not ("Ready" or "NotReady" or "Degraded")||heartbeat.ConfigVersion<0||heartbeat.DeploymentSequence<0||(heartbeat.ConfigVersion==0)!=(heartbeat.DeploymentSequence==0)||heartbeat.DeploymentSequence<node.CurrentDeploymentSequence||heartbeat.Status=="Ready"&&heartbeat.ConfigVersion==0) throw new ApiException(409,"invalid_heartbeat","节点心跳状态或运行序列不合法。");
         if(heartbeat.DeploymentSequence>0&&!await db.Set<ReleaseRecord>().AnyAsync(r=>r.EnvironmentId==node.EnvironmentId&&r.DeploymentSequence==heartbeat.DeploymentSequence&&r.ToConfigVersion==heartbeat.ConfigVersion,ct)) throw new ApiException(409,"unknown_running_config","节点报告的运行版本没有对应发布事实。");
         node.Metadata=SnapshotSchemaCapabilities.Merge(node.Metadata,heartbeat.InstanceId,heartbeat.SupportedSnapshotSchemas);
@@ -102,6 +132,14 @@ public sealed class NodeRegistry(WebApiDbContext db,NodeIdentityService identiti
         }
         if(node.Status!=status) db.Add(new GatewayNodeEvent {GatewayNodeId=node.Id,EventType="status",Message="节点状态更新",Detail=JsonSerializer.Serialize(new {status,configVersion=heartbeat.ConfigVersion,deploymentSequence=heartbeat.DeploymentSequence})});
         node.CurrentConfigVersion=heartbeat.ConfigVersion;node.CurrentDeploymentSequence=heartbeat.DeploymentSequence;node.Status=status;node.LastHeartbeatAt=DateTimeOffset.UtcNow;
+        var traffic = NodeTrafficState.Read(node);
+        if (traffic.AppliedToCurrent(node) && heartbeat.TrafficRevision != traffic.Revision)
+        {
+            traffic = traffic with { AppliedInstance = null, AppliedRevision = null };
+            traffic.Write(node);
+        }
+        TrafficUpdateRequired = heartbeat.TrafficRevision.HasValue &&
+            (heartbeat.TrafficRevision != traffic.Revision || !traffic.AppliedToCurrent(node));
         var pending=heartbeat.Diagnostics!=null && await GatewayOperationService.HasPendingAsync(db,node.Id,heartbeat.InstanceId,ct);
         await db.SaveChangesAsync(ct);await tx.CommitAsync(ct);return pending;
     }

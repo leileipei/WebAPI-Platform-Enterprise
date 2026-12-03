@@ -13,7 +13,25 @@ public static class InternalNodeEndpoints
     {
         var g=app.MapGroup("/internal/v1/nodes").AllowAnonymous().AddEndpointFilter<RequestValidationFilter>();
         g.MapPost("/register",async(RegisterNodeRequest request,HttpContext ctx,NodeRegistry nodes,CancellationToken ct)=>Results.Ok(await nodes.RegisterAsync(request,Secret(ctx),ct)));
-        g.MapPost("/{id:guid}/heartbeat",async(Guid id,NodeHeartbeat request,HttpContext ctx,NodeIdentityService identities,NodeRegistry nodes,CancellationToken ct)=>{var identity=await identities.AuthenticateAsync(id,Secret(ctx),ct);if(await nodes.HeartbeatAsync(identity,request,ct)) ctx.Response.Headers["X-WebApi-Pending-Operation"]="1";return Results.NoContent();});
+        g.MapPost("/{id:guid}/heartbeat",async(Guid id,NodeHeartbeat request,HttpContext ctx,NodeIdentityService identities,NodeRegistry nodes,CancellationToken ct)=>{var identity=await identities.AuthenticateAsync(id,Secret(ctx),ct);if(await nodes.HeartbeatAsync(identity,request,ct)) ctx.Response.Headers["X-WebApi-Pending-Operation"]="1";if(nodes.TrafficUpdateRequired) ctx.Response.Headers["X-WebApi-Traffic-Update"]="1";return Results.NoContent();});
+        g.MapGet("/{id:guid}/traffic-admission", async (Guid id, Guid instanceId, HttpContext ctx, NodeIdentityService identities, NodeTrafficAdmission admission, CancellationToken ct) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            var identity = await identities.AuthenticateAsync(id, Secret(ctx), ct);
+            return Results.Ok(await admission.ReadAsync(identity, instanceId, ct));
+        });
+        g.MapPost("/{id:guid}/traffic-admission/stopped", async (Guid id, TrafficInstanceStopped request, HttpContext ctx, NodeIdentityService identities, NodeTrafficAdmission admission, CancellationToken ct) =>
+        {
+            var identity = await identities.AuthenticateAsync(id, Secret(ctx), ct);
+            await admission.RecordStoppedAsync(identity, request, ct);
+            return Results.NoContent();
+        });
+        g.MapPost("/{id:guid}/traffic-admission/ack", async (Guid id, TrafficAdmissionAck request, HttpContext ctx, NodeIdentityService identities, NodeTrafficAdmission admission, CancellationToken ct) =>
+        {
+            var identity = await identities.AuthenticateAsync(id, Secret(ctx), ct);
+            await admission.ConfirmAsync(identity, request, ct);
+            return Results.NoContent();
+        });
         g.MapGet("/{id:guid}/desired",async(Guid id,Guid? instanceId,HttpContext ctx,NodeIdentityService identities,NodeRegistry nodes,CancellationToken ct)=>{var identity=await identities.AuthenticateAsync(id,Secret(ctx),ct);ctx.Response.Headers.CacheControl="no-store";var desired=await nodes.DesiredAsync(identity,ct,instanceId);return desired is null?Results.NoContent():Results.Ok(desired);});
         g.MapPost("/{id:guid}/ack",async(Guid id,NodeAck request,HttpContext ctx,NodeIdentityService identities,AckService acks,CancellationToken ct)=>{var identity=await identities.AuthenticateAsync(id,Secret(ctx),ct);return Results.Ok(await acks.RecordAsync(id,request,identity,ct));});
         g.MapPost("/{id:guid}/operations/claim",async(Guid id,NodeOperationClaim request,HttpContext ctx,NodeIdentityService identities,GatewayOperationService operations,CancellationToken ct)=>

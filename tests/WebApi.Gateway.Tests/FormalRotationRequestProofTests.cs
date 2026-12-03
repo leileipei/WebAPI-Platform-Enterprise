@@ -334,7 +334,10 @@ public sealed class FormalRotationRequestProofTests
                 if (enableSink) builder.Services.AddSingleton<IFormalRotationRequestProofSink>(new ProofSink(Proofs, throwFromSink));
                 configure?.Invoke(builder);
             });
-            var instance = gateway.Services.GetRequiredService<GatewaySettings>().InstanceId;
+            var gatewaySettings = gateway.Services.GetRequiredService<GatewaySettings>();
+            await gateway.Services.GetRequiredService<TrafficAdmissionStore>().ApplyAsync(security.Node,
+                new(security.Node, security.Env, gatewaySettings.NodeName, 0, false, []), default);
+            var instance = gatewaySettings.InstanceId;
             state = new SecurityStateStore(new(security.Env, () => security.Node, instance), security.Disk, security.Clock);
             provider.State = state;
             AdmittedAt = security.Clock.GetUtcNow();

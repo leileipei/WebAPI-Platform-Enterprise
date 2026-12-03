@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Diagnostics;
 using System.Reflection;
 using System.Threading.Channels;
@@ -14,6 +15,10 @@ namespace WebApi.Gateway.Workers;
 public sealed class NodeClient : IDisposable
 {
     private readonly GatewaySettings settings;private readonly HttpClient client;private readonly SemaphoreSlim registration=new(1,1);public Guid? NodeId {get;private set;}
+    private readonly TrafficAdmissionStore? traffic;
+    private readonly TrafficProcessOwner? trafficOwner;
+    private Guid? registeredId;
+    private readonly SemaphoreSlim trafficDelivery = new(1,1);
     private readonly string[] snapshotSchemas;
     private readonly string[]? securityCapabilities;
     private readonly HttpClient? securityClient;
@@ -24,9 +29,9 @@ public sealed class NodeClient : IDisposable
     private readonly object sampleLock = new();
     private long previousTimestamp;
     private TimeSpan previousCpu;
-    public NodeClient(GatewaySettings settings,GatewaySecurityEvidence? governance=null,VerifiedLkgVersion? lkgVersion=null)
+    public NodeClient(GatewaySettings settings,GatewaySecurityEvidence? governance=null,VerifiedLkgVersion? lkgVersion=null,TrafficAdmissionStore? traffic=null,TrafficProcessOwner? trafficOwner=null)
     {
-        this.settings=settings;this.lkgVersion=lkgVersion;
+        this.settings=settings;this.lkgVersion=lkgVersion;this.traffic=traffic;this.trafficOwner=trafficOwner;
         if(governance is not null&&settings.ControlPlaneUrl.Scheme!="https"&&!settings.ControlPlaneUrl.IsLoopback)
             throw new InvalidOperationException("Governance node credentials require an HTTPS control plane.");
         snapshotSchemas=governance is null?["2.0","2.1","2.2","2.3"]:["2.0","2.1","2.2","2.3","2.4"];
@@ -44,15 +49,121 @@ public sealed class NodeClient : IDisposable
         }
     }
     public async Task RegisterAsync(CancellationToken ct=default)
-    {await registration.WaitAsync(ct);try {if(NodeId is not null) return;using var response=await client.PostAsJsonAsync("/internal/v1/nodes/register",new RegisterNodeRequest(settings.EnvironmentId,settings.NodeName,settings.InstanceId,appVersion,snapshotSchemas,securityCapabilities),ct);response.EnsureSuccessStatusCode();NodeId=(await response.Content.ReadFromJsonAsync<RegisteredNode>(ct))!.NodeId;}finally {registration.Release();}}
+    {
+        await registration.WaitAsync(ct);
+        try
+        {
+            if (traffic?.Stopped == true)
+                throw new InvalidOperationException("This gateway instance has stopped admitting traffic.");
+            if (NodeId.HasValue) return;
+            trafficOwner?.Open();
+            using var response = await client.PostAsJsonAsync("/internal/v1/nodes/register",
+                new RegisterNodeRequest(settings.EnvironmentId,settings.NodeName,settings.InstanceId,appVersion,snapshotSchemas,
+                    securityCapabilities,traffic is null ? null : 1,trafficOwner?.PreviousStoppedInstance), ct);
+            await EnsureCurrentAsync(response, registeredId, ct);
+            var receipt = await response.Content.ReadFromJsonAsync<RegisteredNode>(ct);
+            if (receipt is null || receipt.NodeId == Guid.Empty || receipt.EnvironmentId != settings.EnvironmentId || receipt.InstanceId != settings.InstanceId)
+                throw new InvalidDataException("Invalid node registration receipt.");
+            registeredId = receipt.NodeId;
+            trafficOwner?.Registered(receipt.NodeId);
+            await FlushStopReceiptsAsync(receipt.NodeId, ct);
+            await SynchronizeTrafficAsync(receipt.NodeId, ct);
+            NodeId = receipt.NodeId;
+        }
+        finally { registration.Release(); }
+    }
+
+    private async Task SynchronizeTrafficAsync(Guid nodeId, CancellationToken ct)
+    {
+        if (traffic is null) return;
+        await trafficDelivery.WaitAsync(ct);
+        try
+        {
+            var path = $"/internal/v1/nodes/{nodeId}/traffic-admission";
+            // A concurrent management write can advance the revision between this read and its receipt.
+            for (var attempt = 1; ; attempt++)
+            {
+                using var read = await client.GetAsync($"{path}?instanceId={settings.InstanceId}", ct);
+                await EnsureCurrentAsync(read, nodeId, ct);
+                var policy = await read.Content.ReadFromJsonAsync<TrafficAdmissionPolicy>(ct)
+                    ?? throw new InvalidDataException("Missing traffic admission policy.");
+                await traffic.ApplyAsync(nodeId, policy, ct);
+                using var ack = await client.PostAsJsonAsync(path + "/ack", new TrafficAdmissionAck(settings.InstanceId, policy.Revision), ct);
+                if (ack.StatusCode == HttpStatusCode.PreconditionFailed && attempt < 3) continue;
+                await EnsureCurrentAsync(ack, nodeId, ct);
+                return;
+            }
+        }
+        finally { trafficDelivery.Release(); }
+    }
     public async Task<DesiredConfigResponse?> DesiredAsync(CancellationToken ct)
-    {await RegisterAsync(ct);var query=securityCapabilities is null?"":$"?instanceId={settings.InstanceId}";using var response=await (securityClient??client).GetAsync($"/internal/v1/nodes/{NodeId}/desired{query}",ct);if(response.StatusCode==HttpStatusCode.NoContent) return null;response.EnsureSuccessStatusCode();return await response.Content.ReadFromJsonAsync<DesiredConfigResponse>(ct);}
+    {await RegisterAsync(ct);var query=securityCapabilities is null && traffic is null?"":$"?instanceId={settings.InstanceId}";using var response=await (securityClient??client).GetAsync($"/internal/v1/nodes/{NodeId}/desired{query}",ct);if(response.StatusCode==HttpStatusCode.NoContent) return null;await EnsureCurrentAsync(response,NodeId,ct);return await response.Content.ReadFromJsonAsync<DesiredConfigResponse>(ct);}
     public async Task<bool> AckAsync(SnapshotEnvelope envelope,bool success,string? code,CancellationToken ct)
-    {await RegisterAsync(ct);using var response=await (securityClient??client).PostAsJsonAsync($"/internal/v1/nodes/{NodeId}/ack",new NodeAck(settings.InstanceId,envelope.ReleaseId,envelope.ConfigVersion,envelope.DeploymentSequence,envelope.PayloadHash,DateTimeOffset.UtcNow,success,code),ct);if(response.StatusCode==HttpStatusCode.Conflict) return false;response.EnsureSuccessStatusCode();return true;}
+    {await RegisterAsync(ct);using var response=await (securityClient??client).PostAsJsonAsync($"/internal/v1/nodes/{NodeId}/ack",new NodeAck(settings.InstanceId,envelope.ReleaseId,envelope.ConfigVersion,envelope.DeploymentSequence,envelope.PayloadHash,DateTimeOffset.UtcNow,success,code),ct);if(response.StatusCode==HttpStatusCode.Conflict) {await ObserveRetirementAsync(response,NodeId,ct);return false;}response.EnsureSuccessStatusCode();return true;}
     public async Task HeartbeatAsync(RuntimeGenerationStore store,CancellationToken ct,IGovernanceAdmissionStateProvider? governance=null)
-    {await RegisterAsync(ct);var generation=store.Current;var ready=generation is not null&&GovernanceReadiness.CanUse(generation,governance);using var response=await client.PostAsJsonAsync($"/internal/v1/nodes/{NodeId}/heartbeat",new NodeHeartbeat(settings.InstanceId,generation?.Envelope.ConfigVersion??0,generation?.Envelope.DeploymentSequence??0,ready?"Ready":"NotReady",snapshotSchemas,securityCapabilities,SampleDiagnostics()),ct);response.EnsureSuccessStatusCode();
+    {if (traffic?.Stopped == true) { if (registeredId is Guid id) await FlushStopReceiptsAsync(id,ct); return; }
+        await RegisterAsync(ct);var generation=store.Current;var ready=generation is not null && (traffic?.CanServe ?? true) && GovernanceReadiness.CanUse(generation,governance);using var response=await client.PostAsJsonAsync($"/internal/v1/nodes/{NodeId}/heartbeat",new NodeHeartbeat(settings.InstanceId,generation?.Envelope.ConfigVersion??0,generation?.Envelope.DeploymentSequence??0,ready?"Ready":"NotReady",snapshotSchemas,securityCapabilities,SampleDiagnostics(),traffic is null ? null : traffic.Revision ?? -1),ct);await EnsureCurrentAsync(response,NodeId,ct);
+        if(response.Headers.Contains("X-WebApi-Traffic-Update")) await SynchronizeTrafficAsync(NodeId!.Value,ct);
         if(response.Headers.Contains("X-WebApi-Pending-Operation")) maintenance.Writer.TryWrite(true);
     }
+    private async Task EnsureCurrentAsync(HttpResponseMessage response, Guid? nodeId, CancellationToken ct)
+    {
+        await ObserveRetirementAsync(response, nodeId, ct);
+        response.EnsureSuccessStatusCode();
+    }
+
+    private async Task ObserveRetirementAsync(HttpResponseMessage response, Guid? nodeId, CancellationToken ct)
+    {
+        if (response.StatusCode == HttpStatusCode.Conflict && traffic is not null)
+        {
+            string? code = null;
+            try
+            {
+                var problem = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
+                if (problem.ValueKind == JsonValueKind.Object && problem.TryGetProperty("code", out var field))
+                    code = field.GetString();
+            }
+            catch (Exception e) when (e is JsonException or NotSupportedException) { }
+            if (code is "node_instance_changed" or "retired_node_instance")
+            {
+                traffic.Stop();
+                traffic.Quarantine();
+                if (nodeId is Guid id) await ReportStopAsync(id, ct);
+            }
+        }
+    }
+
+    internal async Task StopTrafficAsync(CancellationToken ct)
+    {
+        traffic?.Stop();
+        if (traffic is not null && registeredId is Guid id) await ReportStopAsync(id, ct);
+    }
+
+    private async Task ReportStopAsync(Guid nodeId, CancellationToken ct)
+    {
+        var marker = Path.Combine(settings.LkgDirectory, $"traffic-stopped-{nodeId:N}-{settings.InstanceId:N}.receipt");
+        Directory.CreateDirectory(settings.LkgDirectory);
+        using (var file = new FileStream(marker, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read)) file.Flush(true);
+        LkgStore.SyncDirectory(settings.LkgDirectory);
+        await FlushStopReceiptsAsync(nodeId, ct);
+    }
+
+    private async Task FlushStopReceiptsAsync(Guid nodeId, CancellationToken ct)
+    {
+        if (traffic is null || !Directory.Exists(settings.LkgDirectory)) return;
+        var prefix = $"traffic-stopped-{nodeId:N}-";
+        foreach (var file in Directory.EnumerateFiles(settings.LkgDirectory, prefix + "*.receipt"))
+        {
+            var name = Path.GetFileNameWithoutExtension(file);
+            if (!Guid.TryParseExact(name[prefix.Length..], "N", out var instance)) continue;
+            using var response = await client.PostAsJsonAsync($"/internal/v1/nodes/{nodeId}/traffic-admission/stopped",
+                new TrafficInstanceStopped(instance), ct);
+            response.EnsureSuccessStatusCode();
+            File.Delete(file);
+            LkgStore.SyncDirectory(settings.LkgDirectory);
+        }
+    }
+
     internal ValueTask<bool> WaitForOperationAsync(CancellationToken ct) => maintenance.Reader.ReadAsync(ct);
 
     private NodeDiagnostics SampleDiagnostics()
@@ -110,5 +221,5 @@ public sealed class NodeClient : IDisposable
     // Reuse the node registration owner, bearer and three-second client deadline.
     internal async Task<HttpResponseMessage> PostUsageAsync<T>(string resource,T request,CancellationToken ct)
     {await RegisterAsync(ct);return await client.PostAsJsonAsync($"/internal/v1/nodes/{NodeId}/credential-usage/{resource}",request,WebApi.Contracts.CredentialUsage.UsageProtocolJson.Options,ct);}
-    public void Dispose() {securityClient?.Dispose();client.Dispose();registration.Dispose();}
+    public void Dispose() {securityClient?.Dispose();client.Dispose();registration.Dispose();trafficDelivery.Dispose();}
 }

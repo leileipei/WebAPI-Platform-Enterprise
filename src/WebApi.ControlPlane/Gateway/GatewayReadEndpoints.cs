@@ -30,6 +30,12 @@ public static class GatewayReadEndpoints
             ctx.Response.Headers.CacheControl="no-store";
             return Results.File(bytes.ToArray(),"application/zip",$"gateway-{node.Id}-diagnostics.zip");
         });
+        g.MapPut("/gateway-nodes/{id:guid}/traffic-isolation", async (Guid id, SetTrafficIsolationRequest request, HttpContext ctx, GatewayReadService service, CancellationToken ct) =>
+        {
+            var node = await service.SetTrafficIsolationAsync(id, request.Isolated, ctx.Request.Headers.IfMatch, ctx.Actor(), ct);
+            ctx.Response.Headers.ETag = node.TrafficETag;
+            return node.TrafficConfirmed ? Results.Ok(node) : Results.Json(node, statusCode: 202);
+        });
         g.MapPut("/gateway-nodes/{id:guid}/enabled",async(Guid id,SetNodeEnabledRequest request,HttpContext ctx,GatewayReadService service,CancellationToken ct)=>{var node=await service.SetEnabledAsync(id,request.Enabled,ctx.Request.Headers.IfMatch,ctx.Actor(),ct);ctx.Response.Headers.ETag=node.ETag;return Results.Ok(node);});
         g.MapGet("/environments/{id:guid}/snapshots",async(Guid id,HttpContext ctx,GatewayReadService service,int? page,int? pageSize,CancellationToken ct)=>Results.Ok(await service.SnapshotsAsync(id,ctx.Actor(),page??1,pageSize??50,ct)));
         g.MapGet("/environments/{id:guid}/snapshots/current",async(Guid id,HttpContext ctx,GatewayReadService service,CancellationToken ct)=>{

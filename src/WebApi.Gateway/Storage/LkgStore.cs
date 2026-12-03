@@ -40,7 +40,7 @@ public sealed class LkgStore(GatewaySettings settings,IGovernanceAdmissionStateP
         }
         finally {if(File.Exists(temporary)) File.Delete(temporary);}
     }
-    private static void SyncDirectory(string path)
+    internal static void SyncDirectory(string path)
     {if(!OperatingSystem.IsLinux()) return;var descriptor=open(path,0);if(descriptor<0) throw new IOException("Cannot open LKG directory for durability.");try {if(fsync(descriptor)!=0) throw new IOException("Cannot flush LKG directory.");}finally {close(descriptor);}}
     [DllImport("libc",SetLastError=true)] private static extern int open(string path,int flags);
     [DllImport("libc",SetLastError=true)] private static extern int fsync(int descriptor);

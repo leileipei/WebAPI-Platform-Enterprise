@@ -11,7 +11,7 @@ import {Credentials} from './Credentials';
 import {ApplicationPermissions} from './ApplicationPermissions';
 
 type Application={id:string;organizationId:string;projectId:string|null;code:string;name:string;owner:string;
-  status:string;revision:number;summary?:ApplicationSummary};
+  status:string;revision:number;activation?:string;summary?:ApplicationSummary};
 type ApplicationResponse={items?:Application[];total?:number;pageSize?:number;application?:Application;credentials?:unknown[];runningConfigVersions?:unknown};
 type Draft=Pick<Application,'organizationId'|'projectId'|'status'> & Partial<Application> & {ownership?:string};
 const fields:Field[]=[{key:'code',label:'应用编码',required:true},{key:'name',label:'应用名称',required:true},
@@ -54,7 +54,10 @@ export function Applications({id}:{id?:string}) {
         organizationId:ws.organizationId,projectId:selectedProject?.id||null,ownership:selectedProject?.id??'organization',status:'Active'
       })}>{id?'编辑应用':'＋ 新建应用'}</button>}
     </div>
-    <div className="notice">应用、凭证及授权保存为工作配置。网关认证采用已发布 Snapshot 的应用状态、有效期与授权集合。</div>
+    <div className="notice">停用应用后，网关逐台确认并停止该应用访问。重新启用后，仍按已发布配置中的凭证、有效期与授权校验。</div>
+    {app?.activation==='GatewayPending' && <div role="status" className="notice">应用状态已保存，仍有网关尚未确认流量策略。<button className="text-btn" onClick={remote.reload}>刷新确认状态</button></div>}
+    {app?.status==='Disabled' && app.activation==='GatewayConfirmed' && <p role="status">所有已登记网关均已确认停用。</p>}
+    {app?.activation==='NoRegisteredGateways' && <p role="status">当前范围内没有已登记网关。</p>}
     <Feedback {...remote}/>
     {id && remote.data && !app && ws.scopeReady && <div className="notice" role="status">
       {owner && requested && can('app.read',{organizationId:owner.id,projectId:requested.projectId})
