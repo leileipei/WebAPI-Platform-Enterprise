@@ -6,12 +6,15 @@ import { configureRuntime } from './configure.mjs';
 import { completeBootstrap, initializeRuntime, operateRuntime } from './lifecycle.mjs';
 import { loadState, RuntimeError } from './state.mjs';
 import { getRuntimeStatus } from './status.mjs';
+import { gatewayStopHandoff } from './gateway-stop-handoff.mjs';
 
 const commands = {
   build: '--revision <commit> [--nuget-seed-volume <volume>]',
   init: '--admin <username> [--release-file <file>] [--password-file <file>]\n       [--console-port <port>] [--gateway-a-port <port>] [--gateway-b-port <port>]',
   up: '', start: '', stop: '', restart: '',
   status: '[--json]',
+  'prepare-gateway-stop': '--service gateway-a|gateway-b --node-id <registered-node-id>',
+  'confirm-gateway-stop': '--service gateway-a|gateway-b --handoff-id <prepared-handoff-id>',
   configure: '--environment <id> --origins-file <json-file> --username <name> --password-file <file> [--demo]',
   'complete-bootstrap': '--credentials-saved'
 };
@@ -32,6 +35,9 @@ const options = {
   revision: { type: 'string' },
   admin: { type: 'string' },
   'password-file': { type: 'string' },
+  service: { type: 'string' },
+  'node-id': { type: 'string' },
+  'handoff-id': { type: 'string' },
   'release-file': { type: 'string' },
   'nuget-seed-volume': { type: 'string' },
   'credentials-saved': { type: 'boolean' },
@@ -100,6 +106,12 @@ async function main(args) {
       break;
     case 'status':
       result = await getRuntimeStatus(await loadState(directory), { directory });
+      break;
+    case 'prepare-gateway-stop':
+    case 'confirm-gateway-stop':
+      result = await gatewayStopHandoff(command === 'prepare-gateway-stop' ? 'prepare' : 'confirm', {
+        directory, service:values.service, nodeId:values['node-id'], handoffId:values['handoff-id']
+      });
       break;
     case 'configure': {
       if (!values['origins-file']) throw new RuntimeError('Explicit origins JSON file required.');
