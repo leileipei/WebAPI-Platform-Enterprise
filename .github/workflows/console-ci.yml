@@ -47,6 +47,8 @@ jobs:
           /usr/bin/getfacl --version
 
       - name: Test acceptance runners and restore safeguards
+        env:
+          WEBAPI_TEST_RETENTION_ROOT: ${{ runner.temp }}/webapi-lifecycle
         run: >-
           node --test
           tests/contracts/runner.test.mjs
@@ -64,6 +66,7 @@ jobs:
           tests/runtime/core-e2e-cleanup.test.mjs
           tests/runtime/acceptance-credentials.test.mjs
           tests/runtime/installation-admin.test.mjs
+          tests/runtime/lifecycle.test.mjs
           tests/runtime/local-runtime-cli.test.mjs
           tests/runtime/gateway-stop-handoff.test.mjs
           tests/runtime/comparison-runner.test.mjs
