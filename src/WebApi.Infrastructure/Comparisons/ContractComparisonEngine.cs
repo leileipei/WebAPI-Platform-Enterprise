@@ -10,7 +10,7 @@ using WebApi.Infrastructure.Comparisons.Rules;
 namespace WebApi.Infrastructure.Comparisons;
 public sealed class ContractComparisonEngine
 {
-    public const string EngineVersion="compatibility-v2";
+    public const string EngineVersion="compatibility-v3";
     public ComparisonReport Compare(ComparisonInput input,ComparisonLimits limits,CancellationToken ct)
     {
         var findings=new List<ComparisonFinding>();var issues=new List<ComparisonCoverageIssue>();var invalid=false;
@@ -36,6 +36,10 @@ public sealed class ContractComparisonEngine
                 foreach(var field in new[]{"summary","description","operationId","tags","externalDocs","deprecated"})if(!JsonNode.DeepEquals(before.Value[field],after.Value[field]))Add(new("openapi|"+key+"|metadata|"+field,"openapi",key,before.Pointer+"/"+field,"Changed","Compatible","Operation 元数据发生变化，接受域规则另行复核。",RuleId:"openapi.operations"));
                 applied.Add("openapi.parameters");applied.Add("openapi.security");
                 if(a.RequestWireCompatible(before,b,after))Prove(a.Request(before),b.Request(after),"request",key,before.Pointer+"/request","openapi.request");
+                foreach(var selector in before.Responses.Select(row=>row.Key).Except(after.Responses.Select(row=>row.Key),StringComparer.OrdinalIgnoreCase)){
+                    var pointer=before.Pointer+"/responses/"+ContractNormalizer.Pointer(selector);
+                    Add(new("openapi|"+key+"|removed|"+pointer,"openapi",key,pointer,"Removed","Compatible","移除了显式响应 "+selector+"。范围或默认响应的兼容性按实际覆盖另行比较。",RuleId:"openapi.responses"));
+                }
                 foreach(var group in ResponseCoverageRules.Groups(a,before,b,after)){
                     token.ThrowIfCancellationRequested();if(!a.ResponseWireCompatible(before,group.Before,b,group.After))continue;
                     Prove(a.Response(before,group.Before,group.Status),b.Response(after,group.After,group.Status),"response",key,before.Pointer+"/responses/"+group.Status,"openapi.responses");

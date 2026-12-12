@@ -54,7 +54,8 @@ type FormValues = Record<string,any>;
 export type Field={key:string;label:string;type?:string;required?:boolean;options?:{value:string;label:string}[];help?:string;
   // Display this value while the input has no override. Restoring it clears the override.
   originalInput?:(draft:FormValues)=>string};
-export function Editor({title,fields,initial={},save,close,loadLatest,adoptLatest,help='保存至工作配置，发布后才影响网关',renderFields,drawer=false,explicitSubmitOnly=false,allowed=true,conflictStatuses=[412],maySave,confirmSave}:{drawer?:boolean;confirmSave?:(draft:FormValues,latest?:FormValues)=>string|undefined;maySave?:(value:Record<string,any>)=>boolean;conflictStatuses?:number[];explicitSubmitOnly?:boolean;allowed?:boolean;renderFields?:(value:Record<string,any>,change:(key:string,value:any)=>void)=>ReactNode;help?:ReactNode;title:string;fields:Field[];initial?:Record<string,any>;save:(value:Record<string,any>,key:string,fresh?:{revision?:number;eTag?:string})=>Promise<unknown>;close:()=>void;loadLatest?:()=>Promise<Record<string,any>>;adoptLatest?:(draft:FormValues,latest:FormValues)=>FormValues}){
+export function Editor({title,fields,initial={},save,close,loadLatest,adoptLatest,help='保存至工作配置，发布后才影响网关',renderFields,drawer=false,explicitSubmitOnly=false,allowed=true,conflictStatuses=[412],maySave,confirmSave}:{drawer?:boolean;confirmSave?:(draft:FormValues,latest?:FormValues)=>string|undefined;maySave?:(value:Record<string,any>)=>boolean;conflictStatuses?:number[];explicitSubmitOnly?:boolean;allowed?:boolean;renderFields?:(value:Record<string,any>,change:(key:string,value:any)=>void)=>ReactNode;help?:ReactNode;title:string;fields:Field[];initial?:Record<string,any>;save:(value:Record<string,any>,key:string,fresh?:{revision?:number;eTag?:string})=>Promise<unknown>;close:()=>void;loadLatest?:()=>Promise<Record<string,any>>;adoptLatest?:(draft:FormValues,latest:FormValues,base:FormValues)=>FormValues}){
+ const adoptedBase=useRef(initial);
  const[value,setValue]=useState(initial),[error,setError]=useState(''),[conflict,setConflict]=useState(false),[busy,setBusy]=useState(false),[dirty,setDirty]=useState(false),[latest,setLatest]=useState<Record<string,any>>(),[fresh,setFresh]=useState<{revision?:number;eTag?:string}>(),[invalid,setInvalid]=useState(false),[discard,setDiscard]=useState(false);const session=useSession();const key=useRef(crypto.randomUUID());const oldFocus=useRef<HTMLElement|null>(null);const editorRoot=useRef<HTMLFormElement>(null);
  const latestRequest=useRef(0);
  const [confirmation,setConfirmation]=useState<{key:string;message:string}>();
@@ -78,7 +79,11 @@ export function Editor({title,fields,initial={},save,close,loadLatest,adoptLates
  };
  function adoptRevision(){
   if(!latest)return;
-  if(adoptLatest)setValue(draft=>adoptLatest(draft,latest));
+  if(adoptLatest){
+   const base=adoptedBase.current;
+   adoptedBase.current=latest;
+   setValue(draft=>adoptLatest(draft,latest,base));
+  }
   setFresh({revision:latest.revision??latest.workingRevision??latest.application?.revision,eTag:latest.eTag});
   setConflict(false);key.current=crypto.randomUUID();
  }

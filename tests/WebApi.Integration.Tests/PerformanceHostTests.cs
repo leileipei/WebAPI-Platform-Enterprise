@@ -15,6 +15,12 @@ using WebApi.Integration.Tests.Support;
 using Xunit;
 
 namespace WebApi.Integration.Tests;
+
+// The loopback hosts exercise real control-plane deadlines in the test process.
+[CollectionDefinition("Real performance hosts", DisableParallelization = true)]
+public sealed class PerformanceHostCollection;
+
+[Collection("Real performance hosts")]
 public sealed class PerformanceHostTests
 {
     [Fact]

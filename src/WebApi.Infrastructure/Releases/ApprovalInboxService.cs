@@ -12,9 +12,9 @@ using WebApi.Infrastructure.Persistence.Entities;
 
 namespace WebApi.Infrastructure.Releases;
 
-public sealed class ApprovalInboxService(WebApiDbContext db, ApprovalEligibilityService eligibility,WebApi.Infrastructure.Security.AuthorizationService auth,WebApi.Infrastructure.Governance.ScopeResolver scopes,WebApi.Infrastructure.Delivery.Pipelines.PipelineReadService? pipelines=null)
+public sealed class ApprovalInboxService(WebApiDbContext db, ApprovalEligibilityService eligibility,WebApi.Infrastructure.Security.AuthorizationService auth,WebApi.Infrastructure.Governance.ScopeResolver scopes,WebApi.Infrastructure.Delivery.Pipelines.PipelineReadService? pipelines=null,TimeProvider? clock=null)
 {
-    private static readonly string[] states = ["Draft", "WaitingApproval", "Ready", "Building", "Publishing", "Succeeded", "Failed", "Cancelled", "Rejected", "RolledBack"];
+    private static readonly string[] states = ["Draft", "WaitingApproval", "Ready", "Building", "Publishing", "Succeeded", "Failed", "Cancelled", "Rejected", "RolledBack", "Expired"];
 
     public async Task<ApprovalInboxPageDto> ListAsync(ApprovalInboxFilter filter, ActorContext actor, CancellationToken ct)
     {
@@ -58,7 +58,9 @@ public sealed class ApprovalInboxService(WebApiDbContext db, ApprovalEligibility
         var counts = new ApprovalInboxCounts(await pending.TagWith("approval-inbox-pending-count").CountAsync(ct),
             await handled.TagWith("approval-inbox-handled-count").CountAsync(ct), await releases.TagWith("approval-inbox-visible-count").CountAsync(ct));
         var selected = filter.View switch { "PendingMine" => pending, "HandledMine" => handled, _ => releases };
-        if (filter.Status is not null) selected = selected.Where(r => r.Status == filter.Status);
+        var now=(clock??TimeProvider.System).GetUtcNow();
+        if(filter.Status=="Expired") selected=selected.Where(r=>r.Status=="WaitingApproval"&&r.ApprovalDueAt<=now);
+        else if (filter.Status is not null) selected = selected.Where(r => r.Status == filter.Status);
         var total = await selected.TagWith("approval-inbox-page-count").CountAsync(ct);
         var offset = ((long)filter.Page - 1) * filter.PageSize;
         if (offset >= total) return new(new([], total, filter.Page, filter.PageSize), counts, filter);
@@ -72,7 +74,7 @@ public sealed class ApprovalInboxService(WebApiDbContext db, ApprovalEligibility
             {
                 Id = r.Id, EnvironmentId = r.EnvironmentId, ReleaseNo = r.ReleaseNo, State = r.Status,
                 ReleaseType = r.ReleaseType, PromotionId=r.PromotionId, RequestedBy = r.RequestedBy, ApplicantDisplayName = applicant.DisplayName,
-                CreatedAt = r.CreatedAt, Policy = r.ApprovalPolicy, CurrentStep = currentStep,
+                CreatedAt = r.CreatedAt, ApprovalDueAt=r.ApprovalDueAt, ApprovalStartedAt=r.ApprovalStartedAt, Policy = r.ApprovalPolicy, CurrentStep = currentStep,
                 ApprovedCount = db.Set<ApprovalTask>().Count(t => t.ReleaseId == r.Id && t.Status == "Approved" && (currentStep == null || t.StepOrder == currentStep)),
                 CanAct = actionable.Contains(r.Id)
             }).TagWith("approval-inbox-bounded-page").ToArrayAsync(ct);
@@ -87,7 +89,7 @@ public sealed class ApprovalInboxService(WebApiDbContext db, ApprovalEligibility
             return new ApprovalInboxItemDto(row.Id, row.ReleaseNo, row.ReleaseType, row.State,
                 new(scope.OrganizationId, scope.OrganizationCode, scope.OrganizationName), new(scope.ProjectId, scope.ProjectCode, scope.ProjectName),
                 new(scope.Id, scope.Code, scope.Name), row.RequestedBy, row.ApplicantDisplayName, row.CreatedAt,
-                new(row.CanAct, row.CurrentStep, row.CanAct ? null : "approval_not_available"), row.ApprovedCount, required, risks[row.Id],row.PromotionId is null?null:delivery.TryGetValue(row.Id,out var trace)&&trace.Pipeline is not null?"PipelineStage":"Promotion",delivery.GetValueOrDefault(row.Id));
+                new(row.CanAct, row.CurrentStep, row.CanAct ? null : "approval_not_available"), row.ApprovedCount, required, risks[row.Id],row.PromotionId is null?null:delivery.TryGetValue(row.Id,out var trace)&&trace.Pipeline is not null?"PipelineStage":"Promotion",delivery.GetValueOrDefault(row.Id),row.ApprovalStartedAt,row.ApprovalDueAt,row.State=="WaitingApproval"&&row.ApprovalDueAt<=now);
         }).ToArray();
         return new(new(items, total, filter.Page, filter.PageSize), counts, filter);
     }
@@ -192,6 +194,7 @@ public sealed class ApprovalInboxService(WebApiDbContext db, ApprovalEligibility
         public Guid Id { get; set; } public Guid EnvironmentId { get; set; } public string ReleaseNo { get; set; } = "";
         public string ReleaseType { get; set; } = ""; public string State { get; set; } = ""; public Guid RequestedBy { get; set; }
         public Guid? PromotionId {get;set;}
+        public DateTimeOffset? ApprovalDueAt { get; set; } public DateTimeOffset? ApprovalStartedAt { get; set; }
         public string ApplicantDisplayName { get; set; } = ""; public DateTimeOffset CreatedAt { get; set; } public string? Policy { get; set; }
         public int? CurrentStep { get; set; } public bool CanAct { get; set; } public int ApprovedCount { get; set; }
     }

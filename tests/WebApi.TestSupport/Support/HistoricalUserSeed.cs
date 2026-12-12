@@ -33,6 +33,7 @@ public sealed class HistoricalPreGovernanceModelCustomizer(Microsoft.EntityFrame
         base.Customize(modelBuilder,context);
         DropG<UserRecord>(modelBuilder,nameof(UserRecord.MustChangePassword),nameof(UserRecord.PasswordChangedAt));
         DropG<EnvironmentRecord>(modelBuilder,nameof(EnvironmentRecord.AuthorizationRevision),nameof(EnvironmentRecord.RequireEnvironmentCredential));
+        HistoricalReleaseModel.IgnoreLaterColumns(modelBuilder);
         DropG<ApplicationRecord>(modelBuilder,nameof(ApplicationRecord.OwnerUserId),nameof(ApplicationRecord.OwnerRevision),nameof(ApplicationRecord.AuthorizationRevision));
         DropG<ApplicationCredential>(modelBuilder,nameof(ApplicationCredential.OrganizationId),nameof(ApplicationCredential.ProjectId),nameof(ApplicationCredential.EnvironmentId),nameof(ApplicationCredential.BindingMode),nameof(ApplicationCredential.ExpiryRevision));
         DropG<ApplicationApiPermission>(modelBuilder,nameof(ApplicationApiPermission.Mode),nameof(ApplicationApiPermission.ExpiryRevision),"OrganizationId","ProjectId","RevisionTransactionId");

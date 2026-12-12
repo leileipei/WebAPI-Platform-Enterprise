@@ -28,7 +28,7 @@ public sealed class HistoricalSnapshotService(WebApiDbContext db,ScopeResolver s
         if (artifact.Snapshot.SchemaVersion != "2.4" ||
             !artifact.Payload.AsSpan().SequenceEqual(CanonicalJson.Serialize(artifact.Snapshot)) ||
             !await db.Set<GatewayConfigVersion>().AsNoTracking().AnyAsync(row => row.EnvironmentId == environmentId &&
-                row.VersionNo == version && row.Status == "Published" && row.PublishedAt != null, ct))
+                row.VersionNo == version && (row.Status == "Published" || row.Status == "Superseded") && row.PublishedAt != null, ct))
             throw GovernedRollbackCandidate.HistoryUnavailable();
 
         var origins = await db.Set<ReleaseRecord>().AsNoTracking().Where(row => row.EnvironmentId == environmentId &&

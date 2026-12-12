@@ -299,9 +299,8 @@ public sealed class LegacyEnvironmentInitializationTests
         var user = new UserRecord { Username = "legacy-fixture", DisplayName = "Legacy fixture", SecurityStamp = "initial-authorization-stamp" };
         var publication = LegacyEnvironmentPublication.NeverPublished;
         var nodeProofs = new List<LegacyEnvironmentNodeHistory>();
-        await using (var db = database.Context())
+        await using (var db = await HistoricalReleaseModel.OpenAtAsync(database, "20261015020000_CredentialUsageTracking"))
         {
-            await db.GetService<IMigrator>().MigrateAsync("20261015020000_CredentialUsageTracking");
             await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO organizations(id,code,name,status,created_at,updated_at,revision) VALUES({organization},'OLD','Old organization','Active',now(),now(),1)");
             await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO projects(id,organization_id,code,name,status,created_at,updated_at,revision) VALUES({project},{organization},'OLD','Old project','Active',now(),now(),1)");
             await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO environments(id,project_id,code,name,is_production,sort_order,status,revision) VALUES({environment},{project},'OLD','Old environment',false,0,'Active',1)");

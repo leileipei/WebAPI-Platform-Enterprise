@@ -243,6 +243,31 @@ public sealed class AlertEvaluationTests
         Assert.True(await Evaluate(f,await Next(f)));await using(var db=f.Context()){Assert.Equal("Open",(await db.Set<AlertEvent>().SingleAsync(x=>x.LogicRevision==2)).Status);}
         foreach(var metric in new[]{"error_5xx_ratio","latency_p95_ms"}){using var unknown=await f.WriteAsync(HttpMethod.Post,"/api/v1/observability/alert-rules/test",low with{Metric=metric,Expression=metric+" < 1"});unknown.EnsureSuccessStatusCode();Assert.Equal("Unknown",(await unknown.Content.ReadFromJsonAsync<RuleTestDto>())!.EvaluationState);}
     }
+    [Fact]
+    public async Task DuplicateRetainedHealthSamplesNeverRecoverAnUnhealthyDestination()
+    {
+        var setup = await Setup();
+        await using var fixture = setup.Fixture;
+        using var read = await fixture.Client.GetAsync($"/api/v1/observability/alert-rules/{setup.Rule}");
+        var rule = (await read.Content.ReadFromJsonAsync<AlertRuleDto>())!;
+        var definition = rule.Definition with { Metric = "unhealthy_destinations", Expression = "unhealthy_destinations > 0" };
+        using var change = await fixture.WriteAsync(HttpMethod.Put, $"/api/v1/observability/alert-rules/{setup.Rule}", definition, "\"1\"");
+        change.EnsureSuccessStatusCode();
+        foreach (var values in new[] { new[] { 0, 1 }, new[] { 1, 0 } })
+        {
+            setup.Handler.Inner.HealthSamples = values.Select(value => ("node-0", fixture.Destination.Id, value)).ToArray();
+            using var test = await fixture.WriteAsync(HttpMethod.Post, "/api/v1/observability/alert-rules/test", definition);
+            test.EnsureSuccessStatusCode();
+            var result = (await test.Content.ReadFromJsonAsync<RuleTestDto>())!;
+            Assert.True(result.Condition);
+            Assert.Equal(1, Assert.Single(Assert.Single(result.Matches).Values).Value);
+            Assert.True(await Evaluate(fixture, await Next(fixture)));
+            await using var db = fixture.Context();
+            Assert.Equal("Open", (await db.Set<AlertEvent>().SingleAsync()).Status);
+            Assert.Equal("Firing", (await db.Set<AlertEvaluationState>().SingleAsync()).Phase);
+            Assert.DoesNotContain(await db.Set<AlertEventTransition>().ToArrayAsync(), transition => transition.ToStatus == "Resolved");
+        }
+    }
     [Fact] public async Task HealthGaugeWithoutBusinessRequestsCanTriggerAndReadonlyTestIsKnown()
     {
         var setup=await Setup();await using var f=setup.Fixture;using var read=await f.Client.GetAsync($"/api/v1/observability/alert-rules/{setup.Rule}");var rule=(await read.Content.ReadFromJsonAsync<AlertRuleDto>())!;var definition=rule.Definition with{Metric="unhealthy_destinations",Expression="unhealthy_destinations > 0"};using var change=await f.WriteAsync(HttpMethod.Put,$"/api/v1/observability/alert-rules/{setup.Rule}",definition,"\"1\"");change.EnsureSuccessStatusCode();setup.Handler.HealthOnly=true;

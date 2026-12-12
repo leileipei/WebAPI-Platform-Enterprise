@@ -19,3 +19,28 @@ export function compareSnapshots(before,after){
   }
   return changes;
 }
+
+export function compareReleaseResources(before,after){
+  function identities(kind,source){
+    const shared=new Set();
+    for(const snapshot of [before,after]){
+      const seen=new Set();
+      for(const item of snapshot[kind]){
+        const id=item[source]??item.id;
+        if(seen.has(id))shared.add(id);
+        seen.add(id);
+      }
+    }
+    return item=>{const id=item[source]??item.id;return shared.has(id)?item.id:id;};
+  }
+  const clusterId=identities('clusters','sourceId'),policyId=identities('policies','sourcePolicyId');
+  function normalize(snapshot){
+    const clusters=new Map(snapshot.clusters.map(row=>[row.id,clusterId(row)]));
+    const policies=new Map(snapshot.policies.map(row=>[row.id,policyId(row)]));
+    return {...snapshot,clusters:snapshot.clusters.map(({sourceId,...row})=>({...row,id:clusters.get(row.id)})),
+      policies:snapshot.policies.map(({sourcePolicyId,...row})=>({...row,id:policies.get(row.id)})),
+      routes:snapshot.routes.map(row=>({...row,clusterId:clusters.get(row.clusterId)??row.clusterId,
+        ...(row.policyBindings?{policyBindings:row.policyBindings.map(binding=>({...binding,policyId:policies.get(binding.policyId)??binding.policyId}))}:{})}))};
+  }
+  return compareSnapshots(normalize(before),normalize(after)).filter(change=>change.kind!=='schemaVersion');
+}

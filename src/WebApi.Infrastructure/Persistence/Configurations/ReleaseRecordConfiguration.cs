@@ -11,6 +11,7 @@ public sealed class ReleaseRecordConfiguration : IEntityTypeConfiguration<Releas
         b.Property(x => x.EnvironmentId).HasColumnName("environment_id").HasColumnType("uuid").IsRequired();
         b.Property(x => x.ReleaseNo).HasColumnName("release_no").HasColumnType("varchar(64)").IsRequired();
         b.Property(x => x.FromConfigVersion).HasColumnName("from_config_version").HasColumnType("bigint").IsRequired();
+        b.Property(x => x.SnapshotBuildVersion).HasColumnName("snapshot_build_version").HasColumnType("bigint");
         b.Property(x => x.ToConfigVersion).HasColumnName("to_config_version").HasColumnType("bigint").IsRequired();
         b.Property(x => x.ReleaseType).HasColumnName("release_type").HasColumnType("varchar(24)").IsRequired();
         b.Property(x => x.Status).HasColumnName("status").HasColumnType("varchar(24)").IsRequired();
@@ -23,6 +24,8 @@ public sealed class ReleaseRecordConfiguration : IEntityTypeConfiguration<Releas
         b.Property(x => x.DeploymentSequence).HasColumnName("deployment_sequence").HasColumnType("bigint").HasDefaultValue(0L);
         b.Property(x => x.BaselineConfigVersion).HasColumnName("baseline_config_version").HasColumnType("bigint").IsRequired().HasDefaultValue(0L);
         b.Property(x => x.CandidateBytes).HasColumnName("candidate_bytes").HasColumnType("bytea");
+        b.Property(x => x.ApprovalStartedAt).HasColumnName("approval_started_at").HasColumnType("timestamptz");
+        b.Property(x => x.ApprovalDueAt).HasColumnName("approval_due_at").HasColumnType("timestamptz");
         b.Property(x => x.ApprovalPolicy).HasColumnName("approval_policy").HasColumnType("jsonb");
         b.Property(x => x.DeadlineAt).HasColumnName("deadline_at").HasColumnType("timestamptz");
         b.Property(x => x.FailureCode).HasColumnName("failure_code").HasColumnType("varchar(128)");

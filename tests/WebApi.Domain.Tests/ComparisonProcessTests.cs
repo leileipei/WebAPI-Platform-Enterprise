@@ -14,9 +14,9 @@ public sealed class ComparisonProcessTests
         var input=new ComparisonInput(ComparisonTestData.Version(OpenApiCompatibilityV2Tests.Root().ToJsonString()),ComparisonTestData.Version(OpenApiCompatibilityV2Tests.Root("{\"type\":\"number\"}").ToJsonString()));
         var request=new ContractProcessRequest("compare",JsonSerializer.SerializeToElement(new{inputUtf8Base64=Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(input,JsonOptions)),limits=new ComparisonLimits()}));
         var response=await runner.RunAsync(request,TimeSpan.FromSeconds(10),default);Assert.Equal("Valid",response.Status);Assert.Empty(response.Issues);Assert.NotNull(response.Result);
-        var report=response.Result.Value.Deserialize<ComparisonReport>(JsonOptions)!;Assert.Equal("compatibility-v2",report.EngineVersion);Assert.Equal("Complete",report.Coverage);Assert.Equal(0,report.Counts.Breaking);Assert.Equal(ContractNormalizer.Fingerprint(input,"compatibility-v2"),report.InputFingerprint);
+        var report=response.Result.Value.Deserialize<ComparisonReport>(JsonOptions)!;Assert.Equal("compatibility-v3",report.EngineVersion);Assert.Equal("Complete",report.Coverage);Assert.Equal(0,report.Counts.Breaking);Assert.Equal(ContractNormalizer.Fingerprint(input,"compatibility-v3"),report.InputFingerprint);
     }
-    [Fact]public async Task V2ReportBindsRawInputBytesAndExecutedRuleIds()
+    [Fact]public async Task CurrentReportBindsRawInputBytesAndExecutedRuleIds()
     {
         var path=Environment.GetEnvironmentVariable("WEBAPI_RUNTIME_TOOL_DLL");Assert.True(File.Exists(path));var runner=new ContractProcessRunner(new(path!));
         var input=new ComparisonInput(ComparisonTestData.Version(OpenApiCompatibilityV2Tests.Root().ToJsonString()),ComparisonTestData.Version(OpenApiCompatibilityV2Tests.Root("{\"type\":\"number\"}").ToJsonString()));var response=await runner.RunAsync(ContractProcessProtocol.ComparisonRequest(input),TimeSpan.FromSeconds(10),default);Assert.Equal("Valid",response.Status);

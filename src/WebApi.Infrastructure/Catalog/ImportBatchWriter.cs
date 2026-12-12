@@ -15,6 +15,21 @@ using WebApi.Contracts.OpenApi;
 using WebApi.Infrastructure.Contracts;
 public sealed class ImportBatchWriter(WebApiDbContext db,AuthorizationService auth,ScopeResolver scopes,SystemSettingsReader settings)
 {
+    internal async Task<ImportPreviewResponse> DescribeRoutesAsync(Guid environmentId,ImportPreviewResponse preview,CancellationToken ct)
+    {
+        var keys=preview.Operations.Where(op=>op.Supported).ToDictionary(op=>op.OperationId,op=>(op.Method,Path:RouteNormalizer.Normalize(op.Path)));
+        var paths=keys.Values.Select(key=>key.Path).Distinct().ToArray();
+        var occupied=(await db.Set<RouteMethod>().AsNoTracking().Where(row=>row.EnvironmentId==environmentId&&paths.Contains(row.NormalizedPath))
+            .Select(row=>new{row.Method,row.NormalizedPath}).ToArrayAsync(ct)).Select(row=>(row.Method,row.NormalizedPath)).ToHashSet();
+        var repeated=keys.Values.GroupBy(key=>key).Where(group=>group.Count()>1).Select(group=>group.Key).ToHashSet();
+        return preview with {Operations=preview.Operations.Select(op=>{
+            if(!keys.TryGetValue(op.OperationId,out var key))return op;
+            var warnings=op.Warnings.ToList();
+            if(occupied.Contains(key))warnings.Add("route_conflict：当前环境已有相同方法和同形路径的启用路由。新建路由将冲突，请核对已有草稿路由的映射。");
+            if(repeated.Contains(key))warnings.Add("route_conflict：文档中多个 Operation 对应相同方法和同形路径，一起新建将冲突。");
+            return op with {Warnings=warnings};
+        }).ToArray()};
+    }
     internal async Task<ScopeRef> ScopeAsync(ImportPreviewRequest request,ActorContext actor,CancellationToken ct)
     {
         var scope=await scopes.EnvironmentAsync(request.EnvironmentId,ct);if(scope.ProjectId!=request.ProjectId)throw new ApiException(422,"foreign_environment","导入环境不属于项目。");

@@ -39,3 +39,23 @@ test('partial volume restore failure keeps services stopped and can continue aft
  assert.equal(s.phase,'Restoring');assert.ok(!calls.some(a=>a.includes('up')));
  await resumeIdp(ctx,{inspect:async()=>[],wait:async()=>{},run:async()=>{}});assert.equal(s.phase,'Ready');assert.equal(JSON.parse(await fs.readFile(path.join(parent,'idp.json'),'utf8')).phase,'Ready');
 });
+
+test('IdP restore hashes archives beyond 2 GiB and rejects a changed final byte before volume inspection',async t=>{
+ const {resumeIdp}=await import(moduleUrl),{createHash}=await import('node:crypto');
+ const parent=await fs.mkdtemp(path.join(os.tmpdir(),'webapi-idp-large-restore-'));t.after(()=>fs.rm(parent,{recursive:true,force:true}));await fs.chmod(parent,0o700);
+ const target=path.join(parent,'backup');await fs.mkdir(target,{mode:0o700});const files={};
+ for(const name of ['owner.json','idp.json','postgres-password','idp-admin-password','viewer-password','unknown-password','client-secret','realm.json','secrets-postgres.tar','secrets-keycloak.tar','client-secret.tar']){
+  const content='synthetic-protected-'+name;await fs.writeFile(path.join(target,name),content,{mode:0o600});files[name]=createHash('sha256').update(content).digest('hex');
+ }
+ const archive=await fs.open(path.join(target,'pg.tar'),'wx',0o600);try{await archive.write(Buffer.from('x'),0,1,2**31);}finally{await archive.close();}
+ // Independently computed SHA-256 for 2 GiB of zero bytes followed by x.
+ files['pg.tar']='4ec7c05249cde176c7277af25f400dc66e87fabf7158179a191562d4338c42d3';
+ const sourceOwnerId=randomUUID();await fs.writeFile(path.join(target,'backup-manifest.json'),JSON.stringify({schemaVersion:1,ownerId:sourceOwnerId,files}),{mode:0o600});
+ await fs.writeFile(path.join(parent,'restore-input.json'),JSON.stringify({target}),{mode:0o600});
+ const s={...state(),phase:'Restoring',recovery:{sourceOwnerId,sourceProviderId:null}},ctx={directory:parent,state:s,compose:async()=>assert.fail('no volume or service mutation is allowed in this hash probe')};let inspections=0;
+ const boundary=Error('verified archive reached the volume inspection boundary');
+ await assert.rejects(resumeIdp(ctx,{inspect:async()=>{inspections++;throw boundary;}}),error=>error===boundary);assert.equal(inspections,1);
+ const changed=await fs.open(path.join(target,'pg.tar'),'r+');try{await changed.write(Buffer.from('y'),0,1,2**31);}finally{await changed.close();}
+ await assert.rejects(resumeIdp(ctx,{inspect:async()=>assert.fail('corrupted bytes must be rejected before inspecting volumes')}),/checksum/);
+ assert.equal(inspections,1);assert.equal(s.phase,'Restoring');
+});

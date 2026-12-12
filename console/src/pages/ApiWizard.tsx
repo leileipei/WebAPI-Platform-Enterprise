@@ -6,7 +6,7 @@ import {apiRequest} from '../api/client';
 import type {Api,Version} from '../api/catalog';
 import {ApiDetailContent} from './ApiDetail';
 import {ProjectApi,type ProjectApiRemote} from './ProjectApi';
-import {SchemaEditor} from './SchemaEditor';
+import {WizardReviewChecks} from './WizardReviewChecks';
 import {Routes} from './Routes';
 import {resolveReviewHandoff,releaseReviewIds,timedComparison} from '../comparisons/model.mjs';
 import {ReleaseRiskReview} from '../comparisons/ReleaseRiskReview';
@@ -29,7 +29,7 @@ function Wizard({id,search,remote}:{id:string;search:string;remote:ProjectApiRem
  const inScope=environment?.projectId===d.api.projectId;
  const ready=!!version&&ws.scopeReady&&inScope&&!remote.loading&&!remote.error&&!handoffLoading&&(!reviewId||handoff?.targetVersionId===version.id);
  const mayRelease=ready&&!busy&&can('release.create',ws.scope,true);
- const steps=['基本信息','API 版本','参数定义','请求与响应','路由与后端','Review 与提交'];
+ const steps=['基本信息','API 版本 / OpenAPI','路由配置','后端集群','策略绑定','Review 与提交'];
  const active=()=>!controller.current.signal.aborted;
  function clearDraft(){
   setDraft(undefined);
@@ -122,18 +122,17 @@ function Wizard({id,search,remote}:{id:string;search:string;remote:ProjectApiRem
    <button className="btn" disabled={busy} onClick={remote.reload}>刷新工作数据</button>
    {reviewId&&<button className="btn" disabled={busy||!!draft} onClick={()=>navigate(`/apis/${id}/wizard?step=review`)}>退出评审关联并重新选择版本</button>}
    </div>}
-   {step===0||step===1?<ApiDetailContent id={id} remote={remote} wizard={{
+   {step===0||step===1?<ApiDetailContent key={step} id={id} remote={remote} wizard={{
     version,locked:busy||!!reviewId||remote.loading||!!remote.error,onSelect:selectVersion,onSaved:refreshVersion,
-   }}/>:step===2||step===3?<div className="card">
-    {version?<SchemaEditor key={version.id+step} version={version} kind={step===2?'parameters':'schemas'} detail={d} checking={remote.loading||!!remote.error} reloadVersion={refreshVersion}/>:<div className="empty">请先选择版本</div>}
-   </div>:step===4?(ready&&version?
-    <Routes key={JSON.stringify([id,version.id,ws.environmentId])} target={{api:d.api,version,environmentId:ws.environmentId}} onChanged={clearDraft}/>:
-    <p className="notice">请选择此 API 的可用版本与所属项目下的环境。</p>
+   }}/>:step>=2&&step<=4?(ready&&version&&can('route.read',ws.scope)?
+    <Routes key={JSON.stringify([id,version.id,ws.environmentId,step])} target={{api:d.api,version,environmentId:ws.environmentId}} mode={step===2?'routes':step===3?'upstream':'policy'} onChanged={clearDraft}/>:
+    <p className="notice">请选择可读取路由的环境和此 API 的可用版本。</p>
    ):<>
     <ReleaseRiskReview reviews={handoff?[{...handoff.review,reviewId:handoff.review.id,fromVersion:handoff.view.from.version,toVersion:handoff.view.to.version,coverage:handoff.view.report.coverage,counts:handoff.view.report.counts}]:undefined}/>
     {handoffLoading&&<div className="notice">正在核对评审记录与服务端目标版本…</div>}
     {reviewId&&<p className="notice">已进入评审关联模式，目标从服务端解析并固定。更换版本须退出关联并重新比较。</p>}
     <div className="card details"><h2>发布 Review</h2><p>当前环境目标配置版本：{environment?.desiredConfigVersion??0}。创建及提交时服务端会再次核对资源修订与关联评审。</p>
+     {ready&&version&&<WizardReviewChecks key={version.id+ws.environmentId} environmentId={ws.environmentId} version={version}/>}
      {!inScope&&<p className="notice">请选择此 API 所属组织、项目下的发布环境。</p>}
      {draft&&ready?<><p>已创建草稿：<Link to={'/releases/'+draft.id}>{draft.id}</Link></p>
       <Table rows={draft.frozenCandidate?.versions.map((v:{api:Api;version:Version})=>({id:v.version.id,api:v.api.name,version:v.version.version}))||[]} columns={[['api','API'],['version','版本'],['id','候选版本 ID']]}/><Details value={draft.frozenCandidate||'预览尚未读取，可进入草稿详情继续核对。'}/>

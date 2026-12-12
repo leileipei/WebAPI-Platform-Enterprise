@@ -25,11 +25,11 @@ public sealed class GatewayReadService(WebApiDbContext db,AuthorizationService a
         if(!await auth.CanAsync(actor,code,new("environment",env,scope),ct))throw ScopeResolver.Missing();
     }
     private static string Tag(GatewayNode n)=>$"\"{n.InstanceId}:{n.Enabled}\"";
-    private static GatewayNodeDto Dto(GatewayNode n,EnvironmentRecord env)=>Dto(n,env.DesiredConfigVersion,env.DeploymentSequence);
-    private static GatewayNodeDto Dto(GatewayNode n,long? desiredVersion,long deploymentSequence)
+    private static GatewayNodeDto Dto(GatewayNode n,EnvironmentRecord env)=>Dto(n,env.DesiredConfigVersion,env.DeploymentSequence,env.ExpectedGatewayVersion);
+    private static GatewayNodeDto Dto(GatewayNode n,long? desiredVersion,long deploymentSequence,string? expectedGatewayVersion)
     {
         var traffic = NodeTrafficState.Read(n);
-        return new GatewayNodeDto(n.Id,n.EnvironmentId,n.NodeName,n.InstanceId,n.AppVersion,n.Enabled,n.Status,n.LastHeartbeatAt is null||n.LastHeartbeatAt<DateTimeOffset.UtcNow.AddSeconds(-120),n.CurrentConfigVersion,n.CurrentDeploymentSequence,n.TargetConfigVersion,n.LastHeartbeatAt,Tag(n),desiredVersion,deploymentSequence,SnapshotSchemaCapabilities.Read(n),NodeDiagnosticReport.Read(n), traffic.Isolated, traffic.Confirmed(n), traffic.Tag(n), traffic.RetiringInstances?.Length ?? 0);
+        return new GatewayNodeDto(n.Id,n.EnvironmentId,n.NodeName,n.InstanceId,n.AppVersion,n.Enabled,n.Status,n.LastHeartbeatAt is null||n.LastHeartbeatAt<DateTimeOffset.UtcNow.AddSeconds(-120),n.CurrentConfigVersion,n.CurrentDeploymentSequence,n.TargetConfigVersion,n.LastHeartbeatAt,Tag(n),desiredVersion,deploymentSequence,SnapshotSchemaCapabilities.Read(n),NodeDiagnosticReport.Read(n), traffic.Isolated, traffic.Confirmed(n), traffic.Tag(n), traffic.RetiringInstances?.Length ?? 0,expectedGatewayVersion);
     }
     public async Task<PageResult<GatewayNodeDto>> NodesAsync(Guid env,ActorContext actor,int page=1,int size=50,CancellationToken ct=default)
     {
@@ -37,8 +37,8 @@ public sealed class GatewayReadService(WebApiDbContext db,AuthorizationService a
         var query=db.Set<GatewayNode>().AsNoTracking().Where(n=>n.EnvironmentId==env);var total=await query.CountAsync(ct);
         var selected=query.OrderBy(n=>n.NodeName).ThenBy(n=>n.Id).Skip((page-1)*size).Take(size);
         var nodes=await (from n in selected join e in db.Set<EnvironmentRecord>().AsNoTracking() on n.EnvironmentId equals e.Id
-            select new {Node=n,e.DesiredConfigVersion,e.DeploymentSequence}).OrderBy(x=>x.Node.NodeName).ThenBy(x=>x.Node.Id).ToArrayAsync(ct);
-        return new(nodes.Select(x=>Dto(x.Node,x.DesiredConfigVersion,x.DeploymentSequence)).ToArray(),total,page,size);
+            select new {Node=n,e.DesiredConfigVersion,e.DeploymentSequence,e.ExpectedGatewayVersion}).OrderBy(x=>x.Node.NodeName).ThenBy(x=>x.Node.Id).ToArrayAsync(ct);
+        return new(nodes.Select(x=>Dto(x.Node,x.DesiredConfigVersion,x.DeploymentSequence,x.ExpectedGatewayVersion)).ToArray(),total,page,size);
     }
     public async Task<GatewayNodeDto> NodeAsync(Guid id,ActorContext actor,CancellationToken ct=default)
     {var n=await db.Set<GatewayNode>().AsNoTracking().SingleOrDefaultAsync(n=>n.Id==id,ct)??throw ScopeResolver.Missing();return Dto(n,await RequireReadAsync(n.EnvironmentId,"gateway.read",actor,ct));}
@@ -64,7 +64,10 @@ public sealed class GatewayReadService(WebApiDbContext db,AuthorizationService a
     }
     private async Task<ManagementSnapshot> ReadManagementSnapshotAsync(Guid env,long version,CancellationToken ct)
     {
-        var s=(await history.ReadAsync(env,version,ct)).Snapshot;
+        return ToManagement((await history.ReadAsync(env,version,ct)).Snapshot);
+    }
+    internal static ManagementSnapshot ToManagement(WebApi.Contracts.Runtime.RuntimeSnapshot s)
+    {
         var applications=s.Applications.Select(a=>new ManagementApplication(a.Id,a.Status,a.Credentials
             .Select(k=>new ManagementCredential(k.Id,k.AccessKey,k.Status,k.ValidFrom,k.ExpiresAt)).ToArray(),a.Permissions)).ToArray();
         return new(s.SchemaVersion,s.EnvironmentId,s.ConfigVersion,s.GeneratedAt,s.Routes,s.Clusters,s.Policies,applications);
@@ -72,17 +75,29 @@ public sealed class GatewayReadService(WebApiDbContext db,AuthorizationService a
     public async Task<PageResult<SnapshotInfo>> SnapshotsAsync(Guid env,ActorContext actor,int page=1,int size=50,CancellationToken ct=default)
     {
         await RequireReadScopeAsync(env,"gateway.config.read",actor,ct);page=Math.Clamp(page,1,1000000);size=Math.Clamp(size,1,100);
-        var query=db.Set<GatewayConfigVersion>().AsNoTracking().Where(v=>v.EnvironmentId==env);var total=await query.CountAsync(ct);
-        var selected=query.OrderByDescending(v=>v.VersionNo).ThenBy(v=>v.Id).Skip((page-1)*size).Take(size);
-        var rows=await (from v in selected join snapshot in db.Set<GatewayConfigSnapshot>().AsNoTracking() on v.Id equals snapshot.ConfigVersionId into snapshots
-            from snapshot in snapshots.DefaultIfEmpty() select new {v.VersionNo,v.SnapshotHash,v.CreatedAt,v.Status,SizeBytes=(long?)snapshot.SizeBytes}).ToArrayAsync(ct);
+        var archived = from v in db.Set<GatewayConfigVersion>().AsNoTracking()
+            where v.EnvironmentId == env
+            join snapshot in db.Set<GatewayConfigSnapshot>().AsNoTracking() on v.Id equals snapshot.ConfigVersionId into artifacts
+            from artifact in artifacts.DefaultIfEmpty()
+            select new {v.VersionNo, v.Status, v.SnapshotHash, SizeBytes=(long?)artifact.SizeBytes, v.CreatedAt, BuildId=(Guid?)null};
+        var pending = db.Set<ReleaseRecord>().AsNoTracking().Where(r => r.EnvironmentId == env && r.SnapshotBuildVersion != null
+            && (r.DeploymentSequence == null || r.DeploymentSequence == 0) && (r.Status == "Building" || r.Status == "Failed"))
+            .Select(r => new {VersionNo=r.SnapshotBuildVersion!.Value, r.Status, SnapshotHash=(string?)null,
+                SizeBytes=(long?)null, r.CreatedAt, BuildId=(Guid?)r.Id});
+        var directory = archived.Concat(pending);
+        var total = await directory.CountAsync(ct);
+        var rows = await directory.OrderByDescending(v => v.VersionNo).Skip((page-1)*size).Take(size).ToArrayAsync(ct);
         if(rows.Length==0)return new([],total,page,size);
-        // Keep the page order after the join, and select only metadata, never either payload column.
-        rows=rows.OrderByDescending(v=>v.VersionNo).ToArray();var versions=rows.Select(v=>v.VersionNo).ToArray();
+        var versions=rows.Select(v=>v.VersionNo).ToArray();
         var latest=await db.Set<ReleaseRecord>().AsNoTracking().Where(r=>r.EnvironmentId==env&&versions.Contains(r.ToConfigVersion)&&r.DeploymentSequence>0
             &&!db.Set<ReleaseRecord>().Any(other=>other.EnvironmentId==env&&other.ToConfigVersion==r.ToConfigVersion&&other.DeploymentSequence>r.DeploymentSequence))
             .Select(r=>new {r.Id,r.ToConfigVersion,r.DeploymentSequence,r.Status}).ToDictionaryAsync(r=>r.ToConfigVersion,ct);
-        var result=rows.Select(v=>{latest.TryGetValue(v.VersionNo,out var release);return new SnapshotInfo(v.VersionNo,v.SnapshotHash!,v.SizeBytes??throw new InvalidOperationException("Sequence contains no elements"),v.CreatedAt,v.Status,release?.Id,release?.DeploymentSequence,release?.Status);}).ToArray();
+        var result=rows.Select(v=>{
+            if(v.BuildId is not null) return new SnapshotInfo(v.VersionNo,null,null,v.CreatedAt,v.Status,v.BuildId,null,v.Status);
+            latest.TryGetValue(v.VersionNo,out var release);
+            return new SnapshotInfo(v.VersionNo,v.SnapshotHash,v.SizeBytes??throw new InvalidOperationException("Snapshot artifact is missing"),
+                v.CreatedAt,v.Status,release?.Id,release?.DeploymentSequence,release?.Status);
+        }).ToArray();
         return new(result,total,page,size);
     }
     public async Task<GatewayNodeDto> SetTrafficIsolationAsync(Guid id, bool isolated, string? etag, ActorContext actor, CancellationToken ct)

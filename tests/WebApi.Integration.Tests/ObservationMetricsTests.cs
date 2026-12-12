@@ -31,6 +31,43 @@ public sealed class ObservationMetricsTests
         $"/api/v1/observability/metrics?organizationId={fixture.Organization.Id}&projectId={fixture.Project.Id}&environmentId={environment??fixture.Environment.Id}&allAccessibleEnvironments={all.ToString().ToLowerInvariant()}&start={Uri.EscapeDataString(source.Start.ToString("O"))}&end={Uri.EscapeDataString(source.End.ToString("O"))}{suffix}";
     private static MetricValueDto Value(ObservationEnvelope<MetricsDto> envelope,string key)=>Assert.Single(envelope.Data!.Kpis,x=>x.Metric==key);
     [Fact]
+    public async Task Application24HourSummaryUsesErrorsAndLatestScopedRequestTime()
+    {
+        var source = new MetricProtocolHandler { WindowHours = 24, ExtraStatusTraffic = [("404", "NotFound", 3), ("503", "Unavailable", 5)] };
+        await using var fixture = await FixtureAsync(source);
+        var latest = source.End.AddMinutes(-7);
+        source.LogEvents = [(source.ApplicationId, latest.AddMinutes(-4)), (Guid.NewGuid(), latest.AddMinutes(2)),
+            (source.ApplicationId, latest)];
+        var current = (await fixture.Client.GetFromJsonAsync<ObservationEnvelope<MetricsDto>>(
+            Url(fixture, source, suffix: "&applicationId=" + fixture.Application.Id)))!;
+        Assert.Equal(TimeSpan.FromHours(24), current.Range.End - current.Range.Start);
+        Assert.Equal(208, Value(current, "request_count").Value);
+        Assert.Equal(8, Value(current, "error_count").Value);
+        Assert.Equal(5, Value(current, "error_5xx_count").Value);
+        Assert.Equal(latest, current.Data!.LastApplicationRequestAt);
+        Assert.Contains(source.Requests, uri => uri.AbsolutePath.Contains("loki/", StringComparison.Ordinal));
+        source.LogUnavailable = true;
+        var unavailable = (await fixture.Client.GetFromJsonAsync<ObservationEnvelope<MetricsDto>>(
+            Url(fixture, source, suffix: "&applicationId=" + fixture.Application.Id)))!;
+        Assert.Equal(208, Value(unavailable, "request_count").Value);
+        Assert.Null(unavailable.Data!.LastApplicationRequestAt);
+    }
+    [Fact]
+    public async Task RateLimitedCountsGatewayRejectionsAndKeepsLegacy429sUnknown()
+    {
+        var source = new MetricProtocolHandler { RateLimitTraffic = [("true", 4), ("false", 7)] };
+        await using var f = await FixtureAsync(source);
+        var url = Url(f, source, suffix: "&apiId=" + f.Api.Id);
+        var current = (await f.Client.GetFromJsonAsync<ObservationEnvelope<MetricsDto>>(url))!;
+        Assert.Equal(4, Value(current, "rate_limited_count").Value);
+        Assert.Equal(11, Value(current, "error_count").Value);
+        source.RateLimitTraffic = [("true", 4), (null, 7)];
+        var legacy = (await f.Client.GetFromJsonAsync<ObservationEnvelope<MetricsDto>>(url))!;
+        Assert.Null(Value(legacy, "rate_limited_count").Value);
+        Assert.Equal(SourceState.Partial, Value(legacy, "rate_limited_count").State);
+        Assert.Equal(11, Value(legacy, "error_count").Value);
+    }
+    [Fact]
     public async Task DisabledDestinationHealthFollowsEachCurrentInstanceApplication()
     {
         var source = new MetricProtocolHandler();
@@ -64,6 +101,7 @@ public sealed class ObservationMetricsTests
             var states = body.Data!.NodeHealth.ToDictionary(node => node.NodeName, node => Assert.Single(node.Destinations));
             Assert.Equal(2, states.Count);
             Assert.All(states.Values, row => Assert.Equal(f.Cluster.Id, row.ClusterId));
+            Assert.All(states.Values, row => Assert.Equal(f.Cluster.Name, row.ClusterName));
             Assert.Equal(node0, states["node-0"].Health);
             Assert.Equal(node1, states["node-1"].Health);
         }
@@ -782,6 +820,9 @@ public sealed class MetricProtocolHandler : HttpMessageHandler
 {
     public (Guid ApiId, int Requests, int? HistogramSamples)[] ExtraApiTraffic = [];
     public (string Code, string Outcome, int Requests)[] ExtraStatusTraffic = [];
+    public (string? RateLimited, int Requests)[] RateLimitTraffic { get; set; } = [];
+    public (Guid ApplicationId, DateTimeOffset Time)[]? LogEvents { get; set; }
+    public bool LogUnavailable { get; set; }
     public (string Node, Guid Destination, int Value)[]? HealthSamples { get; set; }
     public Guid? UnhealthyDestinationId,UnhealthyClusterId;public Guid EnvironmentId,ApiId,ApplicationId,DestinationId,ClusterId;
     public Guid? ForeignEnvironmentId,SecondApiId,PolicyId;
@@ -847,6 +888,25 @@ public sealed class MetricProtocolHandler : HttpMessageHandler
     {
         var uri = request.RequestUri!;
         Requests.Enqueue(uri);
+        if (uri.AbsolutePath.Contains("loki/", StringComparison.Ordinal) && LogEvents is not null)
+        {
+            if (LogUnavailable) return new(HttpStatusCode.ServiceUnavailable);
+            return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { status = "success", data = new
+            {
+                resultType = "streams", result = new[] { new
+                {
+                    stream = new Dictionary<string, string> { ["service_name"] = "webapi-gateway", ["webapi_environment_id"] = EnvironmentId.ToString() },
+                    values = LogEvents.Select(row => new object[]
+                    {
+                        ((row.Time.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) * 100).ToString(CultureInfo.InvariantCulture), "gateway.request",
+                        new Dictionary<string, string> { ["webapi_log_id"] = Guid.NewGuid().ToString(), ["webapi_api_id"] = ApiId.ToString(),
+                            ["webapi_application_id"] = row.ApplicationId.ToString(), ["webapi_destination_id"] = DestinationId.ToString(),
+                            ["url_template"] = "/orders", ["http_request_method"] = "GET", ["webapi_duration_ms"] = "4",
+                            ["http_response_status_code"] = "200", ["webapi_outcome"] = "Completed" }
+                    }).ToArray()
+                } }
+            } }) };
+        }
         var parameters = request.Method == HttpMethod.Post &&
             request.Content?.Headers.ContentType?.MediaType == "application/x-www-form-urlencoded"
             ? await request.Content.ReadAsStringAsync(ct) : uri.Query;
@@ -897,6 +957,15 @@ public sealed class MetricProtocolHandler : HttpMessageHandler
         }
         else if(query.Contains("dropped_total",StringComparison.Ordinal)||query.Contains("export_failures_total",StringComparison.Ordinal)){}
         else if(query.Contains("webapi_gateway_requests_total",StringComparison.Ordinal)){Add(Labels(),ResetWindow?6:200);if(SecondApiId is Guid second){var fast=Labels();fast["webapi_api_id"]=second.ToString();Add(fast,400);}if(ForeignEnvironmentId is Guid foreign){var labels=Labels();labels["webapi_environment_id"]=foreign.ToString();Add(labels,999999);}}
+        if (!range && query.Contains("webapi_gateway_requests_total", StringComparison.Ordinal))
+            foreach (var (classification, requests) in RateLimitTraffic)
+            {
+                var labels = Labels();
+                labels["http_response_status_code"] = "429";
+                labels["webapi_success"] = "false";
+                if (classification is not null) labels["webapi_rate_limited"] = classification;
+                Add(labels, requests);
+            }
         if (!range && query.Contains("webapi_gateway_requests_total", StringComparison.Ordinal))
             foreach (var extra in ExtraStatusTraffic)
             {

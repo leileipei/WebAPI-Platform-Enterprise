@@ -24,11 +24,12 @@ let browser;
 before(async()=>{browser=await chromium.launch({executablePath:process.env.WEBAPI_CHROMIUM_EXECUTABLE});});
 after(async()=>{await browser?.close();});
 
-async function openReview(t,references=[ref(r1)],availableRoutes=routes,entryId=policy) {
+async function openReview(t,references=[ref(r1)],availableRoutes=routes,entryId=policy,editable=false) {
   const page=await browser.newPage();
   t.after(()=>page.close());
   page.setDefaultTimeout(4000);
   const state={
+    dto:{id:policy,organizationId:org,projectId:project,name:'超时策略',type:'timeout',config:'{"timeoutMs":1000}',enabled:true,versionNo:1,hasProductionRoutes:editable},writes:[],
     references, boundRoutes:references.filter(r=>r.referenceKind==='Working'&&r.environmentId===env).map(r=>r.routeId),
     previewRequests:[], creates:[], revision:1, reverseRevisions:false, base:0
   };
@@ -38,12 +39,20 @@ async function openReview(t,references=[ref(r1)],availableRoutes=routes,entryId=
     if(!path.startsWith('/api/v1/'))return route.fulfill({path:join(dist,'index.html')});
     const sub=path.slice('/api/v1'.length), pageNumber=Number(url.searchParams.get('page')||1);
     const reply=(json,status=200)=>route.fulfill({json,status});
-    if(sub==='/auth/me')return reply({id:id(8),username:'editor',displayName:'发布员',...organizationPermissions(org,['policy.read','route.read','api.read','api.version.read','release.create']),
+    if(sub==='/auth/me')return reply({id:id(8),username:'editor',displayName:'发布员',...organizationPermissions(org,[...(editable?['policy.write']:[]),'policy.read','route.read','api.read','api.version.read','release.create']),
       scopes:[{scope:{organizationId:org},accessMode:'read_write'}]});
     if(sub==='/scope-tree')return reply({organizations:[{id:org,name:'组织'}],projects:[{id:project,name:'项目',organizationId:org}],
       environments:[{id:env,name:'测试',projectId:project}]});
     if(sub==='/auth/csrf')return reply({token:'fixture'});
-    if([policy,entryId].some(id=>sub==='/policies/'+id))return reply({id:policy,organizationId:org,projectId:project,name:'超时策略',type:'timeout',config:'{"timeoutMs":1000}',enabled:true,versionNo:1});
+    if([policy,entryId].some(id=>sub==='/policies/'+id)){
+      if(request.method()==='PUT'){
+        const etag=request.headers()['if-match'];
+        if(etag!=='"'+state.dto.versionNo+'"')return reply({detail:'修订过期'},412);
+        state.writes.push(etag);
+        state.dto={...state.dto,...request.postDataJSON(),versionNo:state.dto.versionNo+1};
+      }
+      return reply(state.dto);
+    }
     if(sub==='/policies/limits')return reply({});
     if([policy,entryId].some(id=>sub==='/policies/'+id+'/references'))return reply(pageOf(state.references,pageNumber));
     if(sub==='/environments/'+env+'/routes')return reply(pageOf(availableRoutes,pageNumber));
@@ -68,6 +77,7 @@ async function openReview(t,references=[ref(r1)],availableRoutes=routes,entryId=
     throw new Error('Unexpected policy release request '+request.method()+' '+sub);
   });
   await page.goto(origin+'/policies/'+entryId);
+  if(editable)return {page,state};
   await button(page,'提交发布').click();
   const panel=page.getByRole('heading',{name:'提交发布 · 目标环境'}).locator('..');
   const load=button(panel,'加载受影响 API 版本'), preview=button(panel,'读取完整发布 Review'), create=button(panel,'确认 Review，创建发布草稿');
@@ -167,4 +177,29 @@ test('changing the selected versions after an unknown result sends a new draft k
   await read();await attempt();
   assert.notEqual(state.creates[1].key,state.creates[0].key);
   assert.deepEqual(state.creates.map(r=>r.body.versionIds),[[v1,stock],[v1]]);
+});
+
+test('production confirmation protects working saves and discard restores their latest revision',async t=>{
+ const {page,state}=await openReview(t,[ref(r1)],routes,policy,true);
+ const input=page.getByLabel('超时（ms）');
+ await input.fill('2000');
+ await button(page,'保存工作配置').click();
+ const confirmation=page.getByRole('alertdialog',{name:'确认生产策略影响'});
+ await confirmation.waitFor();
+ assert.deepEqual(state.writes,[]);
+ await button(confirmation,'继续编辑').click();
+ assert.deepEqual(state.writes,[]);
+ await button(page,'保存工作配置').click();
+ await button(confirmation,'确认保存工作修订').click();
+ await page.getByText(/工作修订 r2/).waitFor();
+ await input.fill('3000');
+ await button(page,'放弃未保存修改').click();
+ await button(page.getByRole('alertdialog',{name:'放弃配置修改'}),'确认放弃').click();
+ assert.equal(await input.inputValue(),'2000');
+ state.dto.hasProductionRoutes=false;
+ await input.fill('2500');
+ await button(page,'保存工作配置').click();
+ await page.getByText(/工作修订 r3/).waitFor();
+ assert.deepEqual(state.writes,['"1"','"2"']);
+ assert.equal(await confirmation.count(),0);
 });

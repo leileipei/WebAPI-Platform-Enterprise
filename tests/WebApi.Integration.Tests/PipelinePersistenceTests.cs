@@ -66,8 +66,13 @@ public sealed class PipelinePersistenceTests
         var user=new UserRecord{Username="retained",DisplayName="保留",PasswordHash="fixture",SecurityStamp="fixture"};var org=new Organization{Code="KEEP",Name="保留"};var project=new Project{OrganizationId=org.Id,Code="KEEP",Name="保留"};var source=new EnvironmentRecord{ProjectId=project.Id,Code="TEST",Name="测试"};var target=new EnvironmentRecord{ProjectId=project.Id,Code="PROD",Name="生产",IsProduction=true};
         await db.InsertHistoricalUserAsync(user);await using var seedCtx=new WebApiDbContext(new DbContextOptionsBuilder<WebApiDbContext>().UseNpgsql(db.Database.GetConnectionString()).ReplaceService<IModelCustomizer,HistoricalPreGovernanceModelCustomizer>().Options);seedCtx.AddRange(org,project,source,target);await seedCtx.SaveChangesAsync();await using var c=await database.OpenAsync();
         await using(var seed=new NpgsqlCommand($"insert into project_delivery_policies(id,organization_id,project_id,source_environment_id,target_environment_id,mode,updated_by,updated_at) values(gen_random_uuid(),'{org.Id}','{project.Id}','{source.Id}','{target.Id}','PromotionRequired','{user.Id}',now());insert into release_records(id,environment_id,release_no,from_config_version,to_config_version,release_type,status,requested_by,created_at) values(gen_random_uuid(),'{target.Id}','KEEP',0,4,'publish','Succeeded','{user.Id}',now())",c))await seed.ExecuteNonQueryAsync();
-        async Task<string> Read(string table){await using var cmd=new NpgsqlCommand($"select (to_jsonb(t)-'active_pipeline_version_id')::text from {table} t",c);return (string)(await cmd.ExecuteScalarAsync())!;}
-        var policy=await Read("project_delivery_policies");var release=await Read("release_records");await db.Database.MigrateAsync();Assert.Equal(policy,await Read("project_delivery_policies"));Assert.Equal(release,await Read("release_records"));Assert.False(db.Database.HasPendingModelChanges());await RequireTablesAsync(c);
+        var policy = await HistoricalRow.ReadAsync(c, "project_delivery_policies");
+        var release = await HistoricalRow.ReadAsync(c, "release_records");
+        await db.Database.MigrateAsync();
+        await policy.AssertPreservedAsync(c);
+        await release.AssertPreservedAsync(c);
+        Assert.False(db.Database.HasPendingModelChanges());
+        await RequireTablesAsync(c);
     }
     private static async Task RequireTablesAsync(NpgsqlConnection c){await using var cmd=new NpgsqlCommand("select to_regclass('release_pipeline_runs')::text",c);Assert.Equal("release_pipeline_runs",await cmd.ExecuteScalarAsync());}
     private static async Task<(Guid Run,Guid Stage,Guid Version)> SeedAsync(ApiFixture api,NpgsqlConnection c)

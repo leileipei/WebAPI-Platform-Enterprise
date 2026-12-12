@@ -36,9 +36,11 @@ public sealed class NodeClient : IDisposable
     private readonly object sampleLock = new();
     private long previousTimestamp;
     private TimeSpan previousCpu;
-    public NodeClient(GatewaySettings settings,GatewaySecurityEvidence? governance=null,VerifiedLkgVersion? lkgVersion=null,TrafficAdmissionStore? traffic=null,TrafficProcessOwner? trafficOwner=null,ILogger<NodeClient>? logger=null)
+    private long previousCompleted;
+    private readonly GatewayRequestActivity? requests;
+    public NodeClient(GatewaySettings settings,GatewaySecurityEvidence? governance=null,VerifiedLkgVersion? lkgVersion=null,TrafficAdmissionStore? traffic=null,TrafficProcessOwner? trafficOwner=null,ILogger<NodeClient>? logger=null,GatewayRequestActivity? requests=null)
     {
-        this.settings=settings;this.lkgVersion=lkgVersion;this.traffic=traffic;this.trafficOwner=trafficOwner;this.logger=logger;
+        this.settings=settings;this.lkgVersion=lkgVersion;this.traffic=traffic;this.trafficOwner=trafficOwner;this.logger=logger;this.requests=requests;
         if(governance is not null&&settings.ControlPlaneUrl.Scheme!="https"&&!settings.ControlPlaneUrl.IsLoopback)
             throw new InvalidOperationException("Governance node credentials require an HTTPS control plane.");
         snapshotSchemas=governance is null?["2.0","2.1","2.2","2.3"]:["2.0","2.1","2.2","2.3","2.4"];
@@ -232,9 +234,13 @@ public sealed class NodeClient : IDisposable
             var elapsed = Stopwatch.GetElapsedTime(previousTimestamp, now).TotalSeconds;
             double? percent = previousTimestamp == 0 || elapsed <= 0 ? null :
                 Math.Clamp((cpu - previousCpu).TotalSeconds * 100 / (elapsed * Environment.ProcessorCount), 0, 100);
+            var completed = requests?.Completed;
+            double? rps = previousTimestamp == 0 || elapsed <= 0 || completed is null
+                ? null : (completed.Value - previousCompleted) / elapsed;
+            previousCompleted = completed ?? 0;
             previousCpu = cpu;
             previousTimestamp = now;
-            return new(percent, process.WorkingSet64, lkgVersion?.Value);
+            return new(percent, process.WorkingSet64, lkgVersion?.Value, requests?.Concurrent, rps);
         }
     }
 

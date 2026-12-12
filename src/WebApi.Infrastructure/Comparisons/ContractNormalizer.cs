@@ -7,7 +7,7 @@ namespace WebApi.Infrastructure.Comparisons;
 public static class ContractNormalizer
 {
     internal static readonly JsonSerializerOptions JsonOptions=new(JsonSerializerDefaults.Web){MaxDepth=128};
-    public static string Fingerprint(ComparisonInput input,string engineVersion)=>engineVersion=="compatibility-v2"
+    public static string Fingerprint(ComparisonInput input,string engineVersion)=>engineVersion is LegacyV2Fingerprint.EngineVersion or ContractComparisonEngine.EngineVersion
         ?Hash(CanonicalBytes(new{engineVersion,adapterVersion=input.AdapterVersion??"oas-http-model-v2",formatMode=input.FormatMode??"Annotation",from=V2Version(input.From),to=V2Version(input.To)}))
         :Hash(CanonicalBytes(new {engineVersion,from=Version(input.From),to=Version(input.To)}));
     private static object V2Version(ContractVersionInput input)=>new{contract=Version(input),input.Version.Dialect,sources=input.Sources is null?null:new{

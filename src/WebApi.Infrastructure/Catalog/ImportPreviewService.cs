@@ -50,7 +50,8 @@ public sealed class ImportPreviewService(WebApiDbContext db,ImportBatchWriter wr
             if(await valid.CountAsync(token)>=100||await valid.CountAsync(x=>x.ActorId==actor.UserId,token)>=5)throw new ApiException(429,"import_preview_quota","有效预览配额已满，请撤销旧预览或稍后再试。");
             var row=new ApiImportPreview{OrganizationId=scope.OrganizationId,ProjectId=request.ProjectId,EnvironmentId=request.EnvironmentId,ClusterId=request.ClusterId,ActorId=actor.UserId,SourcePolicyRevision=policy.Revision,
                 BundleJson=ContractBundleCodec.Encode(source.Bundle,policy.Limits),SourceHash=ContractBundleCodec.Hash(root.Source.RawText),BundleHash=source.Bundle.Hash,SourceFormat=root.Source.Format,Dialect=root.Dialect.ToString(),CreatedAt=now,ExpiresAt=now.AddMinutes(20)};
-            var dto=new ImportSessionDto(row.Id,row.SourceHash,row.BundleHash,row.Dialect,row.ExpiresAt,row.SourcePolicyRevision,preview.Operations,source.Issues,root.Source.Format);row.PreviewJson=JsonSerializer.Serialize(dto,CanonicalJson.Options);db.Add(row);return dto;
+            var checkedRoutes=await writer.DescribeRoutesAsync(row.EnvironmentId,preview,token);
+            var dto=new ImportSessionDto(row.Id,row.SourceHash,row.BundleHash,row.Dialect,row.ExpiresAt,row.SourcePolicyRevision,checkedRoutes.Operations,source.Issues,root.Source.Format);row.PreviewJson=JsonSerializer.Serialize(dto,CanonicalJson.Options);db.Add(row);return dto;
         },ct);
     }
     public async Task<ImportSessionDto> GetAsync(Guid id,ActorContext actor,CancellationToken ct)

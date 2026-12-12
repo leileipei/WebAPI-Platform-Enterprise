@@ -57,7 +57,9 @@ public sealed class AckService(WebApiDbContext db,NodeIdentityService identities
         if(r.Status=="Publishing"&&!ack.Success) await ReleaseTimeoutService.FailAsync(db,r,"node_"+ack.ErrorCode,ct);
         else if(r.Status=="Publishing"&&await db.Set<GatewayAck>().CountAsync(a=>a.ReleaseId==r.Id&&a.Success,ct)==await db.Set<ReleaseTarget>().CountAsync(t=>t.ReleaseId==r.Id,ct))
         {
-            r.Status="Succeeded";r.CompletedAt=DateTimeOffset.UtcNow;config!.Status="Published";config.PublishedAt=DateTimeOffset.UtcNow;
+            await db.Set<GatewayConfigVersion>().Where(v=>v.EnvironmentId==r.EnvironmentId&&v.Id!=config!.Id&&v.Status=="Published")
+                .ExecuteUpdateAsync(update=>update.SetProperty(v=>v.Status,"Superseded"),ct);
+            r.Status="Succeeded";r.CompletedAt=DateTimeOffset.UtcNow;config!.Status="Published";config.PublishedAt??=r.CompletedAt;
             await ReleaseVersionPublication.RecordOutcomeAsync(db,r,ct);
             var project=await db.Set<EnvironmentRecord>().Where(e=>e.Id==r.EnvironmentId).Select(e=>e.ProjectId).SingleAsync(ct);var org=await db.Set<Project>().Where(p=>p.Id==project).Select(p=>p.OrganizationId).SingleAsync(ct);
             db.Add(new AuditLog {EnvironmentId=r.EnvironmentId,ProjectId=project,OrganizationId=org,UserId=r.PublishRequestedBy,Action="release.succeeded",ResourceType="ReleaseRecord",ResourceId=r.Id.ToString(),TraceId=r.PublishTraceId,AfterJson=JsonSerializer.Serialize(new {configVersion=r.ToConfigVersion,deploymentSequence=r.DeploymentSequence})});

@@ -23,9 +23,8 @@ public sealed class FormalCredentialRotationMigrationTests
         await using var database = new PostgresDatabase();
         await database.InitializeAsync();
         FormalCredentialRotation scheduled;
-        await using (var predecessor = database.Context())
+        await using (var predecessor = await HistoricalReleaseModel.OpenAtAsync(database, RotationMigration))
         {
-            await predecessor.GetService<IMigrator>().MigrateAsync(RotationMigration);
             Assert.Equal(GovernanceSchemaFingerprints.Expected[RotationMigration],
                 await predecessor.Database.SqlQueryRaw<string>(GovernanceSchemaFingerprints.Query).SingleAsync());
             scheduled = await SeedScheduleAsync(predecessor);
@@ -41,8 +40,8 @@ public sealed class FormalCredentialRotationMigrationTests
             """).SingleAsync());
         Assert.False(db.Database.HasPendingModelChanges());
         Assert.Contains(FormalRotationDecisionProjection.Id, await db.Database.GetAppliedMigrationsAsync());
-        Assert.Equal(ReleasePublicationOutcomes.Id, (await db.Database.GetAppliedMigrationsAsync()).Last());
-        Assert.Equal(GovernanceSchemaFingerprints.Expected[ReleasePublicationOutcomes.Id],
+        Assert.Equal(ApprovalServiceLevel.Id, (await db.Database.GetAppliedMigrationsAsync()).Last());
+        Assert.Equal(GovernanceSchemaFingerprints.Expected[ApprovalServiceLevel.Id],
             await db.Database.SqlQueryRaw<string>(GovernanceSchemaFingerprints.Query).SingleAsync());
         Assert.Equal(scheduled.IntentHash, await db.Set<FormalCredentialRotation>()
             .Where(row => row.Id == scheduled.Id).Select(row => row.IntentHash).SingleAsync());
@@ -73,7 +72,7 @@ public sealed class FormalCredentialRotationMigrationTests
         if (sqlEntry)
         {
             await InstallUpgradeAsync(database, sqlEntry);
-            Assert.Equal(ReleasePublicationOutcomes.Id, (await db.Database.GetAppliedMigrationsAsync()).Last());
+            Assert.Equal(ApprovalServiceLevel.Id, (await db.Database.GetAppliedMigrationsAsync()).Last());
         }
         var retained = await db.FormalRotationDecisions.AsNoTracking().SingleAsync();
         Assert.Equal((decision.Id, decision.ScheduleId, decision.Kind, decision.RecordedAt, decision.IntentHash),
@@ -151,9 +150,8 @@ public sealed class FormalCredentialRotationMigrationTests
         await using var database = new PostgresDatabase();
         await database.InitializeAsync();
         FormalCredentialRotation scheduled;
-        await using (var predecessor = database.Context())
+        await using (var predecessor = await HistoricalReleaseModel.OpenAtAsync(database, LegacyGlobalRevocationInheritance.Id))
         {
-            await predecessor.GetService<IMigrator>().MigrateAsync(LegacyGlobalRevocationInheritance.Id);
             Assert.Equal(GovernanceSchemaFingerprints.Expected[LegacyGlobalRevocationInheritance.Id],
                 await predecessor.Database.SqlQueryRaw<string>(GovernanceSchemaFingerprints.Query).SingleAsync());
             scheduled = await SeedScheduleAsync(predecessor);
@@ -164,8 +162,8 @@ public sealed class FormalCredentialRotationMigrationTests
         Assert.True(await db.Database.SqlQueryRaw<bool>("""
             SELECT pg_catalog.to_regclass('public.formal_credential_rotations') IS NOT NULL AS "Value"
             """).SingleAsync());
-        Assert.Equal(ReleasePublicationOutcomes.Id, (await db.Database.GetAppliedMigrationsAsync()).Last());
-        Assert.Equal(GovernanceSchemaFingerprints.Expected[ReleasePublicationOutcomes.Id],
+        Assert.Equal(ApprovalServiceLevel.Id, (await db.Database.GetAppliedMigrationsAsync()).Last());
+        Assert.Equal(GovernanceSchemaFingerprints.Expected[ApprovalServiceLevel.Id],
             await db.Database.SqlQueryRaw<string>(GovernanceSchemaFingerprints.Query).SingleAsync());
         Assert.Equal(2, await db.Set<ApplicationCredential>().CountAsync(key => key.EnvironmentId == scheduled.EnvironmentId));
         db.Add(scheduled);
@@ -192,14 +190,14 @@ public sealed class FormalCredentialRotationMigrationTests
     {
         await using var database = new PostgresDatabase();
         await database.InitializeAsync();
-        await using var db = database.Context();
-        await db.GetService<IMigrator>().MigrateAsync(RotationMigration);
+        await using var db = await HistoricalReleaseModel.OpenAtAsync(database, RotationMigration);
         var scheduled = await SeedScheduleAsync(db);
         db.Add(scheduled);
         await db.SaveChangesAsync();
 
         await AssertImmutableAsync(() => db.Database.ExecuteSqlRawAsync("TRUNCATE TABLE public.formal_credential_rotations"));
-        var downgrade = await Assert.ThrowsAsync<PostgresException>(() => db.GetService<IMigrator>().MigrateAsync(LegacyGlobalRevocationInheritance.Id));
+        await using var installer = database.Context();
+        var downgrade = await Assert.ThrowsAsync<PostgresException>(() => installer.GetService<IMigrator>().MigrateAsync(LegacyGlobalRevocationInheritance.Id));
         Assert.Equal(PostgresErrorCodes.CheckViolation, downgrade.SqlState);
         Assert.Equal("formal_credential_rotation_down_blocked", downgrade.MessageText);
         Assert.Equal(RotationMigration, (await db.Database.GetAppliedMigrationsAsync()).Last());

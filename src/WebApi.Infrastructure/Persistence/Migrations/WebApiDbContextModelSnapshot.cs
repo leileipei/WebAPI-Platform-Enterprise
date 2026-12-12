@@ -2104,6 +2104,10 @@ namespace WebApi.Infrastructure.Persistence.Migrations
                         .HasColumnType("bigint")
                         .HasColumnName("desired_config_version");
 
+                    b.Property<string>("ExpectedGatewayVersion")
+                        .HasColumnType("varchar(64)")
+                        .HasColumnName("expected_gateway_version");
+
                     b.Property<string>("GatewayInternalUrl")
                         .HasColumnType("varchar(2048)")
                         .HasColumnName("gateway_internal_url");
@@ -4774,6 +4778,14 @@ namespace WebApi.Infrastructure.Persistence.Migrations
                         .HasColumnName("id")
                         .HasDefaultValueSql("gen_random_uuid()");
 
+                    b.Property<DateTimeOffset?>("ApprovalDueAt")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("approval_due_at");
+
+                    b.Property<DateTimeOffset?>("ApprovalStartedAt")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("approval_started_at");
+
                     b.Property<string>("ApprovalPolicy")
                         .HasColumnType("jsonb")
                         .HasColumnName("approval_policy");
@@ -4859,6 +4871,10 @@ namespace WebApi.Infrastructure.Persistence.Migrations
                     b.Property<Guid?>("RollbackOf")
                         .HasColumnType("uuid")
                         .HasColumnName("rollback_of");
+
+                    b.Property<long?>("SnapshotBuildVersion")
+                        .HasColumnType("bigint")
+                        .HasColumnName("snapshot_build_version");
 
                     b.Property<Guid?>("SourceReleaseId")
                         .HasColumnType("uuid")

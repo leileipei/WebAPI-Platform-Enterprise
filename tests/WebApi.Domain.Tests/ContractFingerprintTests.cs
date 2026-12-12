@@ -26,12 +26,21 @@ public sealed class ContractFingerprintTests
         Assert.Throws<WebApi.Contracts.Common.ApiException>(()=>CompatibilityEngineRegistry.Fingerprint(new(a,b),"compatibility-client-supplied"));
     }
 
-    [Fact] public void V2FingerprintBindsSourcesDialectAdapterAndFormatWhileV1RetainsItsProjection()
+    [Theory][InlineData("compatibility-v2")][InlineData("compatibility-v3")]
+    public void ModernFingerprintBindsSourcesDialectAdapterAndFormatWhileV1RetainsItsProjection(string engineVersion)
     {
         var a=ComparisonTestData.Version(OpenApiCompatibilityV2Tests.Root().ToJsonString());var b=ComparisonTestData.Version(OpenApiCompatibilityV2Tests.Root().ToJsonString());var input=new ComparisonInput(a,b);
         var source=new ComparisonSourceInput(new("https://contracts.invalid/root.json"),[new(new("https://contracts.invalid/root.json"),a.Version.OpenapiDocument!,"json")],"fixed-bundle",new([],[]));
         var mutations=new[]{input with{From=a with{Sources=source}},input with{From=a with{Version=a.Version with{Dialect="oas-3.1"}}},input with{FormatMode="Strict"},input with{AdapterVersion="different-adapter"}};
-        foreach(var changed in mutations){Assert.NotEqual(ContractNormalizer.Fingerprint(input,"compatibility-v2"),ContractNormalizer.Fingerprint(changed,"compatibility-v2"));Assert.Equal(LegacyV1Fingerprint.Compute(input),LegacyV1Fingerprint.Compute(changed));}
+        foreach(var changed in mutations){Assert.NotEqual(ContractNormalizer.Fingerprint(input,engineVersion),ContractNormalizer.Fingerprint(changed,engineVersion));Assert.Equal(LegacyV1Fingerprint.Compute(input),LegacyV1Fingerprint.Compute(changed));}
+    }
+
+    [Fact] public void RegisteredV2FingerprintRetainsTheFixedModernShape()
+    {
+        var a=ComparisonTestData.Version();a=a with{Version=a.Version with{Id=Guid.Parse("00000000-0000-0000-0000-000000000010")}};var b=ComparisonTestData.Version();b=b with{Version=b.Version with{Id=Guid.Parse("00000000-0000-0000-0000-000000000011")}};
+        Assert.True(CompatibilityEngineRegistry.IsRegistered("compatibility-v2"));
+        Assert.Equal("208bd49a3f7feebf0cf16691bdcaa02c8c31d8f1264ecd82273ac069eaa25b2c",CompatibilityEngineRegistry.Fingerprint(new(a,b),"compatibility-v2"));
+        Assert.NotEqual(CompatibilityEngineRegistry.Fingerprint(new(a,b),"compatibility-v2"),ContractNormalizer.Fingerprint(new(a,b),"compatibility-v3"));
     }
 
 }

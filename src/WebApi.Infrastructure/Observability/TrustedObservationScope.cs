@@ -1,6 +1,6 @@
 namespace WebApi.Infrastructure.Observability;
 public sealed record ExpectedObservationNode(Guid EnvironmentId,string NodeName);
-public sealed record ObservationDestination(Guid Id,Guid ClusterId,Guid EnvironmentId,string Name,bool Enabled);
+public sealed record ObservationDestination(Guid Id,Guid ClusterId,Guid EnvironmentId,string Name,bool Enabled,string? ClusterName=null);
 public sealed record ObservationApplication(string Name, IReadOnlySet<Guid>? SharedEnvironmentIds);
 public sealed record TrustedObservationScope(Guid OrganizationId,Guid ProjectId,IReadOnlyList<Guid> EnvironmentIds,
     IReadOnlyList<ExpectedObservationNode> ExpectedNodes,IReadOnlyDictionary<Guid,string> ApiNames,

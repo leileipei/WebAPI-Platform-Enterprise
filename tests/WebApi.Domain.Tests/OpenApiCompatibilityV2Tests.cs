@@ -51,7 +51,7 @@ public sealed class OpenApiCompatibilityV2Tests
     [Theory][MemberData(nameof(Cases))]
     public void OpenApiFamiliesUseV2(string id,string a,string b,string risk)
     {
-        var report=Compare(a,b);Assert.Equal("compatibility-v2",report.EngineVersion);
+        var report=Compare(a,b);Assert.Equal("compatibility-v3",report.EngineVersion);
         if(risk=="Compatible"){Assert.Equal("Complete",report.Coverage);Assert.Equal(0,report.Counts.Breaking);Assert.Equal(0,report.Counts.Unknown);}
         else if(risk=="Breaking"){Assert.Contains(report.Findings,x=>x.Risk=="Breaking"&&x.RuleId is not null);}
         else{Assert.Equal("Limited",report.Coverage);Assert.True(report.Counts.Unknown>0,$"{id}: unknown behavior cannot have zero unknown count");}
@@ -66,6 +66,16 @@ public sealed class OpenApiCompatibilityV2Tests
     {
         var result=CompatibilityProofTests.Compare("{\"type\":\"integer\"}","{\"type\":\"number\"}");
         var restored=JsonSerializer.Deserialize<CompatibilityProofResult>(JsonSerializer.Serialize(result))!;Assert.Equal(result.Risk,restored.Risk);Assert.Equal(result.AppliedRuleIds,restored.AppliedRuleIds);Assert.Equal(result.CoverageIssues,restored.CoverageIssues);
+    }
+
+    [Fact] public void RemovingAnExplicitResponseIsReportedEvenWhenRemainingResponsesAreCompatible()
+    {
+        var before=Root();var after=(JsonObject)before.DeepClone();Op(before)["responses"]!["404"]=new JsonObject{["description"]="missing"};
+        var report=Compare(before.ToJsonString(),after.ToJsonString());
+        Assert.Equal("Complete",report.Coverage);
+        var removed=Assert.Single(report.Findings,f=>f.ChangeKind=="Removed"&&f.Pointer.EndsWith("/responses/404",StringComparison.Ordinal));
+        Assert.Equal("Compatible",removed.Risk);
+        Assert.Empty(Compare(after.ToJsonString(),after.ToJsonString()).Findings);
     }
 
     [Fact] public void ImpossibleNestedParentCannotProduceAFakeBreakingWitness()

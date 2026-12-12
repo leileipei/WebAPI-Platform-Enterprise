@@ -82,6 +82,22 @@ async function fixture(t, {entry='detail', permissions=allPermissions, mode='rea
     if (resource===path+'/versions' && method==='POST') return reply({...version,id:'new-version',version:body.version});
     if (resource===versionPath+'/schema-validation')
       return reply({evaluatedVersionRevision:state.version.revision,result:{status:'Valid',formatMode:body.formatMode,issues:[],coverageIssues:[]}});
+    if (resource===versionPath+'/sync-openapi/operations'&&method==='GET') {
+      if(state.operationsWait)await state.operationsWait;
+      if(state.operationsStatus)return reply({detail:'无法读取同步操作'},state.operationsStatus);
+      const paths=JSON.parse(state.version.openapiDocument||'{}').paths??{};
+      const operations=state.operations??Object.entries(paths).flatMap(([path,item])=>Object.entries(item)
+        .filter(([method])=>['get','post','put','patch','delete','head','options'].includes(method))
+        .map(([method,value])=>({id:value.operationId??method+'_'+path,method:method.toUpperCase(),path,supported:true})));
+      return reply({versionId:version.id,revision:state.operationsRevision??state.version.revision,operations});
+    }
+    if (resource===versionPath+'/sync-openapi'&&method==='POST') {
+      if(state.syncStatus)return reply({code:'stale_revision',detail:'同步前工作修订已变化'},state.syncStatus);
+      state.version={...state.version,revision:state.version.revision+1};
+      state.parameters=[{...state.parameters[0],name:'changedQuery',dataType:'integer'}];
+      state.schemas=[{...state.schemas[0],name:'更新后的响应',schemaJson:'{"type":"object","properties":{"changedField":{"type":"string"}}}'}];
+      return reply({versionId:version.id,revision:state.version.revision,operationId:body.operationId,parameterCount:1,schemaCount:1});
+    }
     for (const kind of ['parameters','schemas']) {
       if (resource!==versionPath+'/'+kind) continue;
       if (method==='GET') return state.canReadSchemas&&!state.hideDefinitions?reply(state[kind]):reply({detail:'缺少定义读取权限'},404);
@@ -97,7 +113,7 @@ async function fixture(t, {entry='detail', permissions=allPermissions, mode='rea
   if (selectedProject || scopeTree) await page.waitForLoadState('networkidle');
   else await page.getByRole('cell',{name:'1.0',exact:true}).waitFor();
   async function tab(kind) {
-    if (entry==='wizard') await page.locator('.wizard-steps button').filter({hasText:kind==='parameters'?'参数定义':'请求与响应'}).click();
+    if (entry==='wizard') {await page.locator('.wizard-steps button').filter({hasText:'API 版本'}).click();await button(page.locator('main .tabs'),kind==='parameters'?'参数':'Schema').click();}
     else await button(page,kind==='parameters'?'参数':'Schema').click();
   }
   const dialog=page.getByRole('dialog');
@@ -106,6 +122,54 @@ async function fixture(t, {entry='detail', permissions=allPermissions, mode='rea
 }
 
 const contract = {openapiSource:'openapi: 3.1.0\n# fixture source',openapiDocument:'{"openapi":"3.1.0","info":{"title":"fixture document"}}',sourceFormat:'yaml'};
+
+for(const entry of ['detail','wizard'])test(entry+' synchronizes the selected operation with the viewed revision and reloads both definition tabs',async t=>{
+  const document=JSON.stringify({openapi:'3.1.0',paths:{'/first':{get:{operationId:'first'}},'/selected':{post:{operationId:'selected'}}}});
+  const {page,tab,writes}=await fixture(t,{entry,versionChanges:{openapiDocument:document}});
+  await tab('parameters');await page.getByRole('cell',{name:'筛选条件',exact:true}).waitFor();
+  const sync=button(page,'从 OpenAPI 同步参数和 Schema');
+  assert.equal(await sync.isDisabled(),true);
+  await page.getByRole('combobox',{name:'文档 Operation'}).selectOption('selected');await sync.click();
+  await page.getByRole('cell',{name:'changedQuery',exact:true}).waitFor();
+  const sent=writes().filter(r=>r.resource===versionPath+'/sync-openapi');assert.equal(sent.length,1);
+  assert.equal(sent[0].headers['if-match'],'"7"');assert.ok(sent[0].headers['idempotency-key']);
+  assert.deepEqual(sent[0].body,{operationId:'selected'});
+  await tab('schemas');await page.getByRole('cell',{name:'更新后的响应',exact:true}).waitFor();
+  assert.equal(await page.getByRole('cell',{name:'响应内容',exact:true}).count(),0);
+});
+
+test('an OpenAPI synchronization revision conflict preserves the definitions and shows the server failure',async t=>{
+  const {page,state,tab,writes}=await fixture(t,{versionChanges:{openapiDocument:'{"paths":{"/one":{"get":{"operationId":"one"}}}}'}});
+  state.syncStatus=412;await tab('parameters');await page.getByRole('cell',{name:'筛选条件',exact:true}).waitFor();
+  await button(page,'从 OpenAPI 同步参数和 Schema').click();await page.getByRole('alert').filter({hasText:'同步前工作修订已变化'}).waitFor();
+  assert.equal(await page.getByRole('cell',{name:'筛选条件',exact:true}).count(),1);
+  assert.equal(state.version.revision,7);assert.equal(writes().length,1);
+});
+
+test('a referenced Path Item offers the server-resolved operations and reloads the same draft after choosing POST',async t=>{
+  const document=JSON.stringify({openapi:'3.1.0',paths:{'/referenced':{$ref:'#/components/pathItems/Shared'}},
+    components:{pathItems:{Shared:{get:{operationId:'read'},post:{operationId:'write'}}}}});
+  const {page,state,tab,writes,requests}=await fixture(t,{versionChanges:{openapiDocument:document}});
+  state.operations=[{id:'read',method:'GET',path:'/referenced',supported:true},{id:'write',method:'POST',path:'/referenced',supported:true}];
+  await tab('parameters');const choice=page.getByRole('combobox',{name:'文档 Operation'});
+  await choice.getByRole('option',{name:'POST /referenced',exact:true}).waitFor({state:'attached'});
+  assert.equal(await button(page,'从 OpenAPI 同步参数和 Schema').isDisabled(),true);
+  await choice.selectOption('write');await button(page,'从 OpenAPI 同步参数和 Schema').click();
+  await page.getByRole('cell',{name:'changedQuery',exact:true}).waitFor();
+  await tab('schemas');await page.getByRole('cell',{name:'更新后的响应',exact:true}).waitFor();
+  assert.deepEqual(writes().map(r=>[r.resource,r.body,r.headers['if-match']]),[[versionPath+'/sync-openapi',{operationId:'write'},'"7"']]);
+  assert.ok(requests.some(r=>r.resource===versionPath+'/sync-openapi/operations'&&r.method==='GET'));
+  assert.ok(requests.filter(r=>r.resource===versionPath+'/parameters'&&r.method==='GET').length>=2);
+  assert.equal(state.version.id,version.id);assert.equal(state.version.revision,8);
+});
+
+test('sync stays disabled until the operation list matches the displayed draft revision',async t=>{
+  const {page,state,tab,writes}=await fixture(t,{versionChanges:{openapiDocument:'{"paths":{"/one":{"get":{"operationId":"one"}}}}'}});
+  let release;state.operationsWait=new Promise(resolve=>{release=resolve;});t.after(()=>release());state.operationsRevision=8;
+  await tab('parameters');await page.getByRole('cell',{name:'筛选条件',exact:true}).waitFor();
+  const sync=button(page,'从 OpenAPI 同步参数和 Schema');assert.equal(await sync.isDisabled(),true);
+  release();await page.getByText(/草稿修订已变化/).waitFor();assert.equal(await sync.isDisabled(),true);assert.deepEqual(writes(),[]);
+});
 
 for (const entry of ['detail','wizard']) {
   test(entry+' restricts both OpenAPI representations to readers of the current project',async t=>{
@@ -373,9 +437,11 @@ for (const {entry,step,action,field,value,org,project='shipping'} of foreignEntr
     assert.equal(await page.getByRole('combobox',{name:'当前项目'}).inputValue(),project);
     const notice=page.getByRole('status').filter({hasText:'订单项目'});
     if (step) {
-      const openStep=page.locator('.wizard-steps button').filter({hasText:step});
+      const definition=step==='参数定义'||step==='请求与响应';
+      const openStep=page.locator('.wizard-steps button').filter({hasText:definition?'API 版本':step});
       if (await openStep.isVisible() && await openStep.isEnabled()) {
         await openStep.click();
+        if (definition&&await page.locator('main .tabs').count())await button(page.locator('main .tabs'),step==='参数定义'?'参数':'Schema').click();
         if (field==='定义名称') await Promise.race([notice.waitFor(),page.getByRole('cell',{
           name:step==='参数定义'?'筛选条件':'响应内容',exact:true
         }).waitFor()]);

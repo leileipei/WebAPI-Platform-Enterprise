@@ -53,11 +53,13 @@ function SnapshotDirectory({environmentId,allowRollback,allowRelease}:{environme
     <section className="card"><Feedback {...list}/>{allowRollback&&<Feedback {...recovery}/>}
       <Table rows={list.data?.items||[]} columns={[[ 'configVersion','配置版本'],['status','快照状态'],['payloadHash','原始字节 SHA256'],['sizeBytes','字节数'],['latestDeploymentSequence','最新下发序列'],['latestDeploymentState','最新发布状态'],['createdAt','创建时间']]} actions={r=><>
         {r.latestReleaseId&&allowRelease&&<Link to={'/releases/'+r.latestReleaseId}>关联发布</Link>}
+        {r.payloadHash&&<>
         <button className="text-btn" onClick={()=>view(r.configVersion)}>查看管理视图</button>
         <a href={'/api/v1'+path+'/'+r.configVersion+'/download'} download>下载 JSON</a>
         <button className="text-btn" disabled={base===r.configVersion} onClick={()=>{setBase(r.configVersion);if(target===r.configVersion)setTarget(undefined);}}>设为基准</button>
         <button className="text-btn" disabled={!base||base===r.configVersion||target===r.configVersion} onClick={()=>setTarget(r.configVersion)}>与基准比较</button>
         {allowRollback&&source&&source.configVersion!==r.configVersion&&<button className="text-btn" disabled={busy} onClick={()=>{setError('');setPending({target:r.configVersion,source,key:crypto.randomUUID()});}}>回滚到此版本</button>}
+        </>}
       </>}/><Pagination remote={list}/></section>
     {base&&<p>基准版本 {base}{target&&' · 对比版本 '+target}　<button className="text-btn" onClick={()=>{setBase(undefined);setTarget(undefined);}}>清除比较</button></p>}
     {base&&target&&<Comparison key={base+':'+target} {...{path,environmentId,base,target}}/>}

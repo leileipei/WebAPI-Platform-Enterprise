@@ -24,8 +24,7 @@ public sealed class LegacyGlobalRevocationMigrationTests
     {
         await using var database = new PostgresDatabase();
         await database.InitializeAsync();
-        await using var db = database.Context();
-        await db.GetService<IMigrator>().MigrateAsync(LegacyGlobalRevocationInheritance.Id);
+        await using var db = await HistoricalReleaseModel.OpenAtAsync(database, LegacyGlobalRevocationInheritance.Id);
         var fixture = await SeedAsync(db);
         await using (var tx = await db.Database.BeginTransactionAsync())
         {
@@ -53,7 +52,8 @@ public sealed class LegacyGlobalRevocationMigrationTests
             DELETE FROM public.credential_revocations WHERE environment_id={fixture.Target.EnvironmentId}
             """));
         Assert.Equal("security_fact_immutable", deletion.MessageText);
-        var downgrade = await Assert.ThrowsAsync<PostgresException>(() => db.GetService<IMigrator>().MigrateAsync(CredentialGovernanceJournal.Id));
+        await using var installer = database.Context();
+        var downgrade = await Assert.ThrowsAsync<PostgresException>(() => installer.GetService<IMigrator>().MigrateAsync(CredentialGovernanceJournal.Id));
         Assert.Equal("legacy_global_revocation_inheritance_down_blocked", downgrade.MessageText);
         Assert.Equal(LegacyGlobalRevocationInheritance.Id, (await db.Database.GetAppliedMigrationsAsync()).Last());
         Assert.Equal(2, await db.Set<SecurityEvent>().CountAsync());
@@ -69,9 +69,8 @@ public sealed class LegacyGlobalRevocationMigrationTests
         await database.InitializeAsync();
         LedgerFixture fixture;
         string originalHash;
-        await using (var seed = database.Context())
+        await using (var seed = await HistoricalReleaseModel.OpenAtAsync(database, CredentialGovernanceJournal.Id))
         {
-            await seed.GetService<IMigrator>().MigrateAsync(CredentialGovernanceJournal.Id);
             var predecessor = await seed.Database.SqlQueryRaw<string>(GovernanceSchemaFingerprints.Query).SingleAsync();
             Assert.Equal(GovernanceSchemaFingerprints.Expected[CredentialGovernanceJournal.Id], predecessor);
             fixture = await SeedAsync(seed);
@@ -81,7 +80,7 @@ public sealed class LegacyGlobalRevocationMigrationTests
         await InstallUpgradeAsync(database, sqlEntry);
 
         await using var db = database.Context();
-        Assert.Equal(GovernanceSchemaFingerprints.Expected[ReleasePublicationOutcomes.Id],
+        Assert.Equal(GovernanceSchemaFingerprints.Expected[ApprovalServiceLevel.Id],
             await db.Database.SqlQueryRaw<string>(GovernanceSchemaFingerprints.Query).SingleAsync());
         Assert.Equal(originalHash, (await db.Set<SecurityEvent>().AsNoTracking().SingleAsync()).EventHash);
         Assert.True(await db.Set<CredentialRevocation>().AnyAsync(item => item.CredentialId == fixture.Credential.Id &&
@@ -108,9 +107,8 @@ public sealed class LegacyGlobalRevocationMigrationTests
         long retainedId;
         long ordinaryId;
         long registrationId;
-        await using (var seed = database.Context())
+        await using (var seed = await HistoricalReleaseModel.OpenAtAsync(database, CredentialGovernanceJournal.Id))
         {
-            await seed.GetService<IMigrator>().MigrateAsync(CredentialGovernanceJournal.Id);
             var fixture = await SeedAsync(seed);
             var node = new GatewayNode { EnvironmentId = fixture.Archive.EnvironmentId, NodeName = "archived-gateway",
                 InstanceId = Guid.NewGuid().ToString(), AppVersion = "fixture", IdentityHash = new string('c', 64), Enabled = false };

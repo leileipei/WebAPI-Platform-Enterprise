@@ -263,45 +263,30 @@ public sealed class ReleaseLifecycleTests
     [InlineData(true, "missing-ack")]
     public async Task UpgradeRepairsProvenHistoricalOutcomesAndPreservesFailedAttemptsAndSeals(bool sqlEntry, string evidence)
     {
-        await using var s = new DeploymentScenario();
-        await s.InitializeAsync(targetMigration: "20261119150000_FormalRotationDecision");
-        var first = await s.PublishAsync();
-        var second = await s.PublishAsync();
-        var rollback = await CommandAsync(s.Api.Client, $"/api/v1/releases/{second}/rollback", new { targetConfigVersion = 1 });
-        await CommandAsync(s.Api.Client, $"/api/v1/releases/{rollback}/submit");
-        await s.ApproveAsync(rollback);
-        await s.BuildAsync(rollback);
-        await ExpireAsync(s.Api, rollback);
-        var retry = await CommandAsync(s.Api.Client, $"/api/v1/releases/{rollback}/retry");
-        await s.BuildQueuedAsync();
-        await s.AckAllAsync(retry);
-        var third = await s.PublishAsync(acknowledge: false);
-        await ExpireAsync(s.Api, third);
-        var fourth = await s.PublishAsync(acknowledge: false);
-
-        await using var db = s.Api.Context();
-        // Previous builds recorded version items only for submitted releases and left these stale projections.
-        await db.Set<ReleaseItem>().Where(i => i.ReleaseId == retry).ExecuteDeleteAsync();
-        await db.Set<ReleaseRecord>().Where(r => r.Id == second).ExecuteUpdateAsync(set => set.SetProperty(r => r.Status, "Succeeded"));
-        await db.Set<ApiVersion>().ExecuteUpdateAsync(set => set.SetProperty(v => v.Status, "Publishing"));
+        await using var fixture = new ApiFixture { ConfigureFixtureModel = HistoricalReleaseModel.Configure };
+        var (first, second, rollback, retry, third, fourth, secondNode) = await HistoricalPublication.SeedAsync(fixture);
+        await using var db = fixture.Database.Context();
         if (evidence is "non-utf8" or "bad-json")
         {
             byte[] invalid = evidence == "non-utf8" ? [0xff, 0xfe] : "{"u8.ToArray();
             await db.Set<ReleaseRecord>().Where(r => r.Id == retry).ExecuteUpdateAsync(set => set.SetProperty(r => r.CandidateBytes, invalid));
         }
         if (evidence == "snapshot-hash")
-            await db.Set<GatewayConfigVersion>().Where(v => v.EnvironmentId == s.Api.Environment.Id && v.VersionNo == 1)
+            await db.Set<GatewayConfigVersion>().Where(v => v.EnvironmentId == fixture.Environment.Id && v.VersionNo == 1)
                 .ExecuteUpdateAsync(set => set.SetProperty(v => v.SnapshotHash, new string('0', 64)));
         if (evidence == "missing-ack")
-            await db.Set<GatewayAck>().Where(a => a.ReleaseId == retry && a.NodeId == s.NodeIds[1]).ExecuteDeleteAsync();
+            await db.Set<GatewayAck>().Where(a => a.ReleaseId == retry && a.NodeId == secondNode).ExecuteDeleteAsync();
         var seals = await db.Set<ApiVersion>().AsNoTracking().ToDictionaryAsync(v => v.Id, v => v.SealedAt);
         var receipts = await db.Set<GatewayAck>().CountAsync();
+        Assert.Equal(evidence == "missing-ack" ? 5 : 6, receipts);
+        Assert.Equal(4, seals.Count);
+        Assert.All(seals.Values, seal => Assert.NotNull(seal));
         for (var n = 0; n < 2; n++)
         {
             if (sqlEntry)
             {
                 var script = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "initial-core.sql"));
-                await using var connection = await s.Api.Database.OpenAsync();
+                await using var connection = await fixture.Database.OpenAsync();
                 await using var command = new NpgsqlCommand(script, connection);
                 await command.ExecuteNonQueryAsync();
             }

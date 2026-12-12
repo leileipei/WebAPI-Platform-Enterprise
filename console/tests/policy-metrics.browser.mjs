@@ -55,7 +55,12 @@ async function fixture(t, {data, status=200, permissions=[], scope=projectScope,
       environmentId:environment.id,configVersion:17,sourceRevision:4,name:'配置 v17'}]));
     if (path==='/environments/orders-qa/gateway-nodes') return reply(pageOf([{id:'gateway',nodeName:'qa-node',
       currentConfigVersion:17,currentDeploymentSequence:21,desiredConfigVersion:18,desiredDeploymentSequence:22}]));
-    if (path==='/environments/orders-qa/snapshots') return reply(pageOf([{configVersion:17,latestDeploymentSequence:21}]));
+    if (path==='/environments/orders-qa/snapshots') return reply(pageOf([
+      {configVersion:18,status:'Building',payloadHash:null,sizeBytes:null,latestDeploymentSequence:null},
+      {configVersion:17,status:'Ready',payloadHash:'a'.repeat(64),sizeBytes:512,latestDeploymentSequence:21}
+    ]));
+    if (path==='/environments/orders-qa/snapshots/17') return reply({environmentId:environment.id,
+      configVersion:17,schemaVersion:'2.4',generatedAt:range.end,routes:[],clusters:[],policies:[],applications:[]});
     return reply({detail:'未提供此资源'},404);
   });
   await page.goto('http://127.0.0.1'+entry+'?end='+range.end+query);
@@ -103,10 +108,22 @@ test('a measured zero coexists with an enabled working policy and an older appli
   assert.equal(await node.getByText('v18 / seq 22').count(),1);
   await page.goBack();
   await section.getByRole('link',{name:'查看当前环境配置快照'}).click();
-  await page.getByRole('button',{name:'查看管理视图'}).waitFor();
+  const snapshot = page.getByRole('row').filter({has:page.getByRole('cell',{name:'17',exact:true})});
+  await snapshot.getByRole('button',{name:'查看管理视图',exact:true}).waitFor();
+  const building = page.getByRole('row').filter({has:page.getByRole('cell',{name:'18',exact:true})});
+  assert.equal(await building.getByRole('button').count(),0);
+  assert.equal(await building.getByRole('link',{name:'下载 JSON',exact:true}).count(),0);
+  assert.equal(await snapshot.getByRole('link',{name:'下载 JSON',exact:true}).getAttribute('href'),
+    '/api/v1/environments/'+environment.id+'/snapshots/17/download');
+  await snapshot.getByRole('button',{name:'查看管理视图',exact:true}).click();
+  const detail = page.locator('section').filter({has:page.getByRole('heading',{name:'版本 17 的管理视图',exact:true})}).locator('pre');
+  await detail.waitFor();
+  const viewed = JSON.parse(await detail.innerText());
+  assert.deepEqual([viewed.environmentId,viewed.configVersion],[environment.id,17]);
   assert.deepEqual(new Set(configRequests(requests).map(r=>r.path)),new Set([
     '/projects/orders/policies','/policies/breaker/references',
-    '/environments/orders-qa/gateway-nodes','/environments/orders-qa/snapshots'
+    '/environments/orders-qa/gateway-nodes','/environments/orders-qa/snapshots',
+    '/environments/orders-qa/snapshots/17'
   ]));
 });
 

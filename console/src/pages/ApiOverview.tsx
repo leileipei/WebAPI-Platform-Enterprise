@@ -19,15 +19,15 @@ export function ApiOverview({apiId}:{apiId:string}){
  const canPolicy=allowed&&session.can('route.read',scope)&&session.can('policy.read',scope);
  const canHealth=canKpi&&session.can('route.read',scope)&&session.can('cluster.read',scope);
  const canRelease=allowed&&session.can('release.read',scope);
- const range={start:new Date(end-3600000).toISOString(),end:new Date(end).toISOString()};
+ const range={start:new Date(end-24*3600000).toISOString(),end:new Date(end).toISOString()};
  const metrics=useRemote<ObservationEnvelope<MetricsDto>>(canKpi?`/observability/apis/${apiId}/metrics?`+observationQuery(scope,range,{}):null,0,false,true);
  const overview=useRemote<Summary>(canPolicy||canRelease||canHealth?`/apis/${apiId}/overview?`+new URLSearchParams({environmentId:ws.environmentId}):null,0,false,true);
  const data=overview.data?.apiId===apiId&&overview.data.environmentId===ws.environmentId&&!overview.loading&&!overview.error?overview.data:undefined;
  const values=!metrics.loading&&!metrics.error?metrics.data:undefined;
  if(!allowed||!canKpi&&!canPolicy&&!canHealth&&!canRelease)return null;
  return <section className="card" aria-label="API 运行总览"><div className="page-head"><h2>当前环境 · API 总览</h2><button className="btn" onClick={()=>{setEnd(Date.now());overview.reload();}}>刷新总览</button></div>
-  {canKpi&&<><h3>运行 KPI · 近 1 小时</h3><Feedback {...metrics}/>{values&&<><small>{sourceNames[values.sourceState]} · {new Date(values.range.end).toLocaleString()}</small>
-   <dl className="release-entry-grid">{[['request_count','请求数'],['request_rps','平均 RPS'],['success_ratio','成功率'],['latency_p95_ms','P95 延迟']].map(([key,label])=>{
+  {canKpi&&<><h3>运行 KPI · 近 24 小时</h3><Feedback {...metrics}/>{values&&<><small>{sourceNames[values.sourceState]} · {new Date(values.range.end).toLocaleString()}</small>
+   <dl className="release-entry-grid">{[['request_count','请求数'],['request_rps','平均 RPS'],['success_ratio','成功率'],['error_5xx_count','5xx 请求'],['latency_p95_ms','P95 延迟']].map(([key,label])=>{
     const metric=values.data?.kpis.find(k=>k.metric===key);return <div key={key}><dt>{label}</dt><dd>{metric?metricDisplay(metric):'—'}</dd></div>;
    })}</dl></>}</>}
   <Feedback {...overview}/>

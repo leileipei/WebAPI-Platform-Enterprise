@@ -25,6 +25,28 @@ public sealed class EnvironmentAccessPersistenceTests
         using var detail=await Detail(api);var e=detail.RootElement;
         Assert.Equal("https://api.test",e.GetProperty("gatewayPublicUrl").GetString());Assert.Equal("http://private.example:8080",e.GetProperty("gatewayInternalUrl").GetString());Assert.Equal("/gateway",e.GetProperty("basePath").GetString());Assert.Equal(2,e.GetProperty("accessAddressRevision").GetInt64());Assert.Equal(3,e.GetProperty("revision").GetInt64());
     }
+    [Fact] public async Task GatewayVersionSupportsAnUnconfiguredLegacyEnvironmentAndOmittedUpdates()
+    {
+        await using var api = new ApiFixture();
+        await api.InitializeAsync();
+        await api.SeedScopeAsync();
+        using var login = await api.LoginAsync();
+        using var original = await Detail(api);
+        Assert.Equal(JsonValueKind.Null, original.RootElement.GetProperty("expectedGatewayVersion").ValueKind);
+        var body = Body();
+        body["expectedGatewayVersion"] = "2.4.0";
+        using var saved = await api.WriteAsync(HttpMethod.Put, PathFor(api), body, "\"1\"");
+        saved.EnsureSuccessStatusCode();
+        using var oldClient = await api.WriteAsync(HttpMethod.Put, PathFor(api), Body(), "\"2\"");
+        oldClient.EnsureSuccessStatusCode();
+        using var kept = await Detail(api);
+        Assert.Equal("2.4.0", kept.RootElement.GetProperty("expectedGatewayVersion").GetString());
+        body["expectedGatewayVersion"] = null;
+        using var cleared = await api.WriteAsync(HttpMethod.Put, PathFor(api), body, "\"3\"");
+        cleared.EnsureSuccessStatusCode();
+        using var latest = await Detail(api);
+        Assert.Equal(JsonValueKind.Null, latest.RootElement.GetProperty("expectedGatewayVersion").ValueKind);
+    }
     [Fact] public async Task ExplicitNullClearsOnlySelectedOrigin()
     {
         await using var api=new ApiFixture();await api.InitializeAsync();await api.SeedScopeAsync();using var login=await api.LoginAsync();await Configure(api);var body=Body();body["gatewayPublicUrl"]=null;

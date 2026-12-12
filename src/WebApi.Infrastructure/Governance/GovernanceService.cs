@@ -18,7 +18,7 @@ public sealed partial class GovernanceService(WebApiDbContext db,AuthorizationSe
     private static readonly ScopeRef platform=new(Guid.Empty);
     private static OrganizationDto Dto(Organization x)=>new(x.Id,x.Code,x.Name,x.Status,x.Revision);
     private static ProjectDto Dto(Project x)=>new(x.Id,x.OrganizationId,x.Code,x.Name,x.Status,x.Revision,x.OwnerUserId);
-    private static EnvironmentDto Dto(EnvironmentRecord x)=>new(x.Id,x.ProjectId,x.Code,x.Name,x.Status,x.IsProduction,x.SortOrder,x.ReleasePolicyId,x.DesiredConfigVersion,x.DeploymentSequence,x.Revision,x.GatewayPublicUrl,x.BasePath,x.AccessAddressRevision);
+    private static EnvironmentDto Dto(EnvironmentRecord x)=>new(x.Id,x.ProjectId,x.Code,x.Name,x.Status,x.IsProduction,x.SortOrder,x.ReleasePolicyId,x.DesiredConfigVersion,x.DeploymentSequence,x.Revision,x.GatewayPublicUrl,x.BasePath,x.AccessAddressRevision,x.ExpectedGatewayVersion);
     private Task Require(ActorContext actor,string permission,ScopeRef scope,Guid id,CancellationToken ct)=>auth.RequireAsync(actor,permission,new(permission.Split('.')[0],id,scope),ct);
     public static void Validate(string code,string name,string status="Active")
     {
@@ -107,8 +107,17 @@ public sealed partial class GovernanceService(WebApiDbContext db,AuthorizationSe
         if(!await auth.CanAsync(actor,"environment.read",new("environment",id,scope),ct)) throw ScopeResolver.Missing();
         var e=await db.Set<EnvironmentRecord>().AsNoTracking().SingleAsync(x=>x.Id==id,ct);
         var internalAllowed=await auth.CanAsync(actor,"environment.write",new("environment",id,scope),ct);
-        return new(e.Id,e.ProjectId,e.Code,e.Name,e.Status,e.IsProduction,e.SortOrder,e.ReleasePolicyId,e.DesiredConfigVersion,e.DeploymentSequence,e.Revision,e.GatewayPublicUrl,e.BasePath,e.AccessAddressRevision,internalAllowed?e.GatewayInternalUrl:null);
+        return new(e.Id,e.ProjectId,e.Code,e.Name,e.Status,e.IsProduction,e.SortOrder,e.ReleasePolicyId,e.DesiredConfigVersion,e.DeploymentSequence,e.Revision,e.GatewayPublicUrl,e.BasePath,e.AccessAddressRevision,internalAllowed?e.GatewayInternalUrl:null,e.ExpectedGatewayVersion);
     }
+    private static void ApplyGatewayVersion(EnvironmentRecord environment, OptionalJsonProperty<string> field)
+    {
+        if (!field.IsSpecified) return;
+        var version = field.Value?.Trim();
+        if (version is { Length: > 0 } && (version.Length > 64 || !Regex.IsMatch(version, @"^[A-Za-z0-9][A-Za-z0-9.+_-]*$")))
+            throw new ApiException(422, "invalid_gateway_version", "目标程序版本最多 64 个字符，可包含字母、数字、点、加号、下划线和连字符。");
+        environment.ExpectedGatewayVersion = string.IsNullOrEmpty(version) ? null : version;
+    }
+
     private static void ApplyAccess(EnvironmentRecord e,OptionalJsonProperty<string> publicUrl,OptionalJsonProperty<string> internalUrl,OptionalJsonProperty<string> basePath,bool production,bool creating=false)
     {
         var settings=EnvironmentAccessAddressValidator.Normalize(new(publicUrl.IsSpecified?publicUrl.Value:e.GatewayPublicUrl,internalUrl.IsSpecified?internalUrl.Value:e.GatewayInternalUrl,basePath.IsSpecified?basePath.Value??"/":e.BasePath),production);
@@ -149,7 +158,7 @@ public sealed partial class GovernanceService(WebApiDbContext db,AuthorizationSe
         var scope=await scopes.ProjectAsync(projectId,ct);return await commands.ExecuteAsync(actor,scope,"environment.create",async(_,token)=>{
             await Require(actor,"environment.write",scope,projectId,token);Validate(request.Code,request.Name,request.Status);await ValidateFlowAsync(request.ReleasePolicyId,scope.OrganizationId,token);
             if(request.Code.Length>32||request.Name.Length>64) throw new ApiException(422,"invalid_fields","环境编码或名称过长。");
-            var e=new EnvironmentRecord {ProjectId=projectId,Code=request.Code,Name=request.Name,Status=request.Status,IsProduction=request.IsProduction,SortOrder=request.SortOrder,ReleasePolicyId=request.ReleasePolicyId};ApplyAccess(e,request.GatewayPublicUrl,request.GatewayInternalUrl,request.BasePath,request.IsProduction,true);db.Add(e);
+            var e=new EnvironmentRecord {ProjectId=projectId,Code=request.Code,Name=request.Name,Status=request.Status,IsProduction=request.IsProduction,SortOrder=request.SortOrder,ReleasePolicyId=request.ReleasePolicyId};ApplyAccess(e,request.GatewayPublicUrl,request.GatewayInternalUrl,request.BasePath,request.IsProduction,true);ApplyGatewayVersion(e,request.ExpectedGatewayVersion);db.Add(e);
             // This row is created atomically with a new environment. It must never be
             // used to infer the origin of an environment that already existed.
             db.Add(new EnvironmentSecurityInitialization {EnvironmentId=e.Id,ProjectId=projectId,OrganizationId=scope.OrganizationId,State="FreshNonStrict",FreshProofId=Guid.NewGuid()});
@@ -163,6 +172,7 @@ public sealed partial class GovernanceService(WebApiDbContext db,AuthorizationSe
             if(request.Code.Length>32||request.Name.Length>64) throw new ApiException(422,"invalid_fields","环境编码或名称过长。");
             if((request.Status=="Disabled"||request.IsProduction!=e.IsProduction||request.ReleasePolicyId!=e.ReleasePolicyId) && await ActiveReleaseAsync(db.Set<EnvironmentRecord>().Where(x=>x.Id==id).Select(x=>x.Id),token)) throw new ApiException(409,"release_in_progress","发布进行中，不能停用环境或更改审批规则。");
             if(e.Status=="Disabled"&&request.Status=="Active") await GlobalCredentialInheritance.ReactivateAsync(db,e,scope.OrganizationId,actor,archiveWitness,token);
+            ApplyGatewayVersion(e,request.ExpectedGatewayVersion);
             ApplyAccess(e,request.GatewayPublicUrl,request.GatewayInternalUrl,request.BasePath,request.IsProduction);
             e.Code=request.Code;e.Name=request.Name;e.Status=request.Status;e.IsProduction=request.IsProduction;e.SortOrder=request.SortOrder;e.ReleasePolicyId=request.ReleasePolicyId;e.Revision++;return new CommandResult<EnvironmentDto>(Dto(e),RevisionTag.Format(e.Revision));
         },ct);

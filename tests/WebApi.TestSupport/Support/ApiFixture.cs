@@ -59,7 +59,14 @@ public sealed class ApiFixture : IAsyncDisposable
     private WebApplication? app;
     private Action<WebApplicationBuilder>? serverConfiguration;
     public HttpClient Client { get; private set; } = null!;
-    public WebApiDbContext Context() => Database.Context();
+    internal Action<DbContextOptionsBuilder>? ConfigureFixtureModel { get; init; }
+    public WebApiDbContext Context()
+    {
+        if (ConfigureFixtureModel is null) return Database.Context();
+        var options = new DbContextOptionsBuilder<WebApiDbContext>().UseNpgsql(Database.ConnectionString);
+        ConfigureFixtureModel(options);
+        return new WebApiDbContext(options.Options);
+    }
     public IServiceScope Services() => app!.Services.CreateScope();
     public async Task InitializeAsync(Action<WebApplicationBuilder>? configure=null,string? targetMigration=null)
     {
@@ -67,7 +74,7 @@ public sealed class ApiFixture : IAsyncDisposable
             throw new ArgumentException("A historical migration requires a fresh fixture database.",nameof(targetMigration));
         if(databaseTemplate is null) await Database.InitializeAsync();
         else Database=await databaseTemplate.CreateDatabaseAsync();
-        await using(var db=Context())
+        await using(var db=Database.Context())
         {
             if(databaseTemplate is null) await db.GetService<IMigrator>().MigrateAsync(targetMigration);
             User.PasswordHash=new PasswordHasher<UserRecord>().HashPassword(User,Password);
@@ -82,6 +89,8 @@ public sealed class ApiFixture : IAsyncDisposable
         app=ControlPlaneApp.Build(["--environment","Development"],builder=>{
             builder.WebHost.UseUrls("http://127.0.0.1:0");
             builder.Configuration["ConnectionStrings:WebApi"]=Database.ConnectionString;
+            if (ConfigureFixtureModel is not null)
+                builder.Services.AddDbContext<WebApiDbContext>(ConfigureFixtureModel);
             builder.Configuration["VerificationReports:Directory"]=Path.Combine(LoginProtectionDirectory,"verification-reports");
             builder.Logging.ClearProviders();
             if(loginDiagnostics is not null)
