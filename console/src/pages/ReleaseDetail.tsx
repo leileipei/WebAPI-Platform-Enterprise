@@ -29,7 +29,10 @@ function ReleaseApprovalActions({releaseId,detail,busy,reload,onLostRead,onResul
  releaseId:string;detail:ApprovalSubject;busy:boolean;reload:()=>void;onLostRead:(error:ApiError)=>void;onResult:()=>void
 }){
  const [dialog,dispatch]=useReducer(approvalDialogReducer,null);
- const mayAct=approvalOperationMatches(approvalOperation(detail),detail);
+ // A late scope tree can remount this page and discard an open decision.
+ // Once settled, the release itself determines eligibility, even for deep links.
+ const {scopeLoading}=useWorkspace();
+ const mayAct=!scopeLoading&&approvalOperationMatches(approvalOperation(detail),detail);
  function open(action:ApprovalAction){
   if(!busy&&mayAct)dispatch({type:'open',item:detail,action,key:crypto.randomUUID()});
  }

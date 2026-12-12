@@ -36,8 +36,11 @@ async function fixture(t){
     if(endpoint==='/auth/me')return reply({id:'reviewer',username:'reviewer',displayName:'测试审批人',authSource:'local',
       ...organizationPermissions('org',state.permissions),scopes:[{scope:{organizationId:'org'},accessMode:'read_write'}]});
     if(endpoint==='/auth/csrf')return reply({token:'fixture-csrf'});
-    if(endpoint==='/scope-tree')return reply({organizations:[{id:'org',name:'组织'}],
-      projects:[{id:'project',organizationId:'org',name:'项目'}],environments:state.showEnvironments?[{id:'env',projectId:'project',name:'环境'}]:[]});
+    if(endpoint==='/scope-tree'){
+      if(state.scopeGate)await state.scopeGate;
+      return reply({organizations:[{id:'org',name:'组织'}],
+        projects:[{id:'project',organizationId:'org',name:'项目'}],environments:state.showEnvironments?[{id:'env',projectId:'project',name:'环境'}]:[]});
+    }
     if(endpoint==='/environments/env/snapshots'||endpoint==='/environments/env/snapshots/4'){
       state.snapshotReads.push(endpoint);
       if(state.snapshotStatus!==200)return reply({detail:'无法读取快照。'},state.snapshotStatus);
@@ -75,6 +78,9 @@ async function fixture(t){
   });
   const openPage=async(id='one')=>{
     await page.goto(origin+'/releases/'+id);
+    // The shell remounts the detail when the initial workspace resolves.
+    // Let that read finish before a scenario can hold its next detail request.
+    await page.getByRole('combobox',{name:'当前组织'}).getByRole('option',{name:'组织',exact:true,selected:true}).waitFor({state:'attached'});
     await button(page,'批准当前步骤').waitFor();
   };
   const open=async(action)=>{
@@ -143,6 +149,26 @@ test('authorized rollback reads versions when the environment is absent from the
   await select.selectOption('4');
   assert.equal(await select.inputValue(),'4');
   assert.ok(state.snapshotReads.includes('/environments/env/snapshots'));
+});
+
+test('release detail defers decisions until workspace initialization can no longer discard a comment',async t=>{
+  const {page,state,writes,open}=await fixture(t);
+  const scope=Promise.withResolvers();
+  state.scopeGate=scope.promise;
+  state.showEnvironments=false; // The server can authorize a deep link outside the visible tree.
+  await page.goto(origin+'/releases/one');
+  try{
+    await button(page,'批准当前步骤').waitFor();
+    for(const name of ['批准当前步骤','拒绝'])assert.equal(await button(page,name).isDisabled(),true,name);
+    assert.equal(await page.getByRole('dialog').count(),0);
+    assert.deepEqual(writes,[]);
+  }finally{scope.resolve();}
+  const {dialog,comment,confirm}=await open('reject');
+  await comment.fill('核对范围后拒绝');
+  await confirm.click();
+  await dialog.waitFor({state:'hidden'});
+  assert.deepEqual(writes.map(({action,body})=>({action,body})),[
+    {action:'reject',body:{comment:'核对范围后拒绝',expectedStepOrder:1,expectedCandidateHash:hashA}}]);
 });
 
 for(const action of ['approve','reject'])test('release detail binds '+action+' and sends it only once',async t=>{
