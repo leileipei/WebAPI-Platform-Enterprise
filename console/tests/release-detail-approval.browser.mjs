@@ -55,7 +55,11 @@ async function fixture(t){
     }
     const [,resource,routeId,action]=endpoint.split('/'),id=routeId?.toLowerCase();
     if(resource==='releases'&&state.releases[id]){
-      if(req.method()==='GET'&&!action)return reply(state.releases[id]);
+      if(req.method()==='GET'&&!action){
+        if(state.beforeDetail)await state.beforeDetail();
+        if(state.detailStatus)return reply({detail:'暂时无法读取发布'},state.detailStatus);
+        return reply(state.releases[id]);
+      }
       if(req.method()==='GET'&&action==='resource-diff')return state.diffStatus?reply({detail:'发布差异读取失败'},state.diffStatus):reply(state.resourceDiff);
       if(req.method()==='POST'&&['approve','reject'].includes(action)){
         writes.push({id,action,body:req.postDataJSON(),key:req.headers()['idempotency-key']});
@@ -130,7 +134,7 @@ test('authorized rollback reads versions when the environment is absent from the
   const {page,state}=await fixture(t);
   state.showEnvironments=false;
   state.permissions=['release.read','release.rollback','gateway.config.read'];
-  state.releases.one={...state.releases.one,state:'Succeeded',targetConfigVersion:5};
+  state.releases.one={...state.releases.one,state:'Succeeded',targetConfigVersion:5,deploymentSequence:6,isCurrentDeployment:true};
   state.snapshotItems=[{configVersion:4}];
   await page.goto(origin+'/releases/one');
   await button(page,'申请历史回滚').click();
@@ -165,11 +169,20 @@ for(const change of ['step','candidate'])test('release detail keeps its opening 
   const {page,state,writes,openPage,open}=await fixture(t);
   await openPage();
   const changeRelease=()=>{state.releases.one=change==='step'?release('one',hashA,2):release('one',hashB,1);};
-  // A candidate may have changed before the dialog's very first re-read.
-  if(change==='candidate')changeRelease();
+  // Keep A on screen until the dialog has captured it. Hold all fresh responses,
+  // including any overlapping page poll, until the operator has entered a comment.
+  let resume;
+  if(change==='candidate'){
+    const gate=new Promise(resolve=>{resume=resolve;});
+    t.after(resume);
+    state.beforeDetail=()=>gate;
+  }
   const {dialog,comment,confirm}=await open(change==='step'?'approve':'reject');
   await comment.fill('保留给原候选的意见');
-  if(change==='step'){
+  if(change==='candidate'){
+    await dialog.getByText(hashA.slice(0,16),{exact:false}).waitFor();
+    changeRelease();resume();
+  }else{
     await page.waitForFunction(()=>!document.querySelector('[role=dialog] footer button')?.disabled);
     changeRelease(); // The detail page polls every three seconds.
     await page.getByRole('cell',{name:'Approved',exact:true}).waitFor();
@@ -270,4 +283,55 @@ test('approval SLA deadline and expired filter use the server assessment',async 
  state.sla.isOverdue=false;
  await button(page,'刷新待办').click();
  await row.waitFor({state:'hidden'});
+});
+
+test('candidate refreshed before click opens a fresh dialog and sends nothing',async t=>{
+ const {page,state,writes,openPage,open}=await fixture(t);
+ await openPage();
+ state.releases.one={...release('one',hashB),releaseNo:'候选 B'};
+ await page.locator('.page-head').getByText('候选 B',{exact:true}).waitFor();
+ const {dialog,comment,confirm}=await open('reject');
+ await dialog.getByText(hashB.slice(0,16),{exact:false}).waitFor();
+ await comment.fill('仅针对新候选');
+ await page.waitForFunction(()=>document.querySelector('[role=dialog] footer button:enabled'));
+ assert.equal(await confirm.isEnabled(),true);
+ assert.equal(await dialog.getByText(/批注已保留/).count(),0);
+ assert.deepEqual(writes,[]);
+});
+
+test('a later deployment closes an open recovery action and updates last read time',async t=>{
+ const {page,state,writes}=await fixture(t);
+ state.permissions=['release.read','release.publish','release.rollback','gateway.config.read'];
+ const failed={...release('one'),state:'Failed',targetConfigVersion:5,deploymentSequence:6,isCurrentDeployment:true};
+ state.releases.one=failed;
+ await page.goto(origin+'/releases/one');
+ const retry=button(page,'创建恢复重试'),rollback=button(page,'申请历史回滚');
+ await retry.waitFor();await rollback.waitFor();
+ const marker=page.getByText(/最近读取/).last(),first=await marker.innerText();
+ assert.doesNotMatch(first,/最近读取\s*—/);
+ await retry.click();await page.getByRole('dialog').waitFor();
+ state.releases.one={...failed,isCurrentDeployment:false,releaseNo:'历史发布'};
+ await page.locator('.page-head').getByText('历史发布',{exact:true}).waitFor();
+ await page.getByRole('dialog').waitFor({state:'hidden'});
+ assert.equal(await retry.count(),0);assert.equal(await rollback.count(),0);
+ assert.notEqual(await marker.innerText(),first);
+ assert.deepEqual(writes,[]);
+});
+
+test('a failed refresh suspends recovery until a fresh deployment check, keeping last read time',async t=>{
+ const {page,state,writes}=await fixture(t);
+ state.permissions=['release.read','release.publish','release.rollback','gateway.config.read'];
+ state.releases.one={...release('one'),state:'Failed',targetConfigVersion:5,deploymentSequence:6,isCurrentDeployment:true};
+ await page.goto(origin+'/releases/one');
+ const retry=button(page,'创建恢复重试'),rollback=button(page,'申请历史回滚');
+ await retry.waitFor();await rollback.waitFor();
+ const marker=page.getByText(/最近读取/).last(),first=await marker.innerText();
+ state.detailStatus=503;
+ await retry.waitFor({state:'hidden',timeout:7500});
+ assert.equal(await rollback.count(),0);
+ assert.equal(await marker.innerText(),first);
+ state.detailStatus=0;
+ await retry.waitFor({timeout:7500});await rollback.waitFor();
+ assert.notEqual(await marker.innerText(),first);
+ assert.deepEqual(writes,[]);
 });

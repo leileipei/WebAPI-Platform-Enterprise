@@ -482,3 +482,24 @@ test('node operations show the reported sample and the selected instance receipt
   await page.getByText('配置已应用并确认',{exact:true}).waitFor();
   assert.equal(revision,nodes[first].eTag);
 });
+
+test('gateway list reload selects only the current online instance and follows its operation',async t=>{
+ const {page,nodes}=await fixture(t);
+ const selected=nodes[first],op={id:'from-list',nodeId:first,instanceId:selected.instanceId};
+ selected.diagnostics={instanceId:selected.instanceId,observedAt:new Date().toISOString()};
+ const calls=[];
+ await page.route('**/api/v1/gateway-nodes/'+first+'/retry',route=>{
+  const req=route.request();
+  calls.push([req.method(),req.headers()['if-match']]);
+  return route.fulfill({status:202,json:{...op,state:'Queued'}});
+ });
+ await page.route('**/api/v1/gateway-nodes/'+first+'/operations/from-list',route=>
+   route.fulfill({json:{...op,state:'Completed',outcome:'applied'}}));
+ await page.goto(origin+'/nodes');
+ const row=id=>page.getByRole('row').filter({hasText:'节点 '+id});
+ assert.equal(await button(row(second),'重新加载配置').isDisabled(),true);
+ await button(row(first),'重新加载配置').click();
+ await row(first).getByText('配置已应用并确认',{exact:true}).waitFor();
+ assert.deepEqual(calls,[['POST',selected.eTag]]);
+ assert.equal(await row(second).getByText('配置已应用并确认').count(),0);
+});

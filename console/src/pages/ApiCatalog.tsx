@@ -3,11 +3,10 @@ import {useWorkspace,Link,navigate} from '../Shell';
 import {useSession} from '../auth/SessionProvider';
 import {apiRequest} from '../api/client';
 import {useRemote,usePaged,Pagination,Table,Editor,Feedback,type Field} from '../ui';
-import type {Api} from '../api/catalog';
+import {releaseStateNames,type Api} from '../api/catalog';
 
 export const apiFields:Field[]=[{key:'code',label:'API 编码',required:true},{key:'name',label:'API 名称',required:true},{key:'description',label:'说明',type:'textarea'},{key:'groupId',label:'分组 ID',help:'可留空；分组在目录中管理'},{key:'ownerUserId',label:'负责人用户 ID',help:'默认当前用户'},{key:'lifecycleStatus',label:'生命周期',options:['Draft','Active','Deprecated','Retired'].map(value=>({value,label:value}))}];
 export const healthNames:Record<string,string>={Healthy:'健康',Unhealthy:'异常',Unknown:'未知',Disabled:'未启用探测',NotRunning:'未运行'};
-const releaseStateNames={Draft:'草稿',InReview:'评审中',Published:'已发布',Deprecated:'已废弃'};
 type Entry=Api&{paths:string[]|null;releaseState?:keyof typeof releaseStateNames|null;methods?:string[]|null;versions?:string[];ownerName?:string;tags?:string[]|null;health?:string|null};
 type Group={id:string;projectId:string;name:string;parentId?:string|null;sortOrder:number;revision:number};
 const emptyFilters={q:'',groupId:'',method:'',version:'',owner:'',tag:'',health:'',lifecycle:''};

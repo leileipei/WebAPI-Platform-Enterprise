@@ -10,8 +10,9 @@ using WebApi.Infrastructure.Governance;
 using WebApi.Infrastructure.Persistence;
 using WebApi.Infrastructure.Persistence.Entities;
 using WebApi.Infrastructure.Security;
+using WebApi.Infrastructure.Releases;
 namespace WebApi.Infrastructure.Catalog;
-public sealed partial class CatalogService(WebApiDbContext db,AuthorizationService auth,ScopeResolver scopes,CollectionAuthorizationQuery visibility,AuditedCommandExecutor commands,VersionContractSourceService sources,SchemaValidationService validation)
+public sealed partial class CatalogService(WebApiDbContext db,AuthorizationService auth,ScopeResolver scopes,CollectionAuthorizationQuery visibility,AuditedCommandExecutor commands,VersionContractSourceService sources,SchemaValidationService validation,HistoricalSnapshotService history)
 {
     public static ApiDto Dto(Api a)=>new(a.Id,a.OrganizationId,a.ProjectId,a.GroupId,a.Code,a.Name,a.Description,a.LifecycleStatus,a.OwnerUserId,a.VersionNo);
     public static VersionDto Dto(ApiVersion v)=>new(v.Id,v.ApiId,v.Version,v.Status,v.ChangeType,v.OpenapiDocument,v.OpenapiSource,v.SourceFormat,v.SchemaHash,v.CreatedBy,v.CreatedAt,v.SealedAt,v.Revision);
@@ -40,8 +41,26 @@ public sealed partial class CatalogService(WebApiDbContext db,AuthorizationServi
         var versions = await WorkingVersionsAsync(id, canReadSchemas || canReadVersions, ct);
         var environments = visible.Keys.Where(key => environmentId == null || key == environmentId).ToArray();
         var pending = await PendingReleaseAsync(api, versions, environments, actor, ct);
+        var owner = await db.Set<UserRecord>().AsNoTracking().Where(u => u.Id == api.OwnerUserId)
+            .Select(u => u.DisplayName).SingleOrDefaultAsync(ct);
+        string? releaseState = null;
+        if (environmentId is Guid selected && visible.ContainsKey(selected))
+        {
+            var resource = new ResourceRef("environment", selected, scope with { EnvironmentId = selected });
+            if (await auth.CanAsync(actor, "release.read", resource, ct))
+            {
+                var environment = envs.Single(e => e.Id == selected);
+                var reader = new ApiReleaseStateReader(db, history);
+                var reviews = await reader.UnderReviewAsync(environment, api.OrganizationId, [id], ct);
+                var published = await reader.PublishedApisAsync(environment, null, ct);
+                if (await auth.CanAsync(actor, "api.read", resource, ct) && await auth.CanAsync(actor, "release.read", resource, ct))
+                    releaseState = ApiReleaseStateReader.ReleaseState(api, versions.Select(v => v.Status), reviews, published);
+            }
+        }
         return new(Dto(api),api.VersionNo,visible,pending,versions)
         {
+            OwnerName = owner,
+            ReleaseState = releaseState,
             CanReadSchemas = canReadSchemas,
             CanReadVersions = canReadVersions,
             CanWriteSchemas = await CanAtProject("api.schema.write"),

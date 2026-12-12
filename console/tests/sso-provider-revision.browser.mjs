@@ -15,12 +15,12 @@ let browser;
 before(async () => { browser = await chromium.launch({executablePath:process.env.WEBAPI_CHROMIUM_EXECUTABLE}); });
 after(async () => { await browser?.close(); });
 
-async function openProvider(t, directoryStatus = 200) {
+async function openProvider(t, directoryStatus = 200, organizationId = null) {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
   t.after(() => page.close());
   const fixture = {
-    provider:{id:providerId, organizationId:null, name:'企业身份源', providerType:'Oidc', issuer:'https://id.example.test',
+    provider:{id:providerId, organizationId, name:'企业身份源', providerType:'Oidc', issuer:'https://id.example.test',
       clientId:'console', secretRef:'file://sso/enterprise', scopes:['openid','profile','email'],
       claimMapping:{displayName:'name',email:'email'}, enabled:false, isDefault:false, revision:1, authRevision:1,
       lastTest:null, callbackUrl:'https://platform.example.test/auth/oidc/callback/' + providerId},
@@ -246,4 +246,15 @@ test('losing SSO management permission clears a reviewed draft before it can be 
   assert.equal(await page.getByRole('button',{name:'保留输入，采用最新修订'}).count(),0);
   assert.deepEqual(fixture.writes.map(w => w.etag),['"1"']);
   assert.equal(fixture.provider.name,'企业身份源');
+});
+
+test('editing a provider outside the directory preserves its visible organization',async t=>{
+  const organizationId='aaed505f-555e-4d3d-8ae6-ac5aac88c7a2';
+  const {fixture,dialog,name,submit}=await openProvider(t,200,organizationId);
+  const scope=dialog.getByRole('combobox',{name:/所属范围/});
+  assert.equal(await scope.inputValue(),organizationId);
+  assert.match(await scope.locator('option:checked').innerText(),/原组织/);
+  await name.fill('改名后的身份源');await submit(200);
+  assert.equal(fixture.writes[0].body.organizationId,organizationId);
+  assert.equal(await scope.inputValue(),organizationId);
 });

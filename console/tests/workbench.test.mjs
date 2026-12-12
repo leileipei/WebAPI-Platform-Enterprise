@@ -28,6 +28,11 @@ test('no workspace cannot trigger global or empty-id reads',()=>{
  assert.equal(typeof model.workbenchPlan,'function');
  const {pending,...scoped}=model.workbenchPlan({},()=>true,end);assert.ok(Object.values(scoped).every(x=>x.state==='empty'));assert.equal(pending.path,'/approvals?view=PendingMine&page=1&pageSize=5');
 });
+test('a user without gateway access never sees a placeholder gateway card, even without a selected environment',()=>{
+ for(const context of [{},{organizationId:'org',projectId:'project'},scope]){
+  assert.deepEqual(model.workbenchPlan(context,code=>code!=='gateway.read',end).nodes,{state:'denied'});
+ }
+});
 let server;after(()=>new Promise(resolve=>server?server.close(resolve):resolve()));
 test('one failing source does not erase successful modules and HTTP access loss clears its data',async()=>{
  assert.equal(typeof model.loadWorkbench,'function');
@@ -52,6 +57,10 @@ test('missing, stale, unavailable and non-finite metrics cannot become healthy-l
 });
 
 test('the personal queue queries all actionable releases for this actor independently of recent releases',()=>{
- const plan=model.workbenchPlan(scope,code=>code==='release.read',end);
+ for(const grant of ['release.read','approval.act']){
+  const denied=model.workbenchPlan(scope,code=>code===grant,end);
+  assert.deepEqual(denied.pending,{state:'denied'});
+ }
+ const plan=model.workbenchPlan(scope,code=>['release.read','approval.act'].includes(code),end);
  assert.equal(plan.pending?.path,'/approvals?view=PendingMine&page=1&pageSize=5');
 });

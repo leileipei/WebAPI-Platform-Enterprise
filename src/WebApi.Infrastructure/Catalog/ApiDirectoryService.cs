@@ -53,57 +53,7 @@ public sealed class ApiDirectoryService(WebApiDbContext db,AuthorizationService 
         WHERE a.project_id={{projectId}}
         """);
 
-    private async Task<HashSet<Guid>> UnderReviewAsync(EnvironmentRecord environment, Guid organizationId, Guid[] apiIds, CancellationToken ct)
-    {
-        var reviews = db.Set<ReleaseRecord>().AsNoTracking().Where(r => r.EnvironmentId == environment.Id &&
-            r.Status == "WaitingApproval" && r.ApprovalPolicy != null && r.CandidateBytes != null);
-        var items = db.Set<ReleaseItem>().Where(i => i.ResourceType == "version");
-        var versions = db.Set<ApiVersion>();
-        var matches = await (from release in reviews
-            join item in items on release.Id equals item.ReleaseId
-            join version in versions on item.ResourceId equals version.Id
-            where apiIds.Contains(version.ApiId)
-            select version.ApiId).Distinct().ToHashSetAsync(ct);
-        if (matches.Count == apiIds.Length) return matches;
-
-        // Old submissions may have no version index. A submitted draft version can also be deleted.
-        // In both cases the frozen candidate retains its own API and environment identities.
-        var unindexed = reviews.Where(r => !items.Any(i => i.ReleaseId == r.Id) ||
-            items.Any(i => i.ReleaseId == r.Id && !versions.Any(v => v.Id == i.ResourceId)));
-        var page = apiIds.ToHashSet();
-        await foreach (var bytes in unindexed.Select(r => r.CandidateBytes!).AsAsyncEnumerable().WithCancellation(ct))
-        {
-            matches.UnionWith(CatalogService.FrozenApiIds(bytes, environment.Id, organizationId, environment.ProjectId).Where(page.Contains));
-            if (matches.Count == apiIds.Length) break;
-        }
-        return matches;
-    }
-
-    private async Task<HashSet<Guid>?> PublishedApisAsync(EnvironmentRecord environment, ApiRuntimeState? runtime, CancellationToken ct)
-    {
-        if (runtime?.Snapshot is { } confirmed) return confirmed.Routes.Select(r => r.ApiId).ToHashSet();
-        // Deployment sequence advances on rollback even when the selected configuration version decreases.
-        var version = await db.Set<ReleaseRecord>().AsNoTracking().Where(r => r.EnvironmentId == environment.Id &&
-            r.Status == "Succeeded" && r.DeploymentSequence > 0 && r.ToConfigVersion > 0)
-            .OrderByDescending(r => r.DeploymentSequence).Select(r => (long?)r.ToConfigVersion).FirstOrDefaultAsync(ct);
-        if (!version.HasValue) return environment.DeploymentSequence == 0 && environment.DesiredConfigVersion is null or 0 ? [] : null;
-        try
-        {
-            var artifact = await history.ReadAsync(environment.Id, version.Value, ct);
-            return artifact.Snapshot.Routes.Select(r => r.ApiId).ToHashSet();
-        }
-        catch (ApiException error) when (error.Status is 404 or 422) { return null; }
-    }
-
-    private static string? ReleaseState(Api api, IEnumerable<string> versionStates, HashSet<Guid> underReview, HashSet<Guid>? published)
-    {
-        if (api.LifecycleStatus is "Deprecated" or "Retired" || versionStates.Any() && versionStates.All(s => s == "Retired"))
-            return "Deprecated";
-        if (underReview.Contains(api.Id)) return "InReview";
-        if (published is null) return null;
-        if (published.Contains(api.Id)) return "Published";
-        return api.LifecycleStatus == "Draft" || versionStates.Contains("Draft") ? "Draft" : null;
-    }
+    private readonly ApiReleaseStateReader releaseStates = new(db, history);
 
     public async Task<PageResult<ApiDirectoryRow>> ListAsync(Guid projectId,DirectoryFilter filter,ActorContext actor,CancellationToken ct,Guid[]? selection=null)
     {
@@ -161,8 +111,8 @@ public sealed class ApiDirectoryService(WebApiDbContext db,AuthorizationService 
         var versionRows=await versions.Where(v=>keys.Contains(v.ApiId)).OrderByDescending(v=>v.CreatedAt).ThenBy(v=>v.Id).Select(v=>new {v.ApiId,v.Version,v.Status}).ToArrayAsync(ct);
         var routeRows=routeRead?await routes.Where(r=>keys.Contains(r.ApiId)).ToArrayAsync(ct):[];
         var tagRows=tagRead?await tags.Where(t=>keys.Contains(t.ApiId)).ToArrayAsync(ct):[];
-        var underReview=releaseRead&&keys.Length>0?await UnderReviewAsync(environment!,scope.OrganizationId,keys,ct):[];
-        var published=releaseRead&&keys.Length>0?await PublishedApisAsync(environment!,runtime,ct):null;
+        var underReview=releaseRead&&keys.Length>0?await releaseStates.UnderReviewAsync(environment!,scope.OrganizationId,keys,ct):[];
+        var published=releaseRead&&keys.Length>0?await releaseStates.PublishedApisAsync(environment!,runtime,ct):null;
         if(!await auth.CanAsync(actor,"api.read",project,ct)||environment!=null&&!await CanEnv("api.read")||
             routeRead&&!await CanEnv("route.read")||releaseRead&&!await CanEnv("release.read")||healthRead&&(!await CanEnv("metrics.read")||!await CanEnv("cluster.read"))||
             tagRead&&!await auth.CanAsync(actor,"api.version.read",project,ct)&&!await auth.CanAsync(actor,"api.schema.read",project,ct))throw ScopeResolver.Missing();
@@ -173,7 +123,7 @@ public sealed class ApiDirectoryService(WebApiDbContext db,AuthorizationService 
                 routeRead?routeList[a.Id].SelectMany(r=>r.Methods).Distinct().Order().ToArray():null,apiVersions.Select(v=>v.Version).ToArray(),
                 tagRead?tagList[a.Id].Distinct().Order().ToArray():null,healthRead?healthByApi.GetValueOrDefault(a.Id,fallback):null,
                 routeRead?routeList[a.Id].Select(r=>r.Path).Distinct().Order(StringComparer.Ordinal).ToArray():null,
-                releaseRead?ReleaseState(a,apiVersions.Select(v=>v.Status),underReview,published):null);
+                releaseRead?ApiReleaseStateReader.ReleaseState(a,apiVersions.Select(v=>v.Status),underReview,published):null);
         }).ToArray(),total,page,size);
     }
 }

@@ -9,9 +9,9 @@ export function workbenchPlan(scope,can,end){
  return {
   api:make('api.read',projectSelected,`/projects/${encodeURIComponent(projectId)}/apis?page=1&pageSize=1`,project),
   metrics:make('metrics.read',environmentSelected,'/observability/metrics?'+metrics),
-  nodes:make('gateway.read',environmentSelected,`/environments/${encodeURIComponent(environmentId)}/gateway-nodes?page=1&pageSize=5`),
+  nodes:!environmentSelected&&!can('gateway.read')?{state:'denied'}:make('gateway.read',environmentSelected,`/environments/${encodeURIComponent(environmentId)}/gateway-nodes?page=1&pageSize=5`),
   alerts:make('alert.read',environmentSelected,'/observability/alerts?'+alerts),
-  pending:!can('release.read')?{state:'denied'}:{state:'loading',path:'/approvals?view=PendingMine&page=1&pageSize=5'},
+  pending:!can('release.read')||!can('approval.act')?{state:'denied'}:{state:'loading',path:'/approvals?view=PendingMine&page=1&pageSize=5'},
   releases:make('release.read',environmentSelected,`/environments/${encodeURIComponent(environmentId)}/releases?page=1&pageSize=50`)
  };
 }

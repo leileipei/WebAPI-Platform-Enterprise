@@ -21,6 +21,10 @@ public sealed partial class ReleaseService(WebApiDbContext db,AuthorizationServi
 
     public async Task<ScopeRef> ReadScopeAsync(Guid id,ActorContext actor,CancellationToken ct=default)
     {var r=await db.Set<ReleaseRecord>().AsNoTracking().SingleOrDefaultAsync(r=>r.Id==id,ct)??throw ScopeResolver.Missing();var scope=await scopes.EnvironmentAsync(r.EnvironmentId,ct);if(!await auth.CanAsync(actor,"release.read",new("release",id,scope),ct)) throw ScopeResolver.Missing();return scope;}
+    internal static bool IsCurrentDeployment(ReleaseRecord release, long? desiredVersion, long sequence) =>
+        release.DeploymentSequence > 0 && release.DeploymentSequence == sequence &&
+        release.ToConfigVersion > 0 && release.ToConfigVersion == desiredVersion;
+
     public async Task<ReleaseDto> DtoAsync(ReleaseRecord r,CancellationToken ct,ActorContext? actor=null)
     {
         FrozenCandidateView? view=null;string? hash=null;
@@ -32,7 +36,10 @@ public sealed partial class ReleaseService(WebApiDbContext db,AuthorizationServi
         var eligibility=actor is null?null:await approvalEligibility.EvaluateAsync(r,await scopes.EnvironmentAsync(r.EnvironmentId,ct),actor,ct);
         var entry=await accessContexts.ProjectAsync(r,actor,ct);var environment=await db.Set<EnvironmentRecord>().AsNoTracking().SingleAsync(x=>x.Id==r.EnvironmentId,ct);
         var applicant=await db.Set<UserRecord>().AsNoTracking().Where(u=>u.Id==r.RequestedBy).Select(u=>u.DisplayName).SingleOrDefaultAsync(ct);
-        return new(r.Id,r.EnvironmentId,r.ReleaseNo,r.Status,r.ReleaseType,r.RequestedBy,r.CreatedAt,r.BaselineConfigVersion,r.ToConfigVersion,r.DeploymentSequence,r.RollbackOf,view,hash,tasks.Select(t=>new ApprovalTaskDto(t.Id,t.StepOrder,rules.Single(x=>x.StepOrder==t.StepOrder).RoleCode,t.Status,t.AssigneeUserId,t.Comment,t.ActedAt)).ToArray(),targetEntities.Select(t=>{var ack=acks.SingleOrDefault(a=>a.NodeId==t.NodeId);return new ReleaseTargetDto(t.NodeId,t.InstanceId,ack?.Success==true,ack?.ConfigVersion,ack?.DeploymentSequence,ack?.ErrorCode);}).ToArray(),r.FailureCode is null?Array.Empty<string>():[r.FailureCode],r.RecoveryOf,eligibility,entry,environment.GatewayPublicUrl,entry is not null&&entry.AccessAddressRevision!=environment.AccessAddressRevision,environment.BasePath,await deliveryGuard.TraceAsync(r,actor,ct),applicant);
+        return new(r.Id,r.EnvironmentId,r.ReleaseNo,r.Status,r.ReleaseType,r.RequestedBy,r.CreatedAt,r.BaselineConfigVersion,r.ToConfigVersion,r.DeploymentSequence,r.RollbackOf,view,hash,tasks.Select(t=>new ApprovalTaskDto(t.Id,t.StepOrder,rules.Single(x=>x.StepOrder==t.StepOrder).RoleCode,t.Status,t.AssigneeUserId,t.Comment,t.ActedAt)).ToArray(),targetEntities.Select(t=>{var ack=acks.SingleOrDefault(a=>a.NodeId==t.NodeId);return new ReleaseTargetDto(t.NodeId,t.InstanceId,ack?.Success==true,ack?.ConfigVersion,ack?.DeploymentSequence,ack?.ErrorCode);}).ToArray(),r.FailureCode is null?Array.Empty<string>():[r.FailureCode],r.RecoveryOf,eligibility,entry,environment.GatewayPublicUrl,entry is not null&&entry.AccessAddressRevision!=environment.AccessAddressRevision,environment.BasePath,await deliveryGuard.TraceAsync(r,actor,ct),applicant)
+        {
+            IsCurrentDeployment = IsCurrentDeployment(r, environment.DesiredConfigVersion, environment.DeploymentSequence)
+        };
     }
     internal static FrozenCandidateView SafeView(FrozenReleaseCandidate c)=>new(c.Versions,c.Routes,c.Clusters,c.Applications.Select(a=>new FrozenApplicationView(a.Application,a.Credentials.Select(k=>new CredentialDto(k.Id,a.Application.Id,k.AccessKey,k.SecretLast4,k.Status,k.ValidFrom,k.ExpiresAt,null,null,k.Revision)).ToArray(),a.Permissions)).ToArray(),c.ResourceRevisions,c.Policies,c.Bindings,RiskReviews:c.RiskReviewReferences?.Select(r=>r.Summary with {Comment=null}).ToArray(),SharedCredentialImpact:c.SharedCredentialImpact,GovernedRollback:c.GovernedRollback);
     private async Task<FrozenCandidateView> AuthorizedViewAsync(FrozenReleaseCandidate c,ActorContext? actor,CancellationToken ct)
