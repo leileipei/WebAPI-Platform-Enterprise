@@ -29,10 +29,32 @@ public sealed class ImportSessionTests(ImportSessionDatabaseTemplateFixture temp
     {
         return ApiFixture.CreateAsync(async f=>{await f.InitializeAsync();await f.SeedCatalogAsync();using var login=await f.LoginAsync();login.EnsureSuccessStatusCode();},databaseTemplate,group);
     }
+    [Fact]
+    public async Task PreviewCountsPathsSeparatelyFromOperations()
+    {
+        await using var f = await SetupImport(template.Template);
+        const string source = """
+        {"openapi":"3.0.3","info":{"title":"Orders","version":"1"},"paths":{
+          "/orders":{"get":{"operationId":"list","responses":{"200":{"description":"ok"}}},
+                     "post":{"operationId":"add","responses":{"201":{"description":"ok"}}}},
+          "/stock":{"get":{"operationId":"stock","responses":{"200":{"description":"ok"}}}}
+        }}
+        """;
+        using var res = await f.WriteAsync(HttpMethod.Post, "/api/v1/openapi/import-previews", Input(f, source));
+        res.EnsureSuccessStatusCode();
+        var preview = await res.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+        Assert.Equal("3.0.3", preview.GetProperty("openapiVersion").GetString());
+        Assert.Equal(2, preview.GetProperty("pathCount").GetInt32());
+        Assert.Equal(3, preview.GetProperty("operations").GetArrayLength());
+    }
+
     [Fact] public async Task TextAndYamlPreviewPersistSourcesAndDraftRoutes()
     {
         await using var f=await SetupImport(template.Template);var text="openapi: 3.1.0\ninfo: {title: Test, version: '1'}\npaths:\n  /yaml-session:\n    get:\n      operationId: readOne\n      responses: {'200': {description: ok}}\n";
-        var p=await Preview(f,new {projectId=f.Project.Id,environmentId=f.Environment.Id,clusterId=f.Cluster.Id,sourceText=text,format="yaml"});Assert.Single(p.Operations);Assert.Equal(0,p.SourcePolicyRevision);using(var get=await f.Client.GetAsync($"/api/v1/openapi/import-previews/{p.PreviewId}")){get.EnsureSuccessStatusCode();using var value=System.Text.Json.JsonDocument.Parse(await get.Content.ReadAsStringAsync());Assert.Equal("yaml",value.RootElement.GetProperty("sourceFormat").GetString());}
+        var p=await Preview(f,new {projectId=f.Project.Id,environmentId=f.Environment.Id,clusterId=f.Cluster.Id,sourceText=text,format="yaml"});Assert.Single(p.Operations);Assert.Equal(0,p.SourcePolicyRevision);using(var get=await f.Client.GetAsync($"/api/v1/openapi/import-previews/{p.PreviewId}")){get.EnsureSuccessStatusCode();using var value=System.Text.Json.JsonDocument.Parse(await get.Content.ReadAsStringAsync());Assert.Equal("yaml",value.RootElement.GetProperty("sourceFormat").GetString());
+            Assert.Equal("3.1.0", value.RootElement.GetProperty("openapiVersion").GetString());
+            Assert.Equal(1, value.RootElement.GetProperty("pathCount").GetInt32());
+        }
         using var r=await f.WriteAsync(HttpMethod.Post,$"/api/v1/openapi/import-previews/{p.PreviewId}/commit",Commit(p));r.EnsureSuccessStatusCode();
         await using var db=f.Context();var version=await db.Set<ApiVersion>().SingleAsync(x=>x.ApiId!=f.Api.Id);Assert.Equal(text,version.OpenapiSource);Assert.Equal("yaml",version.SourceFormat);Assert.Equal("Draft",version.Status);Assert.Equal(p.BundleHash,(await db.Set<ApiVersionContractSources>().SingleAsync()).BundleHash);Assert.Equal("Committed",(await db.Set<ApiImportPreview>().SingleAsync()).Status);Assert.Single(await db.Set<RoutePolicyBinding>().ToArrayAsync());
     }

@@ -26,16 +26,21 @@ const server=createServer(async(req,res)=>{
     res.writeHead(200,{'Content-Type':asset===undefined?'text/html; charset=utf-8':mime[extname(asset)]||'application/octet-stream'}).end(content);
   }catch{res.writeHead(500).end();}
 });
-function resultCount(output){
-  const pass=output.match(/^[ℹ#] pass\s+(\d+)\s*$/m);
-  if(pass){
-    for(const name of ['fail','cancelled','skipped','todo'])
-      if(!new RegExp('^[ℹ#] '+name+'\\s+0\\s*$','m').test(output))throw Error('Incomplete browser tests: '+name);
-    return Number(pass[1]);
+function resultSummary(output){
+  const pass=[...output.matchAll(/^[ℹ#] pass\s+(\d+)\s*$/gm)];
+  if(pass.length){
+    if(pass.length!==1)throw Error('Ambiguous browser summary');
+    const passed=Number(pass[0][1]);
+    if(!Number.isSafeInteger(passed))throw Error('Invalid browser pass count');
+    const complete=['fail','cancelled','skipped','todo'].every(name=>{
+      const rows=[...output.matchAll(new RegExp('^[ℹ#] '+name+'\\s+(\\d+)\\s*$','gm'))];
+      return rows.length===1&&rows[0][1]==='0';
+    });
+    return {passed,complete};
   }
   const value=JSON.parse(output);
   if(!Array.isArray(value.results)||value.results.length!==value.passed)throw Error('Invalid browser fixture summary');
-  return value.passed;
+  return {passed:value.passed,complete:true};
 }
 if(reports)await mkdir(reports,{recursive:true});
 await new Promise((ok,fail)=>server.once('error',fail).listen(0,'127.0.0.1',ok));
@@ -52,8 +57,10 @@ try{
     if(reports)await writeFile(join(reports,name+'.log'),output);
     let passed=0;
     try{
+      const summary=resultSummary(output);
+      passed=summary.passed;
       if(exitCode!==0)throw Error('Browser process exited with '+exitCode);
-      passed=resultCount(output);
+      if(!summary.complete)throw Error('Incomplete browser tests');
       if(!Number.isInteger(passed)||passed<=0)throw Error('Empty browser suite');
     }catch(error){process.exitCode=1;console.error(name,error.message,output);}
     suites.push({name,exitCode,passed});

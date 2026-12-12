@@ -51,7 +51,12 @@ public sealed class ImportPreviewService(WebApiDbContext db,ImportBatchWriter wr
             var row=new ApiImportPreview{OrganizationId=scope.OrganizationId,ProjectId=request.ProjectId,EnvironmentId=request.EnvironmentId,ClusterId=request.ClusterId,ActorId=actor.UserId,SourcePolicyRevision=policy.Revision,
                 BundleJson=ContractBundleCodec.Encode(source.Bundle,policy.Limits),SourceHash=ContractBundleCodec.Hash(root.Source.RawText),BundleHash=source.Bundle.Hash,SourceFormat=root.Source.Format,Dialect=root.Dialect.ToString(),CreatedAt=now,ExpiresAt=now.AddMinutes(20)};
             var checkedRoutes=await writer.DescribeRoutesAsync(row.EnvironmentId,preview,token);
-            var dto=new ImportSessionDto(row.Id,row.SourceHash,row.BundleHash,row.Dialect,row.ExpiresAt,row.SourcePolicyRevision,checkedRoutes.Operations,source.Issues,root.Source.Format);row.PreviewJson=JsonSerializer.Serialize(dto,CanonicalJson.Options);db.Add(row);return dto;
+            var dto=new ImportSessionDto(row.Id,row.SourceHash,row.BundleHash,row.Dialect,row.ExpiresAt,row.SourcePolicyRevision,checkedRoutes.Operations,source.Issues,root.Source.Format)
+            {
+                OpenapiVersion = root.Root["openapi"]?.GetValue<string>(),
+                PathCount = root.Root["paths"]!.AsObject().Count
+            };
+            row.PreviewJson=JsonSerializer.Serialize(dto,CanonicalJson.Options);db.Add(row);return dto;
         },ct);
     }
     public async Task<ImportSessionDto> GetAsync(Guid id,ActorContext actor,CancellationToken ct)

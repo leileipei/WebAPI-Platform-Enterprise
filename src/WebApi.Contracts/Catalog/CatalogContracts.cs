@@ -4,6 +4,8 @@ public sealed record SaveApiRequest(string Code,string Name,string? Description=
 public sealed record ApiDto(Guid Id,Guid OrganizationId,Guid ProjectId,Guid? GroupId,string Code,string Name,string? Description,string LifecycleStatus,Guid OwnerUserId,long WorkingRevision);
 public sealed record ApiDetailDto(ApiDto Api,long WorkingRevision,IReadOnlyDictionary<Guid,long?> RunningConfigVersion,Guid? PendingReleaseId,IReadOnlyList<VersionDto> Versions)
 {
+    public string? OwnerName { get; init; }
+    public string? ReleaseState { get; init; }
     public bool CanReadSchemas { get; init; }
     public bool CanReadVersions { get; init; }
     public bool CanWriteSchemas { get; init; }

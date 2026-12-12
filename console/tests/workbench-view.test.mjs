@@ -21,6 +21,7 @@ test('a denied workbench shows no resource detail links or invented zero counts'
  const html=renderToStaticMarkup(createElement(View,{results:empty,end:'2026-10-06T10:00:00Z',refresh:()=>{}}));
  assert.match(html,/无读取权限/);assert.doesNotMatch(html,/href="\/(apis|nodes|releases|observability)/);
  assert.doesNotMatch(html,/<strong>0<\/strong>/);
+ assert.doesNotMatch(html,/待我审批|Gateway 运行状态|网关节点/);
 });
 test('workbench renders scoped counts, partial coverage and real detail links without claiming all pending tasks',async()=>{
  const View=await component();assert.equal(typeof View,'function');
@@ -38,4 +39,11 @@ test('missing request counts cannot create a Top API ranking and Trace sampling 
  const html=renderToStaticMarkup(createElement(View,{results,end:'2026-10-06T10:00:00Z',refresh:()=>{}}));
  assert.doesNotMatch(html,/Unranked Secret API/);assert.doesNotMatch(html,/采样比 0.1/);
  assert.match(html,/暂无可用 API 排名/);
+});
+
+test('an open alert links to the selected event in the alert center',async()=>{
+ const View=await component();
+ const results={...empty,alerts:{state:'ready',data:{total:1,items:[{id:'a-42',message:'延时过高',status:'Open'}]}}};
+ const html=renderToStaticMarkup(createElement(View,{results,end:'2026-10-06T10:00:00Z',refresh:()=>{}}));
+ assert.match(html,/href="\/observability\/alerts\?status=Open&amp;eventId=a-42"[^>]*>延时过高/);
 });

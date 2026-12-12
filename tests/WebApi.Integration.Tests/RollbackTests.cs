@@ -17,6 +17,23 @@ public sealed class RollbackTests
 {
     private static async Task<Guid> CreateAsync(DeploymentScenario s,Guid original,long target=1,string? key=null)
     {using var result=await ApiFixture.CommandAsync(s.Api.Client,$"/api/v1/releases/{original}/rollback",new {targetConfigVersion=target},key);result.EnsureSuccessStatusCode();return (await result.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();}
+    [Fact]
+    public async Task DetailRechecksWhetherTheReleaseStillOwnsTheDeployment()
+    {
+        await using var s = new DeploymentScenario();
+        await s.InitializeAsync();
+        var first = await s.PublishAsync();
+        async Task<bool> Current(Guid id)
+        {
+            var detail = await s.Api.Client.GetFromJsonAsync<JsonElement>($"/api/v1/releases/{id}");
+            return detail.GetProperty("isCurrentDeployment").GetBoolean();
+        }
+        Assert.True(await Current(first));
+        var second = await s.PublishAsync();
+        Assert.False(await Current(first));
+        Assert.True(await Current(second));
+    }
+
     [Fact] public async Task RollbackReusesExactHistoricalPayloadWithHigherSequence()
     {await using var s=new DeploymentScenario();await s.InitializeAsync();var first=await s.PublishAsync();var old=await s.DesiredAsync(first);var second=await s.PublishAsync();var rollback=await CreateAsync(s,second);using var submit=await ApiFixture.CommandAsync(s.Api.Client,$"/api/v1/releases/{rollback}/submit");submit.EnsureSuccessStatusCode();await s.ApproveAsync(rollback);await s.BuildAsync(rollback);var restored=await s.DesiredAsync(rollback);Assert.Equal(old.Payload,restored.Payload);Assert.Equal(old.Envelope.PayloadHash,restored.Envelope.PayloadHash);Assert.Equal(1,restored.Envelope.ConfigVersion);Assert.Equal(3,restored.Envelope.DeploymentSequence);await s.AckAllAsync(rollback);await using var db=s.Api.Context();Assert.Equal("RolledBack",(await db.Set<ReleaseRecord>().SingleAsync(r=>r.Id==second)).Status);Assert.Equal(2,await db.Set<GatewayConfigVersion>().CountAsync());Assert.Equal(rollback,(await db.Set<ReleaseRecord>().SingleAsync(r=>r.ReleaseType=="rollback")).Id);}
     [Fact] public async Task RollbackRequiresIndependentApproval()

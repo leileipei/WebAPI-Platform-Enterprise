@@ -2,7 +2,7 @@ import {useEffect,useState} from 'react';
 import {Link,useWorkspace} from '../Shell';
 import {useSession} from '../auth/SessionProvider';
 import {apiRequest} from '../api/client';
-import {OperationStatus,type GatewayOperation} from '../gateway/OperationStatus';
+import {NodeConfigurationReload} from '../gateway/NodeConfigurationReload';
 import {NodeTrafficControl,type TrafficNode} from '../gateway/NodeTrafficControl';
 import {Details,Editor,Feedback,Pagination,Table,usePaged,useRemote,type Field} from '../ui';
 
@@ -27,8 +27,6 @@ export function GatewayNodeDetail({id}:{id:string}) {
   const node=mayRead ? requested : undefined;
   const events=usePaged(node?'/gateway-nodes/'+node.id+'/events':null,5000);
   const [edit,setEdit]=useState<GatewayNode>();
-  const [retry,setRetry]=useState<GatewayOperation>(),[busy,setBusy]=useState(false),[actionError,setActionError]=useState('');
-  useEffect(()=>{setRetry(undefined);setActionError('');},[id,mayRead]);
   const writable=!!scope && ws.scopeReady && !remote.loading && !remote.error && hasIdentityRevision(node) && can('gateway.operate',scope,true);
   const canSave=writable && !!edit && node?.id===edit.id && node.environmentId===edit.environmentId;
 
@@ -51,20 +49,13 @@ export function GatewayNodeDetail({id}:{id:string}) {
     remote.reload();
   }
 
-  async function retryNode(){
-    if(!writable || !node || busy)return;
-    setBusy(true);setActionError('');
-    try{setRetry(await apiRequest<GatewayOperation>('/gateway-nodes/'+node.id+'/retry',{method:'POST',etag:node.eTag}));remote.reload();}
-    catch(e){setActionError(e instanceof Error?e.message:'节点重试失败');}finally{setBusy(false);}
-  }
-
   return <>
     <div className="breadcrumb"><Link to="/nodes">网关节点</Link> / 节点详情</div>
     <div className="page-head"><div><h1>{node?.nodeName||'节点详情'}</h1><p>身份停用与运行进程分别管理</p></div>
       <div className="actions">
         {node && <NodeTrafficControl node={node} verified={!remote.loading&&!remote.error} lastRead={remote.updated} reload={remote.reload}/>}
         {node && <a className="btn" href={'/api/v1/gateway-nodes/'+node.id+'/diagnostics'} download>下载诊断包</a>}
-        <button className="btn" disabled={!writable||!node?.enabled||node.offline||!node.diagnostics||busy} onClick={retryNode}>重试当前配置</button>
+        {node&&<NodeConfigurationReload node={node} detail verified={writable} reload={remote.reload}/>}
         <button className="btn" disabled={!writable} onClick={()=>node && setEdit(node)}>编辑身份状态</button>
       </div>
     </div>
@@ -77,8 +68,6 @@ export function GatewayNodeDetail({id}:{id:string}) {
       <dt>最后可用配置（LKG）</dt><dd>{node.diagnostics?.lastKnownGoodVersion!=null?'v'+node.diagnostics.lastKnownGoodVersion:'未确认'}</dd>
       <dt>采样接收时间</dt><dd>{node.diagnostics?.observedAt?new Date(node.diagnostics.observedAt).toLocaleString():'未上报'}</dd></dl>
     </div><div className="card details"><Details value={node}/></div></>}
-    {node && actionError && <p role="alert" className="error">{actionError}</p>}
-    {node && retry?.nodeId===node.id && <OperationStatus key={retry.id} initial={retry} path={'/gateway-nodes/'+node.id+'/operations/'+retry.id}/>}
     <div className="card"><h3 className="section-title">真实注册 / 心跳 / ACK 事件</h3>
       <Feedback {...events}/><Table rows={node?events.data?.items||[]:[]} columns={[['createdAt','时间'],['eventType','类型'],['message','说明'],['detail','安全诊断内容']]}/>
       <Pagination remote={events}/>

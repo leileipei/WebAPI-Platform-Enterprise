@@ -10,8 +10,10 @@ export function Workbench(){
  const ws=useWorkspace(),session=useSession(),gate=useRef(createObservationGate());
  const [end,setEnd]=useState(()=>new Date().toISOString());
  const scope={organizationId:ws.organizationId,projectId:ws.projectId,environmentId:ws.environmentId};
- const identity=JSON.stringify([scope,session.user?.id,session.user?.permissions,session.user?.scopes,session.error,end]);
- const plan=workbenchPlan(scope,(code,target)=>session.can(code,target),end);
+ const identity=JSON.stringify([scope,session.user?.id,session.user?.permissions,session.user?.scopes,session.user?.rolePermissions,session.error,end]);
+ // Personal approvals span all granted environments, including those outside the selected workspace.
+ const approver=session.user?.scopes.some(({scope:grant})=>session.canAct('approval.act',grant)&&session.canAct('release.read',grant));
+ const plan=workbenchPlan(scope,(code,target)=>code==='approval.act'?!!approver:session.can(code,target),end);
  const [result,setResult]=useState<{identity:string;data:WorkbenchResults}|null>(null);
  useEffect(()=>{
   const request=gate.current.begin(identity);setResult({identity,data:plan});

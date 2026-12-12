@@ -15,6 +15,8 @@ export function OperationStatus({path,initial}:{path:string;initial:GatewayOpera
       try{
         const value=await apiRequest<GatewayOperation>(path,{signal:controller.signal});
         if(controller.signal.aborted)return;
+        if(value.id!==initial.id||value.nodeId!==initial.nodeId||value.instanceId!==initial.instanceId)
+          throw Error('操作回执与当前实例不符。');
         setOperation(value);setError('');
         if(value.state==='Queued'||value.state==='Running')timer=setTimeout(refresh,1500);
       }catch(e){if(!controller.signal.aborted)setError(e instanceof Error?e.message:'无法读取运维回执');}

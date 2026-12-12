@@ -179,6 +179,10 @@ public sealed class CatalogDirectoryProjectionTests(MigratedDatabaseTemplateFixt
         var query = $"/api/v1/projects/{f.Project.Id}/apis?directory=true&q={f.Api.Code}";
         if (environmentId.HasValue) query += $"&environmentId={environmentId}";
         var row = OnlyRow(await f.Client.GetFromJsonAsync<JsonElement>(query));
+        var detailUrl = $"/api/v1/apis/{f.Api.Id}" + (environmentId.HasValue ? $"?environmentId={environmentId}" : "");
+        var detail = await f.Client.GetFromJsonAsync<JsonElement>(detailUrl);
+        Assert.Equal(row.GetProperty("ownerName").GetString(), detail.GetProperty("ownerName").GetString());
+        Assert.Equal(row.GetProperty("releaseState").GetString(), detail.GetProperty("releaseState").GetString());
         return row.GetProperty("releaseState").GetString();
     }
 

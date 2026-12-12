@@ -18,7 +18,7 @@ public sealed class ReleaseListReader(WebApiDbContext db,CollectionAuthorization
         var environment=releases[0].EnvironmentId;
         if(releases.Any(r=>r.EnvironmentId!=environment))throw new ArgumentException("A release page must use one environment.",nameof(releases));
         var entryInfo=await (from e in db.Set<EnvironmentRecord>().AsNoTracking() join p in db.Set<Project>().AsNoTracking() on e.ProjectId equals p.Id
-            where e.Id==environment select new {p.OrganizationId,ProjectId=p.Id,e.AccessAddressRevision,e.GatewayPublicUrl,e.BasePath}).SingleAsync(ct);
+            where e.Id==environment select new {p.OrganizationId,ProjectId=p.Id,e.AccessAddressRevision,e.GatewayPublicUrl,e.BasePath,e.DesiredConfigVersion,e.DeploymentSequence}).SingleAsync(ct);
         var scope=new ScopeRef(entryInfo.OrganizationId,entryInfo.ProjectId,environment);
         var ids=releases.Select(r=>r.Id).ToArray();
         var applicantIds=releases.Select(r=>r.RequestedBy).Distinct().ToArray();
@@ -60,7 +60,10 @@ public sealed class ReleaseListReader(WebApiDbContext db,CollectionAuthorization
             var deployed=targets[release.Id].Select(t=>{acks.TryGetValue((release.Id,t.NodeId),out var ack);return new ReleaseTargetDto(t.NodeId,t.InstanceId,ack?.Success==true,ack?.ConfigVersion,ack?.DeploymentSequence,ack?.ErrorCode);}).ToArray();
             contexts.TryGetValue(release.Id,out var context);
             ReleaseAccessContextDto? entry=context is null?null:new(context.ReleaseId,context.EnvironmentId,context.AccessAddressRevision,context.PublicOrigin,context.BasePath,context.CapturedAt,showInternal?context.InternalOrigin:null,release.RecoveryOf);
-            result.Add(new(release.Id,release.EnvironmentId,release.ReleaseNo,release.Status,release.ReleaseType,release.RequestedBy,release.CreatedAt,release.BaselineConfigVersion,release.ToConfigVersion,release.DeploymentSequence,release.RollbackOf,view,hash,steps,deployed,release.FailureCode is null?[]:[release.FailureCode],release.RecoveryOf,eligible[release.Id],entry,entryInfo.GatewayPublicUrl,entry is not null&&entry.AccessAddressRevision!=entryInfo.AccessAddressRevision,entryInfo.BasePath,traces[release.Id],applicants.GetValueOrDefault(release.RequestedBy)));
+            result.Add(new(release.Id,release.EnvironmentId,release.ReleaseNo,release.Status,release.ReleaseType,release.RequestedBy,release.CreatedAt,release.BaselineConfigVersion,release.ToConfigVersion,release.DeploymentSequence,release.RollbackOf,view,hash,steps,deployed,release.FailureCode is null?[]:[release.FailureCode],release.RecoveryOf,eligible[release.Id],entry,entryInfo.GatewayPublicUrl,entry is not null&&entry.AccessAddressRevision!=entryInfo.AccessAddressRevision,entryInfo.BasePath,traces[release.Id],applicants.GetValueOrDefault(release.RequestedBy))
+            {
+                IsCurrentDeployment = ReleaseService.IsCurrentDeployment(release, entryInfo.DesiredConfigVersion, entryInfo.DeploymentSequence)
+            });
         }
         return result;
     }
