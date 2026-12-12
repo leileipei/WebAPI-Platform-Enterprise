@@ -23,6 +23,8 @@ public sealed class CredentialUsageReporterTests
 {
     private sealed class Wire:IStartupFilter
     {
+        private readonly Stopwatch elapsed = Stopwatch.StartNew();
+        public readonly ConcurrentQueue<TimeSpan> OldEndpointRequests = new();
         public string? Mode;public int Requests;public int BatchRequests;public int AbortedOnce;public readonly ConcurrentQueue<string> CoreHashes=[];public readonly ConcurrentQueue<UsageBatchRequest> Batches=[];
         private readonly ConcurrentDictionary<string,int> active=new();public int MaximumPerNode;
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next)=>app=>
@@ -34,6 +36,7 @@ public sealed class CredentialUsageReporterTests
                 Interlocked.Increment(ref Requests);var node=path.Split('/')[4];var concurrent=active.AddOrUpdate(node,1,(_,n)=>n+1);lock(active)MaximumPerNode=Math.Max(MaximumPerNode,concurrent);
                 try
                 {
+                    if(Mode=="old-cp")OldEndpointRequests.Enqueue(elapsed.Elapsed);
                     if(Mode is "old-cp" or "offline" or "denied"){context.Response.StatusCode=Mode=="old-cp"?404:Mode=="offline"?503:401;return;}
                     if(path.EndsWith("/batches",StringComparison.Ordinal))
                     {
@@ -74,11 +77,44 @@ public sealed class CredentialUsageReporterTests
         await WaitAsync(()=>Task.FromResult(wire.AbortedOnce==1));await WaitAsync(()=>Task.FromResult(wire.CoreHashes.GroupBy(x=>x).Any(g=>g.Count()>1)));
         Assert.Equal(1,await CountAsync(f));Assert.Equal(1,wire.MaximumPerNode);
     }
+    private static readonly TimeSpan RetryWindow = TimeSpan.FromMilliseconds(1200);
+    private static int PeakRequests(IEnumerable<TimeSpan> requests)
+    {
+        // Both gateway workers can enqueue out of order. Measure every rolling
+        // window, including retries during publication or a delayed continuation.
+        var arrivals = requests.Order().ToArray();
+        int first = 0, peak = 0;
+        for (int last = 0; last < arrivals.Length; last++)
+        {
+            while (arrivals[last] - arrivals[first] >= RetryWindow) first++;
+            peak = Math.Max(peak, last - first + 1);
+        }
+        return peak;
+    }
+
+    [Fact]
+    public void Slow_startup_does_not_turn_spaced_retries_into_a_burst()
+    {
+        // Both nodes retry through a slow setup, then the observing test resumes late.
+        int[] arrivals = [0,0,900,900,2700,2700,6300,6300,13500,13500];
+        Assert.Equal(4,PeakRequests(arrivals.Select(ms=>TimeSpan.FromMilliseconds(ms))));
+    }
+
+    [Fact]
+    public void A_burst_after_startup_is_still_counted_across_window_boundaries()
+    {
+        int[] arrivals = [0,2401,2402,2403,2404,2399,2398,2397,2396,2395];
+        Assert.Equal(9,PeakRequests(arrivals.Select(ms=>TimeSpan.FromMilliseconds(ms))));
+    }
+
     [Fact]
     public async Task Old_endpoint_404_keeps_business_available_and_private_queue_bounded()
     {
         var wire=new Wire{Mode="old-cp"};await using var f=Fixture(wire);await f.InitializeAsync();RequireReporter(f);await f.ApplyBothAsync(await f.PublishAsync());
-        using var response=await f.RequestAsync();response.EnsureSuccessStatusCode();await WaitAsync(()=>Task.FromResult(wire.Requests>0));await Task.Delay(1200);Assert.InRange(wire.Requests,1,8);
+        using var response=await f.RequestAsync();response.EnsureSuccessStatusCode();
+        await WaitAsync(()=>Task.FromResult(!wire.OldEndpointRequests.IsEmpty));
+        await Task.Delay(RetryWindow);
+        Assert.InRange(PeakRequests(wire.OldEndpointRequests),1,8);
         var settings=f.Gateways[0].Services.GetRequiredService<GatewaySettings>();var checkpoint=Path.Combine(settings.LkgDirectory,"credential-usage","checkpoint.json");await WaitAsync(()=>Task.FromResult(File.Exists(checkpoint)));Assert.InRange(new FileInfo(checkpoint).Length,1,10*1024*1024);Assert.Equal(0,await CountAsync(f));
     }
     [Fact]

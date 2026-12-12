@@ -1,5 +1,77 @@
 import test from'node:test';import assert from'node:assert/strict';import fs from'node:fs/promises';import path from'node:path';import os from'node:os';import net from'node:net';import{randomUUID,createHash}from'node:crypto';
-import{initializeRuntime,operateRuntime,completeBootstrap,assertPorts}from'../../scripts/runtime/lifecycle.mjs';import{loadState}from'../../scripts/runtime/state.mjs';
+import{initializeRuntime,operateRuntime,completeBootstrap,assertPorts,waitForRuntime}from'../../scripts/runtime/lifecycle.mjs';import{loadState}from'../../scripts/runtime/state.mjs';
+
+function startupFixture(t, probe) {
+ const clock = {ms:0};
+ t.mock.method(globalThis,'fetch',async()=>Response.json({token:'fixture'}));
+ const ctx = {state:{ports:{console:12345}},raw:async(args,options)=>{
+  assert.equal(options.allowFailure,true);
+  return {exitCode:await probe(new URL(args.at(-1)).hostname,args)};
+ }};
+ return {clock,wait:()=>waitForRuntime(ctx,{now:()=>clock.ms,pause:async ms=>{clock.ms+=ms;}})};
+}
+
+test('a slow collector does not delay the first Loki readiness check',async t=>{
+ const started = new Set();
+ let whileCollectorPending;
+ const {wait} = startupFixture(t,async name=>{
+  started.add(name);
+  if(name==='collector'){
+   await new Promise(resolve=>setImmediate(resolve));
+   whileCollectorPending = [...started].sort();
+  }
+  return 0;
+ });
+ await wait();
+ assert.deepEqual(whileCollectorPending,['collector','loki','prometheus','tempo']);
+});
+
+test('startup retries only the unavailable source through the running console',async t=>{
+ const visits = [];
+ const {wait} = startupFixture(t,async (name,args)=>{
+  visits.push(name);
+  assert.deepEqual(args.slice(0,4),['exec','-T','console','dotnet']);
+  return name==='loki' && visits.filter(x=>x==='loki').length===1 ? 1 : 0;
+ });
+ await wait();
+ assert.deepEqual(visits.sort(),['collector','loki','loki','prometheus','tempo']);
+});
+
+test('an unready Loki still fails at the common startup deadline',async t=>{
+ const {clock,wait} = startupFixture(t,async name=>{
+  if(name!=='loki')return 0;
+  clock.ms+=90000;
+  return 1;
+ });
+ await assert.rejects(wait(),/Observation source startup timed out: loki/);
+ assert.ok(clock.ms>=180000 && clock.ms<181500);
+});
+
+test('a late success cannot turn a startup timeout into readiness',async t=>{
+ const {clock,wait}=startupFixture(t,async name=>{
+  if(name==='loki'){
+   await new Promise(resolve=>setImmediate(resolve));
+   clock.ms=180001;
+  }
+  return 0;
+ });
+ await assert.rejects(wait(),/Observation source startup timed out: loki/);
+});
+
+test('startup propagates ownership checks and drains other in-flight probes before returning',async t=>{
+ let finished=false;
+ const failure=new Error('fixture ownership changed');
+ const {wait}=startupFixture(t,async name=>{
+  if(name==='collector')throw failure;
+  if(name==='tempo'){
+   await new Promise(resolve=>setImmediate(resolve));
+   finished=true;
+  }
+  return 0;
+ });
+ await assert.rejects(wait(),error=>error===failure);
+ assert.equal(finished,true);
+});
 async function fixture(t,{retain=false}={}){const base=retain?(process.env.WEBAPI_TEST_RETENTION_ROOT??path.resolve('.superpowers/sdd/2026-11-04-migration-budget-trace/lifecycle-fixtures')):os.tmpdir();if(retain)await fs.mkdir(base,{recursive:true,mode:0o700});const parent=await fs.mkdtemp(path.join(base,'webapi-life-'));if(retain)console.log('retained-lifecycle-fixture='+parent);else t.after(()=>fs.rm(parent,{recursive:true,force:true}));const calls=[],release={schemaVersion:1,sourceRevision:'a'.repeat(40),imageId:'sha256:'+'b'.repeat(64),configVersion:1};return{options:{directory:path.join(parent,'local'),projectName:'webapi-enterprise-local-test-'+randomUUID(),bootstrapUsername:'test-admin'},calls,deps:{assertPorts:async()=>{},loadRelease:async()=>release,prepareContext:async()=>({compose:async(...args)=>{calls.push(args);return{stdout:'',exitCode:0};}}),wait:async()=>{},removeBootstrapVolume:async()=>{}}};}
 async function fingerprints(directory){const result={};for(const file of await fs.readdir(path.join(directory,'secrets')))result[file]=createHash('sha256').update(await fs.readFile(path.join(directory,'secrets',file))).digest('hex');return result;}
 test('repeatedInitDoesNotRotateSecretsOrCreateAnotherAdmin',async t=>{const f=await fixture(t);await initializeRuntime(f.options,f.deps);const first=await fingerprints(f.options.directory);await initializeRuntime(f.options,f.deps);assert.deepEqual(await fingerprints(f.options.directory),first);assert.equal(f.calls.filter(a=>a.includes('--bootstrap')).length,1);await assert.rejects(initializeRuntime({...f.options,bootstrapUsername:'another-admin'},f.deps),/administrator/i);});
