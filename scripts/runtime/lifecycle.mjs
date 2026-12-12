@@ -47,9 +47,55 @@ async function prepareSecrets(directory,state,passwordFile){
  await ownedDirectory(dir);for(const name of secretNames)await safeFile(path.join(dir,name));if(!state.initialized)await safeFile(path.join(dir,'bootstrap-password'));
 }
 export async function removeBootstrapVolume(state){const name=state.projectName+'_bootstrap-password',resources=await inspectResources(state);assertOwnership(state,resources);const volume=resources.find(r=>r.Kind==='volume'&&r.Name===name);if(volume)await docker(['volume','rm',name]);}
-export async function waitForRuntime(ctx){const end=Date.now()+180000;const pause=()=>new Promise(r=>setTimeout(r,1000));while(true){try{const response=await fetch('http://127.0.0.1:'+ctx.state.ports.console+'/api/v1/auth/csrf',{signal:AbortSignal.timeout(5000)});if(response.ok&&(await response.json()).token)break;}catch{}if(Date.now()>end)throw new RuntimeError('Console/management startup timed out.',4);await pause();}
- const urls=['http://collector:13133','http://prometheus:9090/-/ready','http://loki:3100/ready','http://tempo:3200/ready'];for(const url of urls){while(true){const probe=await ctx.raw(['run','--rm','--no-deps','--entrypoint','dotnet','console','/app/runtime-tool/WebApi.RuntimeTool.dll','probe',url],{allowFailure:true});if(probe.exitCode===0)break;if(Date.now()>end)throw new RuntimeError('Observation source startup timed out: '+new URL(url).hostname,4);await pause();}}
- if(ctx.notification?.fixtureEnabled)while(true){try{const fixture=await fixtureRequest(ctx.directory,ctx.state,'/owner/observations');if(fixture.binaryVerified&&fixture.sourceRevision===ctx.release.sourceRevision&&fixture.binaryHash===ctx.release.applications?.['notification-fixture/WebApi.NotificationFixtureHost.dll']&&fixture.ownerId===ctx.state.ownerId&&fixture.projectName===ctx.state.projectName)break;}catch{}if(Date.now()>end)throw new RuntimeError('Owned notification fixture identity startup timed out; no delivery inferred.',4);await pause();}
+const observationSources = ['http://collector:13133','http://prometheus:9090/-/ready','http://loki:3100/ready','http://tempo:3200/ready'];
+
+export async function waitForRuntime(ctx, {now=()=>performance.now(), pause=ms=>new Promise(resolve=>setTimeout(resolve,ms))}={}) {
+ const timeoutMs = 180000;
+ const end = now()+timeoutMs;
+ const deadline = AbortSignal.timeout(timeoutMs);
+ const expired = ()=>now()>=end || deadline.aborted;
+ const pending = new Map();
+ pending.set('Console/management startup timed out.',async()=>{
+  try {
+   const response=await fetch('http://127.0.0.1:'+ctx.state.ports.console+'/api/v1/auth/csrf',{
+    signal:AbortSignal.any([deadline,AbortSignal.timeout(5000)])
+   });
+   return response.ok && Boolean((await response.json()).token);
+  } catch { return false; }
+ });
+ // Start every source in the first round. An earlier slow probe must not
+ // consume Loki's readiness window before it even receives its first check.
+ for (const url of observationSources) {
+  pending.set('Observation source startup timed out: '+new URL(url).hostname,async()=>{
+   const result=await ctx.raw(['exec','-T','console','dotnet','/app/runtime-tool/WebApi.RuntimeTool.dll','probe',url],
+    {allowFailure:true,signal:deadline});
+   return result.exitCode===0;
+  });
+ }
+ if(ctx.notification?.fixtureEnabled) {
+  pending.set('Owned notification fixture identity startup timed out; no delivery inferred.',async()=>{
+   try {
+    const fixture=await fixtureRequest(ctx.directory,ctx.state,'/owner/observations');
+    return fixture.binaryVerified && fixture.sourceRevision===ctx.release.sourceRevision &&
+     fixture.binaryHash===ctx.release.applications?.['notification-fixture/WebApi.NotificationFixtureHost.dll'] &&
+     fixture.ownerId===ctx.state.ownerId && fixture.projectName===ctx.state.projectName;
+   } catch { return false; }
+  });
+ }
+ while(pending.size) {
+  if(expired())throw new RuntimeError(pending.keys().next().value,4);
+  const round=[...pending];
+  // Drain all started commands before a backup or installation can clean up.
+  const results=await Promise.allSettled(round.map(async ([,probe])=>(await probe()) && !expired()));
+  for(const [index,result] of results.entries()) {
+   if(result.status==='rejected') {
+    if(deadline.aborted && result.reason===deadline.reason)continue;
+    throw result.reason;
+   }
+   if(result.value)pending.delete(round[index][0]);
+  }
+  if(pending.size && !expired())await pause(Math.min(1000,end-now()));
+ }
 }
 export async function initializeRuntime(options,deps={}){
  const directory=path.resolve(options.directory);
