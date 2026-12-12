@@ -135,11 +135,12 @@ public sealed class RunningContractQueryTests
     }
     [Fact] public async Task LegacyMigrationBackfillsWithoutRewritingCandidates()
     {
-        await using var fixture=new ApiFixture();var releaseId=await SeedLegacyPublishedReleaseAsync(fixture);await using var db=fixture.Context();
+        await using var fixture=new ApiFixture { ConfigureFixtureModel = HistoricalReleaseModel.Configure };var releaseId=await SeedLegacyPublishedReleaseAsync(fixture);await using var db=fixture.Context();
         var bytes=(await db.Set<ReleaseRecord>().SingleAsync(r=>r.Id==releaseId)).CandidateBytes!.ToArray();
         // The receipt ledger blocks the rollback this rehearsal used to perform;
         // the guard is the regression surface for the G boundary now.
-        var migrator=db.GetService<IMigrator>();
+        await using var installer = fixture.Database.Context();
+        var migrator = installer.GetService<IMigrator>();
         var error=await Assert.ThrowsAnyAsync<Exception>(()=>migrator.MigrateAsync("20261010091247_GatewayQueryIndexes"));
         Assert.Contains("migration_receipts_down_blocked",error.ToString());
         Assert.Equal(bytes,(await db.Set<ReleaseRecord>().AsNoTracking().SingleAsync(r=>r.Id==releaseId)).CandidateBytes);
@@ -147,8 +148,9 @@ public sealed class RunningContractQueryTests
     }
     [Fact] public async Task InvalidLegacyCandidateBlocksMigrationAtomically()
     {
-        await using var fixture=new ApiFixture();var releaseId=await SeedLegacyPublishedReleaseAsync(fixture);await using var db=fixture.Context();
-        var migrator=db.GetService<IMigrator>();
+        await using var fixture=new ApiFixture { ConfigureFixtureModel = HistoricalReleaseModel.Configure };var releaseId=await SeedLegacyPublishedReleaseAsync(fixture);await using var db=fixture.Context();
+        await using var installer = fixture.Database.Context();
+        var migrator = installer.GetService<IMigrator>();
         var bad=System.Text.Encoding.UTF8.GetBytes("{\"versions\":null}");await db.Set<ReleaseRecord>().Where(r=>r.Id==releaseId).ExecuteUpdateAsync(p=>p.SetProperty(r=>r.CandidateBytes,bad));
         var error=await Assert.ThrowsAnyAsync<Exception>(()=>migrator.MigrateAsync("20261010091247_GatewayQueryIndexes"));
         Assert.Contains("migration_receipts_down_blocked",error.ToString());
@@ -166,7 +168,8 @@ public sealed class RunningContractQueryTests
     [InlineData("nullExample")]
     public async Task StrongTypeCorruptionBlocksBeforeLegacyMigrationCommit(string fault)
     {
-        await using var fixture=new ApiFixture();var id=await SeedLegacyPublishedReleaseAsync(fixture);await using var db=fixture.Context();var migrator=db.GetService<IMigrator>();
+        await using var fixture=new ApiFixture { ConfigureFixtureModel = HistoricalReleaseModel.Configure };var id=await SeedLegacyPublishedReleaseAsync(fixture);await using var db=fixture.Context();await using var installer = fixture.Database.Context();
+        var migrator = installer.GetService<IMigrator>();
         var candidate=JsonNode.Parse((await db.Set<ReleaseRecord>().SingleAsync(r=>r.Id==id)).CandidateBytes!)!;var frozen=candidate["versions"]![0]!;
         JsonObject Parameter()=>new(){["id"]=Guid.NewGuid().ToString(),["apiVersionId"]=fixture.Version.Id.ToString(),["location"]="query",["name"]="q",["dataType"]="string",["required"]=false};
         switch(fault)
@@ -187,7 +190,8 @@ public sealed class RunningContractQueryTests
     }
     [Fact] public async Task LegacyOmittedOptionalFieldsKeepConstructorDefaults()
     {
-        await using var fixture=new ApiFixture();var id=await SeedLegacyPublishedReleaseAsync(fixture);await using var db=fixture.Context();var migrator=db.GetService<IMigrator>();
+        await using var fixture=new ApiFixture { ConfigureFixtureModel = HistoricalReleaseModel.Configure };var id=await SeedLegacyPublishedReleaseAsync(fixture);await using var db=fixture.Context();await using var installer = fixture.Database.Context();
+        var migrator = installer.GetService<IMigrator>();
         var node=JsonNode.Parse((await db.Set<ReleaseRecord>().SingleAsync(r=>r.Id==id)).CandidateBytes!)!.AsObject();node.Remove("riskReviewReferences");node.Remove("sharedCredentialImpact");
         node["versions"]![0]!["version"]!.AsObject().Remove("dialect");node["versions"]![0]!["version"]!.AsObject().Remove("sealedAt");
         foreach(var app in node["applications"]!.AsArray())app!["application"]!.AsObject().Remove("activation");

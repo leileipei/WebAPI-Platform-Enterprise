@@ -13,3 +13,19 @@ test('retryConflictKeepsOperationKeyUntilFreshServerRead',()=>{const state={...c
 test('notificationConsoleLinkSelectsAnExactEventWithoutTrustingScopeParameters',async()=>{const {parseAlertSearch,serializeAlertSearch}=await import('../src/observability/alert-state.mjs');const id='84d90f33-f2ca-48ce-9f41-94ab51b7ecc2';const query=parseAlertSearch('?eventId='+id+'&organizationId=forged');assert.equal(query.eventId,id);assert.equal(query.organizationId,undefined);assert.equal(parseAlertSearch(serializeAlertSearch(query)).eventId,id);assert.equal(parseAlertSearch('?eventId=not-a-uuid').eventId,undefined);});
 test('lateReadCannotOverwriteACompletedRetry',()=>{const state={...createDeliveryState('scope'),selected:{id:'delivery',revision:1},items:[{id:'delivery',revision:1}],busy:true};const retried=deliveryActionState(state,{type:'retried',epoch:0,row:{id:'delivery',revision:2}});assert.ok(retried.epoch>state.epoch);assert.equal(deliveryActionState(retried,{type:'list',epoch:0,result:{items:state.items,total:1,page:1,pageSize:20}}),retried);});
 test('manualScopeNavigationRemovesPinnedNotificationEvent',async()=>{const {resetAlertScopeSearch}=await import('../src/observability/alert-state.mjs');const next=resetAlertScopeSearch('?eventId=84d90f33-f2ca-48ce-9f41-94ab51b7ecc2&status=Open&range=1h','environment');assert.equal(new URLSearchParams(next).has('eventId'),false);assert.equal(new URLSearchParams(next).get('status'),'Open');});
+
+test('changing delivery or attempt page while retrying releases the pending action at settlement',()=>{
+ for(const event of [{type:'retried',row:{id:'first',revision:2}},{type:'retryFailed',status:412,message:'stale retry'}]){
+  const state=deliveryActionState(createDeliveryState('scope'),{type:'begin',key:'first-attempt'});
+  let view=deliveryActionState(state,{type:'select',row:{id:'second',revision:1}});
+  view=deliveryActionState(view,{type:'attemptPage',page:2});
+  assert.equal(view.busy,true);
+  view=deliveryActionState(view,{...event,epoch:state.epoch});
+  assert.equal(view.busy,false);
+  assert.equal(view.selected.id,'second');
+  assert.equal(view.attemptPage,2);
+  assert.equal(view.conflict,false);
+  assert.equal(view.error,'');
+  assert.equal(deliveryActionState(view,{type:'begin',key:'second-attempt'}).key,'second-attempt');
+ }
+});

@@ -45,16 +45,18 @@ async function fixture(t){
     }
     if(endpoint==='/approvals'){
       const {id,releaseNo,state:status,releaseType,requestedBy,createdAt,approvalEligibility}=state.releases.one;
-      const item={id,releaseNo,state:status,releaseType,requestedBy,createdAt,approvalEligibility,applicantDisplayName:'申请人',
+      const item={...state.sla,id,releaseNo,state:status,releaseType,requestedBy,createdAt,approvalEligibility,applicantDisplayName:'申请人',
         organization:{id:'org',name:'组织',code:'Org'},project:{id:'project',name:'项目',code:'Project'},
         environment:{id:'env',name:'环境',code:'Env'},approvedCount:0,requiredCount:2,
         risk:{visibility:'Visible',coverage:null,counts:null,reviewCount:0}};
-      const items=approvalEligibility.canAct?[item]:[];
+      const expired=new URL(req.url()).searchParams.get('status')==='Expired';
+      const items=approvalEligibility.canAct&&(!expired||item.isOverdue)?[item]:[];
       return reply({page:{items,total:items.length,page:1,pageSize:50},counts:{pendingMine:items.length,handledMine:0,allVisible:1}});
     }
     const [,resource,routeId,action]=endpoint.split('/'),id=routeId?.toLowerCase();
     if(resource==='releases'&&state.releases[id]){
       if(req.method()==='GET'&&!action)return reply(state.releases[id]);
+      if(req.method()==='GET'&&action==='resource-diff')return state.diffStatus?reply({detail:'发布差异读取失败'},state.diffStatus):reply(state.resourceDiff);
       if(req.method()==='POST'&&['approve','reject'].includes(action)){
         writes.push({id,action,body:req.postDataJSON(),key:req.headers()['idempotency-key']});
         if(state.writeResponse)return state.writeResponse(reply);
@@ -79,6 +81,31 @@ async function fixture(t){
   };
   return {page,state,writes,openPage,open};
 }
+
+test('release resource summary displays additions, edits and removals while retaining the cluster source identity',async t=>{
+  const {page,state,openPage}=await fixture(t);state.permissions.push('gateway.config.read');
+  const baseline={schemaVersion:'2.4',environmentId:'env',routes:[{id:'removed',path:'/removed'},{id:'changed',path:'/old'},
+    {id:'retained',clusterId:'old-runtime'}],clusters:[{id:'old-runtime',sourceId:'cluster-source',destinations:[{id:'dst',weight:1}]}],policies:[],applications:[]};
+  const target={...baseline,routes:[{id:'added',path:'/added'},{id:'changed',path:'/new'},{id:'retained',clusterId:'new-runtime'}],
+    clusters:[{id:'new-runtime',sourceId:'cluster-source',destinations:[{id:'dst',weight:2}]}]};
+  state.resourceDiff={releaseId:'one',baseline,target};
+  await openPage();await button(page,'基础资源比较').click();
+  const summary=page.getByRole('region',{name:'基础资源差异摘要'});await summary.getByText('新增 1 项 · 修改 2 项 · 移除 1 项',{exact:true}).waitFor();
+  const actual=[];
+  for(const row of await summary.locator('tbody tr').all()){
+    const cells=await row.getByRole('cell').allTextContents();actual.push(cells.slice(0,3));
+    await row.locator('summary').click();assert.equal(await row.locator('pre').count(),cells[2]==='修改'?2:1);
+  }
+  assert.deepEqual(actual,[['路由','added','新增'],['路由','changed','修改'],['路由','removed','移除'],['后端集群','cluster-source','修改']]);
+  assert.equal(await summary.getByRole('cell',{name:'retained',exact:true}).count(),0);
+});
+
+test('a failed resource comparison cannot be shown as an empty successful diff',async t=>{
+  const {page,state,openPage}=await fixture(t);state.permissions.push('gateway.config.read');state.diffStatus=503;
+  await openPage();await button(page,'基础资源比较').click();const summary=page.getByRole('region',{name:'基础资源差异摘要'});
+  await summary.getByText('发布差异读取失败',{exact:false}).waitFor();
+  assert.equal(await summary.locator('tbody tr').count(),0);assert.equal(await summary.getByText('基础资源内容相同。',{exact:true}).count(),0);
+});
 
 for(const access of ['not-granted','denied-by-server','granted'])test('optional snapshots preserve the release approval when '+access,async t=>{
   const {page,state,writes,openPage,open}=await fixture(t);
@@ -227,4 +254,20 @@ test('the inbox resolves its candidate from detail and retries the same operatio
   assert.equal(writes.length,2);
   assert.deepEqual(writes[0].body,{comment:'审批中心复核',expectedStepOrder:1,expectedCandidateHash:hashA});
   assert.deepEqual(writes[1],writes[0]);
+});
+
+test('approval SLA deadline and expired filter use the server assessment',async t=>{
+ const {page,state}=await fixture(t);
+ state.sla={approvalStartedAt:'2026-11-01T00:00:00Z',approvalDueAt:'2026-11-02T00:00:00Z',isOverdue:true};
+ await page.goto(origin+'/approvals?view=AllVisible');
+ const row=page.getByRole('row').filter({hasText:'申请 one'});
+ await row.getByText('办理时限 24 小时').waitFor();
+ await row.getByText('SLA 截止',{exact:false}).waitFor();
+ await row.getByText('已过期',{exact:true}).waitFor();
+ await page.getByLabel('当前列表状态').selectOption('Expired');
+ await page.waitForURL(url=>url.searchParams.get('status')==='Expired');
+ await row.waitFor();
+ state.sla.isOverdue=false;
+ await button(page,'刷新待办').click();
+ await row.waitFor({state:'hidden'});
 });

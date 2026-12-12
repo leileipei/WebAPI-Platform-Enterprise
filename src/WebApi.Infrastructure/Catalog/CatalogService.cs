@@ -11,7 +11,7 @@ using WebApi.Infrastructure.Persistence;
 using WebApi.Infrastructure.Persistence.Entities;
 using WebApi.Infrastructure.Security;
 namespace WebApi.Infrastructure.Catalog;
-public sealed class CatalogService(WebApiDbContext db,AuthorizationService auth,ScopeResolver scopes,CollectionAuthorizationQuery visibility,AuditedCommandExecutor commands,VersionContractSourceService sources,SchemaValidationService validation)
+public sealed partial class CatalogService(WebApiDbContext db,AuthorizationService auth,ScopeResolver scopes,CollectionAuthorizationQuery visibility,AuditedCommandExecutor commands,VersionContractSourceService sources,SchemaValidationService validation)
 {
     public static ApiDto Dto(Api a)=>new(a.Id,a.OrganizationId,a.ProjectId,a.GroupId,a.Code,a.Name,a.Description,a.LifecycleStatus,a.OwnerUserId,a.VersionNo);
     public static VersionDto Dto(ApiVersion v)=>new(v.Id,v.ApiId,v.Version,v.Status,v.ChangeType,v.OpenapiDocument,v.OpenapiSource,v.SourceFormat,v.SchemaHash,v.CreatedBy,v.CreatedAt,v.SealedAt,v.Revision);
@@ -191,8 +191,9 @@ public sealed class CatalogService(WebApiDbContext db,AuthorizationService auth,
         string? dialect;
         if (replacement) {
             var bundle=VersionContractSourceService.Prepare(v.Id,request,token,out var document,out var source,out var format);
+            var previousIds = await sources.PreviouslySyncedParameterIdsAsync(v, token);
             v.OpenapiDocument=document;v.OpenapiSource=source;v.SourceFormat=format;v.SchemaHash=document is null?null:Hash(document);
-            await sources.SaveDraftAsync(v.Id,bundle,token);dialect=VersionContractSourceService.DialectName(bundle.Documents[0].Dialect);
+            await sources.SaveDraftAsync(v.Id,bundle,token,previousIds);dialect=VersionContractSourceService.DialectName(bundle.Documents[0].Dialect);
         } else {
             var savedDialect=await db.Set<ApiVersionContractSources>().Where(x=>x.ApiVersionId==id).Select(x=>x.Dialect).SingleOrDefaultAsync(token);
             dialect=savedDialect=="Oas30"?"oas-3.0":savedDialect=="Oas31"?"oas-3.1":null;

@@ -68,6 +68,11 @@ async function fixture(t) {
     if(path==='/projects/'+foreign+'/api-groups')return reply([]);
     if(path==='/projects/'+project+'/policies')return paged([{id:'selected-policy',type:'timeout',projectId:project,name:'超时策略',enabled:true}]);
     if(path.endsWith('/access-addresses'))return reply({configured:false,routes:[]});
+    if(path==='/apis/'+apiB+'/overview')return reply({apiId:apiB,environmentId:url.searchParams.get('environmentId'),runningState:'Confirmed',configVersion:9,
+      routePolicies:[],policies:[],clusters:[],releases:[{id:'catalog-release',releaseNo:'目录发布回执',status:'Succeeded',createdAt:'2026-12-12T01:00:00Z'}]});
+    if(path==='/observability/apis/'+apiB+'/metrics')return reply({sourceState:'Available',range:{start:url.searchParams.get('start'),end:url.searchParams.get('end')},
+      data:{kpis:[{metric:'request_count',value:37,unit:'requests',sampleCount:37,state:'Available'}],trends:{},
+        groups:url.searchParams.get('groupBy')==='Application'?[{key:'erp',name:'ERP 调用应用',values:[{metric:'request_count',value:37}]}]:[],totalGroups:1}});
     for(const e of [env,alt,'foreign-env']){
       const prefix='/environments/'+e;
       if(path===prefix)return reply({id:e,desiredConfigVersion:9});
@@ -103,6 +108,7 @@ async function fixture(t) {
     }
     if(path==='/releases/qa-pending')return reply({id:'qa-pending',releaseNo:'QA-待审批',environmentId:alt,state:'Ready',approvalSteps:[],targets:[],errors:[]});
     if(path==='/environments/'+alt+'/snapshots')return paged([]);
+    if(path.endsWith('/wizard-review'))return reply({versionId:path.split('/')[2],environmentId:new URL(req.url()).searchParams.get('environmentId'),revision:1,checks:state.reviewChecks??[]});
     if(path==='/releases/draft/preview')return reply(state.previewOverride||state.frozen);
     if(path==='/releases/draft/submit')return reply({id:'draft'});
     return reply({detail:'Unexpected fixture request '+path},404);
@@ -110,11 +116,57 @@ async function fixture(t) {
   async function openWizard(){
     await page.goto(new URL('/apis/'+apiB+'/wizard?step=review',base).href);
     await selection(page).selectOption(v2);
-    await step(page,5).click();
+    await step(page,3).click();
   }
   const writes=()=>requests.filter(r=>['PUT','POST'].includes(r.method));
   return {page,requests,errors,state,writes,openWizard};
 }
+
+test('the six wizard steps retain the chosen version and show separate route, backend and policy workspaces',async t=>{
+  const {page,openWizard}=await fixture(t);await openWizard();
+  assert.deepEqual(await page.locator('.wizard-steps button').allTextContents(),
+    ['1基本信息','2API 版本 / OpenAPI','3路由配置','4后端集群','5策略绑定','6Review 与提交']);
+  for(const [number,title] of [[3,'路由配置'],[4,'后端集群选择'],[5,'路由策略绑定']]){
+    await step(page,number).click();await page.getByRole('heading',{name:title,exact:true}).waitFor();
+    assert.equal(await selection(page).inputValue(),v2);
+    assert.equal(await step(page,number).evaluate(el=>el.classList.contains('active')),true);
+  }
+});
+
+test('wizard review displays all returned check states and preserves unknown and restricted results on refresh',async t=>{
+  const {page,state,openWizard,requests}=await fixture(t);
+  state.reviewChecks=[{key:'route',state:'Passed',detail:'工作路由与环境基线无冲突'},
+    {key:'cluster',state:'Unknown',detail:'健康采样不足'},
+    {key:'policy',state:'Failed',detail:'策略配置不合法'},
+    {key:'schema',state:'Passed',detail:'维护图校验通过'}];
+  await openWizard();await step(page,6).click();
+  const review=page.getByRole('region',{name:'发布前检查'});
+  for(const text of ['通过 · 工作路由与环境基线无冲突','待确认 · 健康采样不足','未通过 · 策略配置不合法','通过 · 维护图校验通过'])
+    await review.getByText(text,{exact:true}).waitFor();
+  state.reviewChecks[2]={key:'policy',state:'Restricted',detail:'缺少策略读取权限'};
+  await button(review,'重新检查').click();await review.getByText('读取受限 · 缺少策略读取权限',{exact:true}).waitFor();
+  assert.equal(await review.getByText('未通过 · 策略配置不合法',{exact:true}).count(),0);
+  assert.ok(requests.filter(r=>r.path==='/versions/'+v2+'/wizard-review'&&r.query.get('environmentId')===env).length>=2);
+});
+
+test('API business tabs load the selected API and environment with 24h metrics, callers and release records',async t=>{
+  const {page,state,requests}=await fixture(t);
+  state.permissions=['api.read','api.version.read','environment.read','route.read','cluster.read','metrics.read','release.read'];
+  await page.goto(new URL('/apis/'+apiB,base).href);
+  const tabs=page.locator('main .tabs').first();
+  await button(tabs,'总览').waitFor();
+  for(const title of ['总览','版本','路由','Schema','监控','调用方','发布记录'])assert.equal(await button(tabs,title).count(),1);
+  await button(tabs,'路由').click();await page.getByRole('heading',{name:'路由配置',exact:true}).waitFor();
+  await routeRow(page,'other-version').waitFor();
+  assert.ok(requests.some(r=>r.path==='/environments/'+env+'/routes'&&r.query.get('apiVersionId')===v1));
+  await button(tabs,'监控').click();const monitor=page.getByRole('region',{name:'API 监控',exact:true});
+  await monitor.getByText('37',{exact:true}).waitFor();
+  await button(tabs,'调用方').click();await page.getByRole('region',{name:'API 调用方',exact:true}).getByRole('cell',{name:'ERP 调用应用',exact:true}).waitFor();
+  await button(tabs,'发布记录').click();await page.getByRole('region',{name:'API 发布记录',exact:true}).getByRole('cell',{name:'目录发布回执',exact:true}).waitFor();
+  const metrics=requests.filter(r=>r.path==='/observability/apis/'+apiB+'/metrics');
+  assert.ok(metrics.some(r=>r.query.get('groupBy')==='None'));assert.ok(metrics.some(r=>r.query.get('groupBy')==='Application'));
+  assert.ok(metrics.every(r=>r.query.get('environmentId')===env&&Date.parse(r.query.get('end'))-Date.parse(r.query.get('start'))===86400000));
+});
 
 test('the version definition opened in step two determines the route and release target',async t=>{
   const {page,requests,writes}=await fixture(t);
@@ -123,7 +175,7 @@ test('the version definition opened in step two determines the route and release
   const versionRow=page.getByRole('row').filter({has:page.getByRole('cell',{name:'2.0',exact:true})});
   await button(versionRow,'定义').click();
   assert.equal(await selection(page).inputValue(),v2);
-  await step(page,5).click();
+  await step(page,3).click();
   await routeRow(page,'selected-first').waitFor();
   assert.equal(await routeRow(page,'other-version').count(),0);
   assert.ok(requests.some(r=>r.path==='/environments/staging/routes'&&r.query.get('apiVersionId')===v2));
@@ -144,7 +196,7 @@ test('creating the first version immediately makes it the route target',async t=
   await dialog(page).waitFor({state:'hidden'});
   await selection(page).locator('option[value="created-version"]').waitFor({state:'attached'});
   assert.equal(await selection(page).inputValue(),'created-version');
-  await step(page,5).click();
+  await step(page,3).click();
   await button(page,'＋ 新建路由').waitFor();
   assert.ok(requests.some(r=>r.path==='/environments/staging/routes'&&r.query.get('apiVersionId')==='created-version'));
 });
@@ -215,7 +267,7 @@ test('an empty or vanished version and an unrelated project cannot create routes
   await button(page,'提交审批').waitFor({state:'hidden'});
   assert.equal(await selection(page).inputValue(),'');
   assert.equal(await button(page,'创建发布草稿并预览').isDisabled(),true);
-  await step(page,5).click();
+  await step(page,3).click();
   await page.getByRole('combobox',{name:'当前项目'}).selectOption(foreign);
   await page.getByRole('heading',{name:'API 目录',exact:true}).waitFor();
   assert.equal(new URL(page.url()).pathname,'/apis');
@@ -238,7 +290,7 @@ test('late version reads cannot restore old route actions after changing selecti
   await button(routeRow(page,'other-version'),'编辑').click();
   await page.getByRole('combobox',{name:'当前环境'}).selectOption(alt,{force:true});
   await dialog(page).waitFor({state:'hidden'});
-  await step(page,5).click();
+  await step(page,3).click();
   await selection(page).selectOption(v2);
   await routeRow(page,'other-environment').waitFor();
   assert.equal(await routeRow(page,'other-version').count(),0);
@@ -426,6 +478,54 @@ test('an environment edit reviews a conflict and cannot reapply a replaced bindi
   assert.equal(selected.apiVersionId,v1);
 });
 
+test('backend-only editing merges two newer revisions without restoring hidden route or authentication fields',async t=>{
+  const {page,state,writes,openWizard}=await fixture(t),selected=row('selected-second',v2);
+  state.rows=[selected];state.clusters={[env]:[cluster(env),cluster(env,'replacement')]};
+  await openWizard();await step(page,4).click();await button(routeRow(page,selected.id),'选择后端集群').click();
+  const editor=dialog(page);assert.equal(await editor.getByLabel('请求路径',{exact:false}).count(),0);
+  assert.equal(await editor.getByRole('combobox',{name:/认证模式/}).count(),0);
+  await editor.getByLabel('后端集群',{exact:false}).selectOption('replacement');
+  Object.assign(selected,{path:'/new',methods:['POST'],priority:201,timeoutMs:4100,revision:8});
+  await button(editor,'保存').click();await button(editor,'查看最新内容').click();await button(editor,'保持我的输入，采用最新修订').click();
+  Object.assign(selected,{routeName:'并发更新后的名称',path:'/newer',methods:['PATCH'],priority:302,timeoutMs:6200,enabled:false,requireApiKey:false,revision:9});
+  await button(editor,'保存').click();await button(editor,'查看最新内容').waitFor();
+  assert.deepEqual([writes()[1].etag,writes()[1].body.path,writes()[1].body.methods],['"8"','/new',['POST']]);
+  await button(editor,'查看最新内容').click();await button(editor,'保持我的输入，采用最新修订').click();
+  assert.equal(await editor.getByLabel('后端集群',{exact:false}).inputValue(),'replacement');
+  await button(editor,'保存').click();await editor.waitFor({state:'hidden'});
+  assert.deepEqual(writes().map(r=>r.etag),['"7"','"8"','"9"']);
+  assert.deepEqual(writes().at(-1).body,{id:selected.id,apiVersionId:v2,routeName:'并发更新后的名称',path:'/newer',methods:['PATCH'],
+    clusterId:'replacement',priority:302,timeoutMs:6200,enabled:false,requireApiKey:false});
+  assert.deepEqual([selected.path,selected.methods,selected.requireApiKey,selected.clusterId,selected.revision],['/newer',['PATCH'],false,'replacement',10]);
+});
+
+test('full route editing keeps changed inputs while adopting untouched fields through two conflicts',async t=>{
+  const {page,state,writes,openWizard}=await fixture(t),selected=row('selected-second',v2);state.rows=[selected];
+  await openWizard();await button(routeRow(page,selected.id),'编辑').click();const editor=dialog(page);
+  await editor.getByLabel('请求路径',{exact:false}).fill('/mine');await editor.getByLabel('基础超时',{exact:false}).fill('9800');
+  Object.assign(selected,{routeName:'第一轮名称',path:'/new',methods:['POST'],priority:201,revision:8});
+  await button(editor,'保存').click();await button(editor,'查看最新内容').click();await button(editor,'保持我的输入，采用最新修订').click();
+  Object.assign(selected,{routeName:'第二轮名称',path:'/newer',methods:['PATCH'],priority:302,revision:9});
+  await button(editor,'保存').click();await button(editor,'查看最新内容').click();await button(editor,'保持我的输入，采用最新修订').click();
+  assert.equal(await editor.getByLabel('请求路径',{exact:false}).inputValue(),'/mine');
+  assert.equal(await editor.getByLabel('HTTP 方法',{exact:false}).inputValue(),'PATCH');
+  assert.equal(await editor.getByLabel('路由名称',{exact:false}).inputValue(),'第二轮名称');
+  await button(editor,'保存').click();await editor.waitFor({state:'hidden'});
+  assert.deepEqual(writes().map(r=>r.etag),['"7"','"8"','"9"']);
+  assert.deepEqual([selected.path,selected.methods,selected.routeName,selected.priority,selected.timeoutMs],['/mine',['PATCH'],'第二轮名称',302,9800]);
+});
+
+test('an environment route editor adopts changed hidden authentication without requesting an authentication replacement',async t=>{
+  const {page,state,writes}=await fixture(t),selected=environmentEditor(state);state.rows=[selected];
+  await page.goto(new URL('/routes',base).href);await button(routeRow(page,selected.id),'编辑').click();const editor=dialog(page);
+  await editor.getByLabel('基础超时',{exact:false}).fill('9800');
+  Object.assign(selected,{effectiveAuthenticationMode:null,requireApiKey:true,revision:8});
+  await button(editor,'保存').click();await button(editor,'查看最新内容').click();await button(editor,'保持我的输入，采用最新修订').click();
+  await button(editor,'保存').click();await editor.waitFor({state:'hidden'});
+  assert.equal(writes().at(-1).etag,'"8"');assert.equal(writes().at(-1).body.requireApiKey,true);
+  assert.equal(Object.hasOwn(writes().at(-1).body,'authenticationChange'),false);assert.equal(selected.timeoutMs,9800);
+});
+
 test('a standalone editor with the owning API selected can replace its version, active cluster and authentication',async t=>{
   const {page,state,writes}=await fixture(t);
   state.rows=[row('selected-second',v2)];
@@ -541,7 +641,7 @@ test('saving a route after returning from review invalidates the previous draft'
   await step(page,6).click();
   await button(page,'创建发布草稿并预览').click();
   await page.getByRole('cell',{name:v2,exact:true}).waitFor();
-  await step(page,5).click();
+  await step(page,3).click();
   await button(page,'＋ 新建路由').click();
   const editor=dialog(page);
   await editor.getByLabel('路由名称',{exact:false}).fill('after-preview');

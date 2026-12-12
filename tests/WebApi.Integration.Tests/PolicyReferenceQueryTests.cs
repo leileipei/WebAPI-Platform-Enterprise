@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -126,6 +127,21 @@ public sealed class PolicyReferenceQueryTests
         }
         var hidden=await f.ActorAsync("route.read");await using var context=f.Context();var service=f.Service(context);Assert.Equal(100,(await service.ListAsync(f.Manifest.PolicyId,hidden,1,100)).Total);Assert.Equal(409,(await Assert.ThrowsAsync<ApiException>(()=>service.ListAsync(f.Manifest.PolicyId,f.Admin,1,100))).Status);
     }
+    [Fact]
+    public async Task PolicyEditorReportsProductionUsageWithoutEnumeratingRoutes()
+    {
+        await using var f=await PolicyReleaseTests.Prepare();
+        var policy=Assert.Single((await PolicyReleaseTests.Preview(f)).Policies!);
+        await using var db=f.Context();
+        foreach(var production in new[]{false,true,false})
+        {
+            await db.Set<EnvironmentRecord>().Where(e=>e.Id==f.Environment.Id)
+                .ExecuteUpdateAsync(set=>set.SetProperty(e=>e.IsProduction,production));
+            var detail=await f.Client.GetFromJsonAsync<PolicyDto>($"/api/v1/policies/{policy.Id}");
+            Assert.Equal(production,detail!.HasProductionRoutes);
+        }
+    }
+
     [Theory]
     [InlineData(false)][InlineData(true)]
     public async Task HiddenProtectedReferenceStillBlocksWrite(bool corrupt)

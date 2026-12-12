@@ -18,6 +18,29 @@ namespace WebApi.Integration.Tests;
 public sealed class OidcProtocolTests
 {
     private static bool HasSession(HttpResponseMessage response)=>response.Headers.TryGetValues("Set-Cookie",out var values)&&values.Any(value=>value.StartsWith("WebApi.Session=",StringComparison.Ordinal));
+    [Fact]
+    public async Task MissingProviderSecretReturnsBrowserToLocalLoginAndRecordsFailedStart()
+    {
+        await using var fixture=new OidcProtocolFixture();
+        await fixture.InitializeAsync();
+        File.Delete(fixture.SecretPath);
+        fixture.Browser.DefaultRequestHeaders.Accept.ParseAdd("text/html");
+        using var response=await fixture.StartAsync("/apis",organizationId:fixture.Api.Organization.Id);
+        Assert.Equal(HttpStatusCode.SeeOther,response.StatusCode);
+        Assert.False(HasSession(response));
+        var destination=new Uri(fixture.Browser.BaseAddress!,response.Headers.Location!);
+        Assert.Equal("/login",destination.AbsolutePath);
+        var query=QueryHelpers.ParseQuery(destination.Query);
+        Assert.Equal("configuration_unavailable",query["ssoError"].ToString());
+        Assert.Equal("/apis",query["returnPath"].ToString());
+        Assert.Equal(fixture.Api.Organization.Id.ToString(),query["organizationId"].ToString());
+        await using var db=fixture.Api.Context();
+        Assert.Equal("Failed",await db.Set<SsoLoginAttempt>().Select(a=>a.State).SingleAsync());
+        fixture.Browser.DefaultRequestHeaders.Accept.Clear();
+        using var apiFailure=await fixture.StartAsync();
+        Assert.Equal(HttpStatusCode.UnprocessableEntity,apiFailure.StatusCode);
+    }
+
     [Theory]
     [InlineData("/dashboard")]
     [InlineData("/policies/new?type=timeout&scope=project")]

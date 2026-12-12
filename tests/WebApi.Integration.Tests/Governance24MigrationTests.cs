@@ -1132,16 +1132,19 @@ public sealed class Governance24MigrationTests
     {
         await using var database = new PostgresDatabase();
         await database.InitializeAsync();
+        string[] installed;
         await using (var setup = database.Context())
         {
             await setup.Database.MigrateAsync();
+            installed = (await setup.Database.GetAppliedMigrationsAsync()).ToArray();
+            Assert.Equal(setup.Database.GetMigrations().ToArray(), installed);
             await setup.Database.ExecuteSqlRawAsync("ALTER TABLE credential_governance.journal_entries DISABLE TRIGGER entries_in_sequence");
         }
 
         await AssertPreflightBlockedAsync(database, sqlEntry);
 
         await using var check = database.Context();
-        Assert.Equal(41, (await check.Database.GetAppliedMigrationsAsync()).Count());
+        Assert.Equal(installed, (await check.Database.GetAppliedMigrationsAsync()).ToArray());
         Assert.True(await check.Database.SqlQueryRaw<bool>("""
             SELECT tgenabled = 'D' AS "Value"
                 FROM pg_catalog.pg_trigger
@@ -1159,7 +1162,7 @@ public sealed class Governance24MigrationTests
         await database.InitializeAsync();
         string[] migrations;
         await using (var discovery = database.Context()) migrations = discovery.Database.GetMigrations().ToArray();
-        Assert.Equal(41, migrations.Length);
+        Assert.Equal(44, migrations.Length);
         Assert.Equal("20261104080000_Governance24DatabaseClock", migrations[34]);
         Assert.Equal("20261104090000_Governance24MigrationReceipts", migrations[35]);
         Assert.Equal("20261118130000_CredentialGovernanceJournal", migrations[36]);
@@ -1167,6 +1170,9 @@ public sealed class Governance24MigrationTests
         Assert.Equal(FormalCredentialRotationSchedule.Id, migrations[38]);
         Assert.Equal(FormalRotationDecisionProjection.Id, migrations[39]);
         Assert.Equal(ReleasePublicationOutcomes.Id, migrations[40]);
+        Assert.Equal("20261204010000_EnvironmentGatewayVersion",migrations[41]);
+        Assert.Equal(SnapshotBuildLifecycle.Id,migrations[42]);
+        Assert.Equal(ApprovalServiceLevel.Id,migrations[43]);
         var source = Environment.GetEnvironmentVariable("WEBAPI_SOURCE_ROOT") ?? throw new InvalidOperationException("Isolated source root is required.");
         var script = await File.ReadAllTextAsync(Path.Combine(source, "deploy", "initial-core.sql"));
         const string marker = "$WEBAPI_PREFLIGHT$;";
@@ -3739,9 +3745,8 @@ public sealed class Governance24MigrationTests
         var node = new GatewayNode { EnvironmentId = env.Id, NodeName = "lease-migration", IdentityHash = new string('a', 64), InstanceId = Guid.NewGuid().ToString() };
         var instance = Guid.Parse(node.InstanceId); var generation = Guid.NewGuid(); var oldLeaseId = Guid.NewGuid();
         var at = DateTimeOffset.UtcNow; at = at.AddTicks(-(at.Ticks % 10));
-        await using (var setup = database.Context())
+        await using (var setup = await HistoricalReleaseModel.OpenAtAsync(database, "20261104020000_Governance24RegistrationHistory"))
         {
-            await setup.GetService<IMigrator>().MigrateAsync("20261104020000_Governance24RegistrationHistory");
             setup.AddRange(org, project, env, node, new EnvironmentSecurityInitialization { EnvironmentId = env.Id, ProjectId = project.Id,
                 OrganizationId = org.Id, State = "FreshNonStrict", FreshProofId = Guid.NewGuid() });
             await setup.SaveChangesAsync();
@@ -3791,9 +3796,8 @@ public sealed class Governance24MigrationTests
         node.Metadata = SnapshotSchemaCapabilities.Merge(node.Metadata, instance, ["2.0", "2.1", "2.2", "2.3", "2.4"]);
         node.Metadata = SecurityProtocolCapabilities.Merge(node.Metadata, instance, ["security-ledger-v1"]);
         node.Metadata = SecurityApplicationReceipt.Merge(node.Metadata, new(node.Id, env.Id, instance, generation, 1, hash, at, hash, expiry, at, lease));
-        await using (var setup = database.Context())
+        await using (var setup = await HistoricalReleaseModel.OpenAtAsync(database, priorAmbiguousVerification ? "20261104040000_Governance24AckVerification" : "20261104030000_Governance24LeaseIssuance"))
         {
-            await setup.GetService<IMigrator>().MigrateAsync(priorAmbiguousVerification ? "20261104040000_Governance24AckVerification" : "20261104030000_Governance24LeaseIssuance");
             // Deliberately synthetic old-schema facts exercise migration and
             // status semantics; they do not assert a real signature or gateway.
             await setup.Database.OpenConnectionAsync();
@@ -3867,9 +3871,8 @@ public sealed class Governance24MigrationTests
         var instance = Guid.NewGuid(); var generationA = Guid.NewGuid(); var generationB = Guid.NewGuid(); var badId = Guid.NewGuid();
         var node = new GatewayNode { EnvironmentId = first.Id, NodeName = "bad-scope", IdentityHash = new string('a', 64), InstanceId = instance.ToString() };
         var at = DateTimeOffset.UtcNow; at = at.AddTicks(-(at.Ticks % 10));
-        await using (var setup = database.Context())
+        await using (var setup = await HistoricalReleaseModel.OpenAtAsync(database, "20261104030000_Governance24LeaseIssuance"))
         {
-            await setup.GetService<IMigrator>().MigrateAsync("20261104030000_Governance24LeaseIssuance");
             setup.AddRange(org, project, first, second, node,
                 new EnvironmentSecurityInitialization { EnvironmentId = first.Id, ProjectId = project.Id, OrganizationId = org.Id, State = "FreshNonStrict", FreshProofId = Guid.NewGuid() },
                 new EnvironmentSecurityInitialization { EnvironmentId = second.Id, ProjectId = project.Id, OrganizationId = org.Id, State = "FreshNonStrict", FreshProofId = Guid.NewGuid() });

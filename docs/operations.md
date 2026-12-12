@@ -4,7 +4,7 @@
 
 ## 环境与固定依赖
 
-.NET SDK 10.0.401，目标 .NET 10，EF Core 10.0.12、Npgsql 10.0.3、YARP 2.3.0、StackExchange.Redis 3.3.1；所有 NuGet 使用集中版本及 packages.lock.json。React 19.2、TypeScript 5.9.3、Vite 6.4.3、Tabler 3.48，前端用 pnpm-lock.yaml 锁定。固定镜像摘要以 deploy/compose.test.yml 和 deploy/compose.e2e.yml 为准，不能把标签最新版本替代锁定摘要而不回归。
+.NET SDK 10.0.405，目标 .NET 10，EF Core 10.0.12、Npgsql 10.0.3、YARP 2.3.0、StackExchange.Redis 3.3.1；所有 NuGet 使用集中版本及 packages.lock.json。React 19.2、TypeScript 5.9.3、Vite 6.4.3、Tabler 3.48，前端用 pnpm-lock.yaml 锁定。固定镜像摘要以 deploy/compose.test.yml 和 deploy/compose.e2e.yml 为准，不能把标签最新版本替代锁定摘要而不回归。
 
 测试 Compose 使用固定 SDK 镜像与源码挂载；[运行镜像构建](../scripts/runtime/build.mjs)和[运行部署](../deploy/compose.runtime.yml)另有固定源码的应用镜像流程，不能把所有安装都称为 SDK 挂载模式。仓库也已有观测组件与配置，但这些实现及本机 loopback 验证不代表企业生产镜像、TLS/HA、外部密钥管理或容量已验收。
 

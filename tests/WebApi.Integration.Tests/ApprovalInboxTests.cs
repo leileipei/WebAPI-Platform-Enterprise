@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using WebApi.Contracts.Common;
 using WebApi.Contracts.Comparisons;
@@ -28,6 +29,127 @@ public sealed class ApprovalInboxTests(ITestOutputHelper output)
 
     private static async Task<ApprovalInboxPageDto> InboxAsync(HttpClient client, string view) =>
         (await client.GetFromJsonAsync<ApprovalInboxPageDto>($"/api/v1/approvals?view={view}"))!;
+
+    [Theory]
+    [InlineData(null,24)]
+    [InlineData("6",6)]
+    public async Task ApprovalDeadlineIsFrozenAtSubmissionAndExpiredFilterKeepsTheOriginalScope(string? configuredHours,int expectedHours)
+    {
+        await using var api=new ApiFixture();
+        await api.InitializeAsync(builder=>builder.Configuration["Approval:SlaHours"]=configuredHours);
+        await api.SeedReleaseAsync();
+        using var login=await api.LoginAsync();
+        login.EnsureSuccessStatusCode();
+        var release=await api.CreateSubmittedReleaseAsync();
+        var reviewer=await api.NewReviewerAsync("ApiApprover");
+        var row=Assert.Single((await InboxAsync(reviewer.Client,"PendingMine")).Page.Items);
+        Assert.NotNull(row.ApprovalStartedAt);
+        Assert.Equal(row.ApprovalStartedAt.Value.AddHours(expectedHours),row.ApprovalDueAt);
+        Assert.False(row.IsOverdue);
+        var filter=Filter() with {Status="Expired"};
+        await using var db=api.Context();
+        var auth=new AuthorizationService(db);
+        var actor=new ActorContext(reviewer.User.Id,"sla-boundary");
+        var current=row.ApprovalDueAt!.Value;
+        foreach(var (at,expected) in new[]{(current.AddMilliseconds(-1),0),(current,1)}){
+            var inbox=new ApprovalInboxService(db,new(db,auth),auth,new(db),clock:new InboxClock(at));
+            var result=await inbox.ListAsync(filter,actor,CancellationToken.None);
+            Assert.Equal(expected,result.Page.Total);
+            if(expected==1)Assert.True(Assert.Single(result.Page.Items).IsOverdue);
+        }
+        await db.Set<ReleaseRecord>().Where(r=>r.Id==release).ExecuteUpdateAsync(set=>set
+            .SetProperty(r=>r.ApprovalStartedAt,current.AddHours(-7)).SetProperty(r=>r.ApprovalDueAt,DateTimeOffset.UtcNow.AddMinutes(-1)));
+        var expired=$"/api/v1/approvals?view=AllVisible&status=Expired&environmentId={api.Environment.Id}";
+        Assert.Equal(release,Assert.Single((await reviewer.Client.GetFromJsonAsync<ApprovalInboxPageDto>(expired))!.Page.Items).Id);
+        using var hidden=await reviewer.Client.GetAsync(expired.Replace(api.Environment.Id.ToString(),Guid.NewGuid().ToString()));
+        Assert.Equal(HttpStatusCode.NotFound,hidden.StatusCode);
+        await db.Set<ReleaseRecord>().Where(r=>r.Id==release).ExecuteUpdateAsync(set=>set.SetProperty(r=>r.Status,"Rejected"));
+        Assert.Empty((await reviewer.Client.GetFromJsonAsync<ApprovalInboxPageDto>(expired))!.Page.Items);
+    }
+
+    private sealed class InboxClock(DateTimeOffset instant):TimeProvider
+    {
+        public DateTimeOffset Instant {get;set;}=instant;
+        public override DateTimeOffset GetUtcNow()=>Instant;
+    }
+
+    [Fact]
+    public async Task OverdueApprovalRemainsActionableThroughBothSteps()
+    {
+        var clock=new InboxClock(DateTimeOffset.UtcNow);
+        await using var api=new ApiFixture();
+        await api.InitializeAsync(builder=>{
+            builder.Configuration["Approval:SlaHours"]=null;
+            builder.Services.AddSingleton<TimeProvider>(clock);
+        });
+        await api.SeedReleaseAsync();
+        using var login=await api.LoginAsync();login.EnsureSuccessStatusCode();
+        var id=await api.CreateSubmittedReleaseAsync();
+        DateTimeOffset started,due;
+        await using(var db=api.Context())
+        {
+            var saved=await db.Set<ReleaseRecord>().AsNoTracking().SingleAsync(r=>r.Id==id);
+            Assert.NotNull(saved.ApprovalStartedAt);Assert.NotNull(saved.ApprovalDueAt);
+            started=saved.ApprovalStartedAt.Value;due=saved.ApprovalDueAt.Value;
+            Assert.Equal(started.AddHours(24),due);
+        }
+        clock.Instant=due.AddMinutes(1);
+        var first=await api.NewReviewerAsync("ApiApprover");
+        var second=await api.NewReviewerAsync("SecurityReviewer");
+        const string expired="/api/v1/approvals?view=PendingMine&status=Expired";
+        var firstRow=Assert.Single((await first.Client.GetFromJsonAsync<ApprovalInboxPageDto>(expired))!.Page.Items);
+        Assert.Equal(id,firstRow.Id);Assert.True(firstRow.IsOverdue);Assert.True(firstRow.ApprovalEligibility.CanAct);Assert.Equal(1,firstRow.ApprovalEligibility.CurrentStepOrder);
+        using var firstApproval=await ApiFixture.CommandAsync(first.Client,$"/api/v1/releases/{id}/approve",new{comment="逾期后一级审批"});
+        firstApproval.EnsureSuccessStatusCode();Assert.Equal("WaitingApproval",(await firstApproval.Content.ReadFromJsonAsync<ReleaseDto>())!.State);
+        Assert.Empty((await first.Client.GetFromJsonAsync<ApprovalInboxPageDto>(expired))!.Page.Items);
+        var secondRow=Assert.Single((await second.Client.GetFromJsonAsync<ApprovalInboxPageDto>(expired))!.Page.Items);
+        Assert.Equal(id,secondRow.Id);Assert.True(secondRow.IsOverdue);Assert.True(secondRow.ApprovalEligibility.CanAct);Assert.Equal(2,secondRow.ApprovalEligibility.CurrentStepOrder);Assert.Equal(due,secondRow.ApprovalDueAt);
+        using var secondApproval=await ApiFixture.CommandAsync(second.Client,$"/api/v1/releases/{id}/approve",new{comment="逾期后二级审批"});
+        secondApproval.EnsureSuccessStatusCode();Assert.Equal("Ready",(await secondApproval.Content.ReadFromJsonAsync<ReleaseDto>())!.State);
+        Assert.Empty((await second.Client.GetFromJsonAsync<ApprovalInboxPageDto>("/api/v1/approvals?view=AllVisible&status=Expired"))!.Page.Items);
+        await using var check=api.Context();var ready=await check.Set<ReleaseRecord>().SingleAsync(r=>r.Id==id);
+        Assert.Equal("Ready",ready.Status);Assert.Equal(started,ready.ApprovalStartedAt);Assert.Equal(due,ready.ApprovalDueAt);
+        Assert.Equal(2,await check.Set<ApprovalTask>().CountAsync(t=>t.ReleaseId==id&&t.Status=="Approved"));
+    }
+
+    [Fact]
+    public async Task ConfigurationChangeKeepsFrozenDeadlineAndDoesNotBackfillLegacyNull()
+    {
+        string? configuredHours=null;
+        await using var api=new ApiFixture();
+        await api.InitializeAsync(builder=>builder.Configuration["Approval:SlaHours"]=configuredHours);
+        await api.SeedReleaseAsync();
+        using var login=await api.LoginAsync();login.EnsureSuccessStatusCode();
+        var first=await api.CreateSubmittedReleaseAsync();
+        DateTimeOffset started,due;Guid legacy;
+        await using(var db=api.Context())
+        {
+            var saved=await db.Set<ReleaseRecord>().SingleAsync(r=>r.Id==first);
+            Assert.NotNull(saved.ApprovalStartedAt);Assert.NotNull(saved.ApprovalDueAt);
+            started=saved.ApprovalStartedAt.Value;due=saved.ApprovalDueAt.Value;
+            Assert.Equal(started.AddHours(24),due);
+            var historical=Copy(saved,api.Environment.Id);legacy=historical.Id;db.Add(historical);
+            var flow=await db.Set<ApprovalTask>().Where(t=>t.ReleaseId==first).Select(t=>t.FlowId).FirstAsync();
+            AddSeats(db,flow,legacy);await db.SaveChangesAsync();
+        }
+        configuredHours="6";
+        await api.RestartServerAsync();
+        var next=await api.CreateSubmittedReleaseAsync();
+        var reviewer=await api.NewReviewerAsync("ApiApprover");
+        var rows=(await InboxAsync(reviewer.Client,"AllVisible")).Page.Items;
+        Assert.Equal(due,Assert.Single(rows,r=>r.Id==first).ApprovalDueAt);
+        var historicalRow=Assert.Single(rows,r=>r.Id==legacy);
+        Assert.Null(historicalRow.ApprovalStartedAt);Assert.Null(historicalRow.ApprovalDueAt);Assert.False(historicalRow.IsOverdue);
+        using var legacyApproval=await ApiFixture.CommandAsync(reviewer.Client,$"/api/v1/releases/{legacy}/approve",new{comment="历史无截止时间申请继续审批"});
+        legacyApproval.EnsureSuccessStatusCode();
+        await using var check=api.Context();
+        var frozen=await check.Set<ReleaseRecord>().SingleAsync(r=>r.Id==first);
+        Assert.Equal(started,frozen.ApprovalStartedAt);Assert.Equal(due,frozen.ApprovalDueAt);
+        var changed=await check.Set<ReleaseRecord>().SingleAsync(r=>r.Id==next);
+        Assert.NotNull(changed.ApprovalStartedAt);Assert.Equal(changed.ApprovalStartedAt.Value.AddHours(6),changed.ApprovalDueAt);
+        var old=await check.Set<ReleaseRecord>().SingleAsync(r=>r.Id==legacy);
+        Assert.Equal("WaitingApproval",old.Status);Assert.Null(old.ApprovalStartedAt);Assert.Null(old.ApprovalDueAt);
+    }
 
     [Fact]
     public async Task FirstStepRejectionEndsApprovalWithoutConsumingTheNextSeat()

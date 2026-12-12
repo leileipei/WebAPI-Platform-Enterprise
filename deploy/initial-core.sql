@@ -146,7 +146,10 @@ DECLARE
         '20261119123000_LegacyGlobalRevocationInheritance',
         '20261119140000_FormalCredentialRotation',
         '20261119150000_FormalRotationDecision',
-        '20261123010000_ReleasePublicationOutcomes'
+        '20261123010000_ReleasePublicationOutcomes',
+        '20261204010000_EnvironmentGatewayVersion',
+        '20261204012000_SnapshotBuildLifecycle',
+        '20261204014000_ApprovalServiceLevel'
     ];
     expected_fingerprints CONSTANT text[] := ARRAY[
         'fe52425b83f9af0a549474b72f66d9fa289e21439476cad5c55b3915d186abf7',
@@ -189,7 +192,10 @@ DECLARE
         'e27916f774c0798661f069145ba10f96611c575ef53f77580b4067c29ee1f60f',
         'ebcfb6d59e33e69c00d447897f707b3b874b7bbbac1a5e3b499f7816fdbbfec0',
         '32a2230df07e54a40c3233c265c71abbb65fed42aacc7d9776f0245acba5e677',
-        '32a2230df07e54a40c3233c265c71abbb65fed42aacc7d9776f0245acba5e677'
+        '32a2230df07e54a40c3233c265c71abbb65fed42aacc7d9776f0245acba5e677',
+        'e5d33dc2e64fae529613cdcb23973a607cc4a749a18b5cfa09a4d1ba0710e395',
+        'e9db249fd70833968ecc4bf3039c7a41af8fc78c86503c51f973c87de161fb07',
+        '2e7449f5e81fef9d9458a364065d08318ca02f7fc1ea4bf85a70ddb28fecc448'
     ];
     applied text[] := ARRAY[]::text[];
     actual_fingerprint text;
@@ -7321,6 +7327,73 @@ BEGIN
 END $EF$;
 -- WEBAPI_MIGRATION_END 41
 
+-- WEBAPI_MIGRATION_START 42
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261204010000_EnvironmentGatewayVersion') THEN
+ALTER TABLE environments ADD expected_gateway_version varchar(64);
+        INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
+        VALUES ('20261204010000_EnvironmentGatewayVersion', '10.0.12');
+    END IF;
+END $EF$;
+-- WEBAPI_MIGRATION_END 42
+
+-- WEBAPI_MIGRATION_START 43
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261204012000_SnapshotBuildLifecycle') THEN
+ALTER TABLE release_records ADD snapshot_build_version bigint;
+WITH queued AS (
+    SELECT id, environment_id, row_number() OVER (PARTITION BY environment_id ORDER BY created_at,id) AS ordinal
+    FROM release_records WHERE release_type='publish' AND status='Building'
+)
+UPDATE release_records r SET snapshot_build_version=q.ordinal+COALESCE(
+    (SELECT max(v.version_no) FROM gateway_config_versions v WHERE v.environment_id=q.environment_id),0)
+FROM queued q WHERE q.id=r.id;
+
+UPDATE gateway_config_versions v SET status='Validated'
+WHERE v.status='Publishing' AND EXISTS (SELECT 1 FROM gateway_config_snapshots s WHERE s.config_version_id=v.id)
+  AND EXISTS (SELECT 1 FROM release_records r WHERE r.environment_id=v.environment_id
+    AND r.to_config_version=v.version_no AND r.deployment_sequence>0 AND r.status='Publishing');
+
+-- A failed attempt to redeploy historical bytes need not have undone their earlier publication.
+WITH confirmed AS (
+    SELECT v.id,v.environment_id,max(r.deployment_sequence) AS last_sequence,min(r.completed_at) AS first_published
+    FROM gateway_config_versions v JOIN release_records r
+      ON r.environment_id=v.environment_id AND r.to_config_version=v.version_no
+    WHERE r.status IN ('Succeeded','RolledBack') AND r.deployment_sequence>0 AND r.completed_at IS NOT NULL
+      AND EXISTS (SELECT 1 FROM gateway_config_snapshots s WHERE s.config_version_id=v.id)
+      AND (SELECT count(*) FROM release_targets t WHERE t.release_id=r.id)>=2
+      AND NOT EXISTS (SELECT 1 FROM release_targets t WHERE t.release_id=r.id AND NOT EXISTS
+        (SELECT 1 FROM gateway_acks a WHERE a.release_id=r.id AND a.node_id=t.node_id AND a.instance_id=t.instance_id
+           AND a.success AND a.deployment_sequence=r.deployment_sequence AND a.config_version=v.version_no AND a.payload_hash=v.snapshot_hash))
+    GROUP BY v.id,v.environment_id
+), ranked AS (
+    SELECT *,max(last_sequence) OVER (PARTITION BY environment_id) AS current_sequence FROM confirmed
+)
+UPDATE gateway_config_versions v
+SET status=CASE WHEN confirmed.last_sequence=confirmed.current_sequence THEN 'Published' ELSE 'Superseded' END,
+    published_at=COALESCE(v.published_at,confirmed.first_published)
+FROM ranked confirmed WHERE confirmed.id=v.id;
+        INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
+        VALUES ('20261204012000_SnapshotBuildLifecycle', '10.0.12');
+    END IF;
+END $EF$;
+-- WEBAPI_MIGRATION_END 43
+
+-- WEBAPI_MIGRATION_START 44
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261204014000_ApprovalServiceLevel') THEN
+ALTER TABLE release_records ADD approval_started_at timestamptz;
+ALTER TABLE release_records ADD approval_due_at timestamptz;
+        INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
+        VALUES ('20261204014000_ApprovalServiceLevel', '10.0.12');
+    END IF;
+END $EF$;
+-- WEBAPI_MIGRATION_END 44
+
+
 
 
 DO $WEBAPI_MIGRATION_RECEIPT$
@@ -7353,7 +7426,7 @@ BEGIN
         historical_sql_hash,build_hash,recorded_at)
     VALUES(
         attempt,'Sql',NULLIF(pg_catalog.current_setting('webapi.migration_source_version'),''),
-        '20261123010000_ReleasePublicationOutcomes',
+        '20261204014000_ApprovalServiceLevel',
         CASE WHEN cluster IS NULL OR database_oid IS NULL THEN 'Unknown' ELSE 'Observed' END,
         CASE WHEN database_oid IS NULL THEN NULL ELSE cluster END,
         CASE WHEN cluster IS NULL OR database_oid IS NULL THEN NULL ELSE pg_catalog.current_database() END,

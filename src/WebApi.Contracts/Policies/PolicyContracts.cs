@@ -4,7 +4,7 @@ public sealed record PolicyScopeRequest(Guid OrganizationId, Guid? ProjectId = n
 public sealed record SavePolicyRequest(string Name, string Type, string Config, bool Enabled = true);
 public sealed record CopyPolicyRequest(string Name, Guid? TargetProjectId);
 public sealed record PolicyDto(Guid Id, Guid OrganizationId, Guid? ProjectId, string Name, string Type,
-    string Config, bool Enabled, long VersionNo);
+    string Config, bool Enabled, long VersionNo, bool? HasProductionRoutes=null);
 public sealed record PolicyBindingInput(Guid PolicyId, int Priority);
 public sealed record SaveRoutePoliciesRequest(IReadOnlyList<PolicyBindingInput> Bindings);
 public sealed record PolicyBindingDto(Guid PolicyId, int Priority, PolicyDto Policy);

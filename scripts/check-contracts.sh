@@ -137,7 +137,7 @@ run_compose up -d --wait "${postgres_services[@]}" redis
 run_compose run "${sdk_options[@]}" sdk bash -c '
   set -euo pipefail
   mkdir -p /test-src /root/.nuget/packages
-  tar --exclude=bin --exclude=obj --exclude=node_modules -cf - -C /workspace Directory.Build.props Directory.Packages.props WebApi.Enterprise.sln .config src tests third_party deploy scripts tools | tar -xf - -C /test-src
+  tar --exclude=bin --exclude=obj --exclude=node_modules -cf - -C /workspace global.json Directory.Build.props Directory.Packages.props WebApi.Enterprise.sln .config src tests third_party deploy scripts tools | tar -xf - -C /test-src
   if [ -d /nuget-seed ]; then cp -a /nuget-seed/. /root/.nuget/packages/; fi
   cd /test-src
   dotnet restore WebApi.Enterprise.sln --locked-mode

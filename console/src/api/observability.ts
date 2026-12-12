@@ -6,7 +6,7 @@ export type ObservationEnvelope<T>={sourceState:SourceState;range:TimeRange;obse
 export type MetricFilter={apiId?:string;applicationId?:string;destinationId?:string;groupBy?:string;page?:number;pageSize?:number;sortBy?:string};
 export type MetricValue={metric:string;value:number|null;unit:string;sampleCount:number;state:SourceState};
 export type MetricPoint={time:string;value:number|null};
-export type MetricsDto={kpis:MetricValue[];trends:Record<string,MetricPoint[]>;groups:{key:string;name:string;values:MetricValue[]}[];totalGroups:number;page:number;pageSize:number;nodeHealth:{nodeName:string;environmentId:string;health:string;destinations:{clusterId:string;destinationId:string;health:string}[]}[]};
+export type MetricsDto={lastApplicationRequestAt?:string|null;kpis:MetricValue[];trends:Record<string,MetricPoint[]>;groups:{key:string;name:string;values:MetricValue[]}[];totalGroups:number;page:number;pageSize:number;nodeHealth:{nodeName:string;environmentId:string;health:string;destinations:{clusterId:string;destinationId:string;health:string;clusterName?:string|null}[]}[]};
 export function observationQuery(scope:ObservationScopeRequest,range:TimeRange,filter:Record<string,unknown>){const p=new URLSearchParams();for(const [k,v]of Object.entries({...scope,...range,...filter}))if(v!==undefined&&v!==null&&v!=='')p.set(k,String(v));return p.toString();}
 export function loadMetrics(scope:ObservationScopeRequest,range:TimeRange,filter:MetricFilter,signal:AbortSignal){return apiRequest<ObservationEnvelope<MetricsDto>>('/observability/'+(filter.apiId?`apis/${filter.apiId}/metrics`:'metrics')+'?'+observationQuery(scope,range,filter),{signal});}
 export type CursorPage<T>={items:T[];nextCursor:string|null;truncated:boolean};

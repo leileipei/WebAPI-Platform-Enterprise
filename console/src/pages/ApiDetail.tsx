@@ -1,3 +1,5 @@
+import {ApiBusinessTab} from './ApiBusinessTabs';
+import {Routes} from './Routes';
 import {ApiOverview} from './ApiOverview';
 import {ApiAccessPanel} from '../environments/ApiAccessPanel';
 import {useEffect,useLayoutEffect,useRef,useState} from 'react';import {apiRequest} from '../api/client';import {apiDetailPath,apiInWorkspace,isEditableVersion,type ApiDetail,type Version} from '../api/catalog';import {useWorkspace,Link,allowNavigation} from '../Shell';import {useSession} from '../auth/SessionProvider';import {Editor,Table,Feedback,type Field} from '../ui';import {apiFields} from './ApiCatalog';import {SchemaEditor} from './SchemaEditor';
@@ -93,7 +95,7 @@ function VersionOpenApi({version}:{version:Version}){
 
 export function ApiDetailContent({id,remote,wizard}:{id:string;remote:ProjectApiRemote;wizard?:WizardVersion}){
  const ws=useWorkspace(),{can}=useSession();
- const [tab,setTab]=useState('versions'),[selected,setSelected]=useState('');
+ const [tab,setTab]=useState(wizard?'versions':'overview'),[selected,setSelected]=useState('');
  const [edit,setEdit]=useState<EditTarget>(),[retiring,setRetiring]=useState<Version>();
  const [lifetime]=useState(()=>new AbortController());
  useEffect(()=>()=>lifetime.abort(),[lifetime]);
@@ -134,8 +136,8 @@ export function ApiDetailContent({id,remote,wizard}:{id:string;remote:ProjectApi
    else remote.reload();
  }
 
-return <><div className="breadcrumb"><Link to="/apis">API 目录</Link> / 详情</div><div className="page-head"><div><h1>{d?.api.name||'API 详情'}</h1><p>{d?.api.code}　工作修订 {d?.workingRevision??'—'}</p></div><div className="actions">{can('metrics.read',ws.scope)&&<Link to={'/observability/apis/'+id}>运行监控</Link>}<button className="btn" disabled={!mayEditApi} onClick={()=>d&&setEdit({kind:'api',revision:d.workingRevision})}>编辑 API</button>{!remote.readOnly&&d&&['api.read','api.version.read','api.schema.read'].every(code=>can(code,scope))&&<Link to={'/apis/'+id+'/versions/compare'}>版本比较与评审</Link>}{!remote.readOnly&&<Link to={'/apis/'+id+'/wizard'}>配置与发布向导 →</Link>}</div></div><Feedback {...remote}/>{d&&<><div className="metric-grid"><div className="card metric"><small>工作修订</small><strong>{d.workingRevision}</strong></div><div className="card metric"><small>当前环境节点一致配置版本</small><strong>{d.runningConfigVersion[ws.environmentId]??'不一致 / 未运行'}</strong></div><div className="card metric"><small>API 版本数量</small><strong>{d.versions.length}</strong></div><div className="card metric"><small>待处理发布</small>{pendingReleaseId?<Link to={'/releases/'+pendingReleaseId}>查看发布</Link>:<strong>—</strong>}</div></div>{detailCurrent&&!wizard&&<ApiOverview key={JSON.stringify([id,ws.organizationId,ws.projectId,ws.environmentId])} apiId={id}/>}<ApiAccessPanel environmentId={ws.environmentId} apiId={id} versionId={v?.id}/><div className="tabs">{[['versions','版本'],['parameters','参数'],['schemas','Schema'],['openapi','OpenAPI']].map(([key,title])=><button key={key} className={tab===key?'active':''} onClick={()=>{if(allowNavigation())setTab(key);}}>{title}</button>)}</div><div className="card">
- {tab==='versions'?<>
+return <><div className="breadcrumb"><Link to="/apis">API 目录</Link> / 详情</div><div className="page-head"><div><h1>{d?.api.name||'API 详情'}</h1><p>{d?.api.code}　工作修订 {d?.workingRevision??'—'}</p></div><div className="actions">{can('metrics.read',ws.scope)&&<Link to={'/observability/apis/'+id}>运行监控</Link>}<button className="btn" disabled={!mayEditApi} onClick={()=>d&&setEdit({kind:'api',revision:d.workingRevision})}>编辑 API</button>{!remote.readOnly&&d&&['api.read','api.version.read','api.schema.read'].every(code=>can(code,scope))&&<Link to={'/apis/'+id+'/versions/compare'}>版本比较与评审</Link>}{!remote.readOnly&&<Link to={'/apis/'+id+'/wizard'}>配置与发布向导 →</Link>}</div></div><Feedback {...remote}/>{d&&<><div className="metric-grid"><div className="card metric"><small>工作修订</small><strong>{d.workingRevision}</strong></div><div className="card metric"><small>当前环境节点一致配置版本</small><strong>{d.runningConfigVersion[ws.environmentId]??'不一致 / 未运行'}</strong></div><div className="card metric"><small>API 版本数量</small><strong>{d.versions.length}</strong></div><div className="card metric"><small>待处理发布</small>{pendingReleaseId?<Link to={'/releases/'+pendingReleaseId}>查看发布</Link>:<strong>—</strong>}</div></div>{detailCurrent&&!wizard&&tab==='overview'&&<ApiOverview key={JSON.stringify([id,ws.organizationId,ws.projectId,ws.environmentId])} apiId={id}/>}<ApiAccessPanel environmentId={ws.environmentId} apiId={id} versionId={v?.id}/><div className="tabs">{[...(!wizard?[['overview','总览']]:[]),['versions','版本'],...(!wizard?[['routes','路由']]:[]),['parameters','参数'],['schemas','Schema'],['openapi','OpenAPI'],...(!wizard?[['monitor','监控'],['callers','调用方'],['releases','发布记录']]:[])].map(([key,title])=><button key={key} className={tab===key?'active':''} onClick={()=>{if(allowNavigation())setTab(key);}}>{title}</button>)}</div><div className="card">
+ {tab==='versions'||tab==='overview'?<>
    <div className="filter-bar"><button className="btn primary" disabled={!mayWriteVersions} onClick={()=>setEdit({kind:'new-version'})}>＋ 新建版本</button></div>
    <Table rows={d.versions} columns={[['version','版本号'],['status','状态'],['changeType','变更类型'],['revision','修订'],['sealedAt','封存时间']]} actions={row=><>
     <button className="text-btn" disabled={!canSelect(row)} onClick={()=>{if(chooseVersion(row))setTab('parameters');}}>定义</button>
@@ -145,11 +147,11 @@ return <><div className="breadcrumb"><Link to="/apis">API 目录</Link> / 详情
      onClick={()=>{if(chooseVersion(row))setEdit({kind:'version',versionId:row.id,revision:row.revision,readable,initial:versionInput(row,readable)});}}>编辑</button>
    </>}/>
    <VersionTimeline versions={d.versions}/>
- </>:v?<>
+ </>:tab==='monitor'||tab==='callers'||tab==='releases'?(detailCurrent?<ApiBusinessTab key={JSON.stringify([tab,id,ws.environmentId])} apiId={id} tab={tab}/>:<p className="notice">请选择此 API 所属项目与环境。</p>):v?<>
    {!wizard&&<div className="filter-bar"><label>API 版本 <select value={v.id} onChange={e=>{if(allowNavigation())setSelected(e.target.value);}}>
     {d.versions.map(x=><option key={x.id} value={x.id}>{x.version} · {x.status}</option>)}
    </select></label></div>}
-   {tab==='openapi'?(detailReadable&&(readable&&v.apiId===id?<VersionOpenApi key={v.id+'-'+v.revision} version={v}/>:<p className="notice">缺少此 API 的契约读取权限。</p>)):
+   {tab==='routes'?(detailCurrent&&can('route.read',ws.scope)?<Routes key={v.id+ws.environmentId} target={{api:d.api,version:v,environmentId:ws.environmentId}}/>:<p className="notice">缺少当前环境的路由读取权限。</p>):tab==='openapi'?(detailReadable&&(readable&&v.apiId===id?<VersionOpenApi key={v.id+'-'+v.revision} version={v}/>:<p className="notice">缺少此 API 的契约读取权限。</p>)):
     <SchemaEditor key={v.id+tab} version={v} kind={tab as 'parameters'|'schemas'} detail={d} checking={!detailReadable} readOnly={remote.readOnly} reloadVersion={reloadVersion}/>}
  </>:<div className="empty">请先创建 API 版本</div>}
  </div></>}

@@ -45,7 +45,8 @@ export function inspectUsageCheckpoint(bytes) {
 }
 
 export async function inspectUsageBackups(directory,volumes) {
-  assert(Array.isArray(volumes)&&volumes.length<=32);
+  // The largest supported installation includes eight pipeline stages, notifications and all optional stores.
+  assert(Array.isArray(volumes)&&volumes.length<=34&&new Set(volumes).size===volumes.length,'Invalid backup volume inventory');
   const result={schemaVersion:1,volumes:{}};
   for(const name of volumes.filter(v=>/^(?:lkg-[ab]|delivery-lkg-[ab]|pipeline-stage-[1-8]-lkg-[ab])$/.test(v))) {
     const archive=path.join(directory,name+'.tar');await safeFile(archive);

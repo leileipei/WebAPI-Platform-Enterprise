@@ -82,25 +82,42 @@ public sealed class VersionContractSourceService(WebApiDbContext db,Authorizatio
     }
     internal async Task<VersionContractState> LoadAsync(ApiVersion version,CancellationToken ct)
     {
-        var row=await db.Set<ApiVersionContractSources>().AsNoTracking().SingleOrDefaultAsync(x=>x.ApiVersionId==version.Id,ct);
-        if(row is not null){
-            var bundle=ContractBundleCodec.Decode(row.BundleJson);if(bundle.Hash!=row.BundleHash)throw Invalid("contract_bundle_tampered","固定来源包哈希不匹配。");
-            ContractSourceMetadata metadata;try{metadata=JsonSerializer.Deserialize<ContractSourceMetadata>(row.SourcesJson,JsonOptions)??throw new JsonException();}catch(JsonException){throw Invalid("contract_source_stale","来源元数据无法核对，请重新导入。");}
-            if(metadata.Definitions is null||metadata.Documents is null||metadata.VersionDocumentHash!=DocumentHash(version.OpenapiDocument))throw Invalid("contract_source_stale","版本文档与来源元数据不一致，请重新导入。");
-            if(!Enum.TryParse<ContractDialect>(row.Dialect,out var dialect)||dialect!=bundle.Documents.Single(x=>x.Source.LogicalUri==bundle.RootUri).Dialect)throw Invalid("contract_dialect_mismatch","来源方言不一致。");
-            return new(bundle,metadata,row.SourcePolicyRevision);
-        }
+        var stored = await LoadStoredAsync(version, ct);
+        if (stored is not null) return stored;
         var root=version.OpenapiDocument??EmptyRoot(null,version.Version);
         var document=new ContractDocumentReader().Read(new(RootUri(version.Id),root,"json"),new(),ct);
         var legacy=ContractBundleCodec.Create(document.Source.LogicalUri,[document]);
         return new(legacy,new(legacy.Documents.Select(d=>new ContractResourceSource(d.Source.LogicalUri,d.Source.Format)).ToArray(),[],DocumentHash(version.OpenapiDocument)),0);
     }
-    public async Task SaveDraftAsync(Guid versionId,ContractBundle bundle,CancellationToken ct)
+    private async Task<VersionContractState?> LoadStoredAsync(ApiVersion version, CancellationToken ct)
+    {
+        var row = await db.Set<ApiVersionContractSources>().AsNoTracking().SingleOrDefaultAsync(x => x.ApiVersionId == version.Id, ct);
+        if (row is null) return null;
+        var bundle = ContractBundleCodec.Decode(row.BundleJson);
+        if (bundle.Hash != row.BundleHash) throw Invalid("contract_bundle_tampered", "固定来源包哈希不匹配。");
+        ContractSourceMetadata metadata;
+        try { metadata = JsonSerializer.Deserialize<ContractSourceMetadata>(row.SourcesJson, JsonOptions) ?? throw new JsonException(); }
+        catch (JsonException) { throw Invalid("contract_source_stale", "来源元数据无法核对，请重新导入。"); }
+        if (metadata.Definitions is null || metadata.Documents is null || metadata.VersionDocumentHash != DocumentHash(version.OpenapiDocument))
+            throw Invalid("contract_source_stale", "版本文档与来源元数据不一致，请重新导入。");
+        if (!Enum.TryParse<ContractDialect>(row.Dialect, out var dialect) || dialect != bundle.Documents.Single(x => x.Source.LogicalUri == bundle.RootUri).Dialect)
+            throw Invalid("contract_dialect_mismatch", "来源方言不一致。");
+        return new(bundle, metadata, row.SourcePolicyRevision);
+    }
+    internal async Task<IReadOnlyList<Guid>> PreviouslySyncedParameterIdsAsync(ApiVersion version, CancellationToken ct)
+    {
+        var stored = await LoadStoredAsync(version, ct);
+        // Legacy drafts without source metadata have no recorded document-owned parameters.
+        return stored is null ? [] : DocumentParameterIds(stored);
+    }
+    internal static IReadOnlyList<Guid> DocumentParameterIds(VersionContractState state)=>state.Metadata.SyncedParameterIds??
+        state.Metadata.Definitions.Where(origin=>origin.Kind=="parameter"&&!IsIndependentSource(state.Bundle,origin)).Select(origin=>origin.Id).ToArray();
+    public async Task SaveDraftAsync(Guid versionId,ContractBundle bundle,CancellationToken ct,IReadOnlyList<Guid>? syncedParameterIds=null)
     {
         if(db.Database.CurrentTransaction is null)throw new InvalidOperationException("Source writes require the catalog transaction.");
         var version=db.Set<ApiVersion>().Local.SingleOrDefault(x=>x.Id==versionId)??await db.Set<ApiVersion>().SingleAsync(x=>x.Id==versionId,ct);CatalogService.RequireDraft(version);ContractBundleCodec.Verify(bundle);
         var row=await Row(versionId,ct);row.BundleJson=ContractBundleCodec.Encode(bundle);row.BundleHash=bundle.Hash;row.Dialect=bundle.Documents.Single(x=>x.Source.LogicalUri==bundle.RootUri).Dialect.ToString();row.SourcePolicyRevision=0;
-        row.SourcesJson=JsonSerializer.Serialize(new ContractSourceMetadata(bundle.Documents.Select(d=>new ContractResourceSource(d.Source.LogicalUri,d.Source.Format)).ToArray(),[],DocumentHash(version.OpenapiDocument)),JsonOptions);
+        row.SourcesJson=JsonSerializer.Serialize(new ContractSourceMetadata(bundle.Documents.Select(d=>new ContractResourceSource(d.Source.LogicalUri,d.Source.Format)).ToArray(),[],DocumentHash(version.OpenapiDocument),syncedParameterIds),JsonOptions);
     }
     internal async Task<IReadOnlyList<MaintainedDefinition>> DefinitionsAsync(Guid id,CancellationToken ct)
     {

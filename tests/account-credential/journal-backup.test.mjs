@@ -11,3 +11,21 @@ test('clone restoration refuses a live usage journal until per-owner collector r
 test('restore cannot omit an existing required LKG tar from the hashed manifest to bypass queue checks',()=>{assert.equal(typeof api.usageRestoreVolumeNames,'function');assert.throws(()=>api.usageRestoreVolumeNames({files:{'lkg-a.tar':'a'.repeat(64)}},['lkg-a','lkg-b']),/manifest|hash|volume/i);assert.deepEqual(api.usageRestoreVolumeNames({files:{'lkg-a.tar':'a'.repeat(64),'lkg-b.tar':'b'.repeat(64)}},['lkg-a','lkg-b']),['lkg-a','lkg-b']);});
 test('numeric JSON tokens cannot be substituted with quoted numbers despite a recalculated checksum',()=>{for(const change of [s=>s.replace('"format":1','"format":"1"'),s=>s.replace('"nextSequence":9007199254740993','"nextSequence":"9007199254740993"')]){const f=checkpoint(),raw=change(f.raw),bytes=Buffer.from(raw.slice(0,-1)+',"checksum":"'+digest(raw)+'"}');assert.throws(()=>api.inspectUsageCheckpoint(bytes));}});
 test('journal-bearing restore may proceed only with verified immutable clone-rebind capability',()=>{const release={sourceRevision:'a'.repeat(40),imageId:'sha256:'+'b'.repeat(64),applications:{'gateway/WebApi.Gateway.dll':'c'.repeat(64)}},capability={release,image:{Id:release.imageId,Config:{Labels:{'org.opencontainers.image.revision':release.sourceRevision}}},buildIdentity:{sourceRevision:release.sourceRevision,applications:release.applications,features:['account-password-lifecycle-v1','credential-usage-clone-rebind-v1']}};assert.equal(api.requireSafeUsageCloneRestore({schemaVersion:1,volumes:{'lkg-a':{status:'present'}}},capability),true);capability.buildIdentity.sourceRevision='e'.repeat(40);capability.hasLifecycleSchema=false;assert.throws(()=>api.requireSafeUsageCloneRestore({schemaVersion:1,volumes:{'lkg-a':{status:'present'}}},capability));});
+
+test('all eight pipeline stages with notifications fit the cold backup inventory',async t=>{
+ const {backupVolumeNames,deliveryServices,deliveryVolumeNames}=await import('../../scripts/runtime/acceptance-backup.mjs');
+ const ownerId=randomUUID(),stageGroups=Array.from({length:8},(_,i)=>{
+  const order=i+1,name='pipeline-stage-'+order,common={type:'PipelineStageGroup',order,environmentId:randomUUID()};
+  if(order===1)return {...common,kind:'Source',services:['gateway-a','gateway-b'],volumes:['lkg-a','lkg-b']};
+  if(order===8)return {...common,kind:'Production',services:deliveryServices,volumes:deliveryVolumeNames};
+  return {...common,kind:'Middle',services:[name+'-gateway-a',name+'-gateway-b'],volumes:[name+'-secrets',name+'-lkg-a',name+'-lkg-b']};
+ });
+ const volumes=backupVolumeNames({state:{ownerId},pipeline:{ownerId,stageGroups},delivery:{services:deliveryServices,volumes:deliveryVolumeNames},cacheSupported:true,reportsSupported:true,migrationEvidenceSupported:true,notification:{enabled:true}});
+ assert.equal(volumes.length,34);
+ const dir=await fs.mkdtemp(path.join(tmpdir(),'journal-eight-stages-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+ const empty=path.join(dir,'empty');await fs.mkdir(empty);
+ for(const name of volumes.filter(n=>n.includes('lkg-'))){const archive=path.join(dir,name+'.tar');await exec('tar',['-cf',archive,'-C',empty,'.']);await fs.chmod(archive,0o600);}
+ const inventory=await api.writeUsageBackupInventory(dir,volumes);
+ assert.equal(Object.keys((await api.verifyUsageBackupInventory(dir,volumes,inventory)).volumes).length,16);
+ await assert.rejects(api.inspectUsageBackups(dir,[...volumes,'additional-volume']));
+});

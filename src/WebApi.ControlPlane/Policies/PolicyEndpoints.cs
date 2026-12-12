@@ -32,7 +32,7 @@ public static class PolicyEndpoints
             }
         });
         group.MapGet("/policies/limits",async(Guid organizationId,Guid? projectId,HttpContext ctx,PolicyService service,CancellationToken ct)=>Results.Ok(await service.LimitsAsync(new(organizationId,projectId),ctx.Actor(),ct)));
-        group.MapGet("/policies/{id:guid}",async(Guid id,HttpContext ctx,PolicyService service,CancellationToken ct)=>{var p=await service.GetAsync(id,ctx.Actor(),ct);ctx.Response.Headers.ETag=RevisionTag.Format(p.VersionNo);return Results.Ok(p);});
+        group.MapGet("/policies/{id:guid}",async(Guid id,HttpContext ctx,PolicyService service,CancellationToken ct)=>{var p=await service.GetEditorDetailsAsync(id,ctx.Actor(),ct);ctx.Response.Headers.ETag=RevisionTag.Format(p.VersionNo);return Results.Ok(p);});
         group.MapPut("/policies/{id:guid}",async(Guid id,SavePolicyRequest request,HttpContext ctx,PolicyService service,CancellationToken ct)=>{var p=await service.GetAsync(id,ctx.Actor(),ct);return GovernanceEndpoints.Command(ctx,await service.SaveAsync(new(p.OrganizationId,p.ProjectId),id,request,ctx.Request.Headers.IfMatch,ctx.Actor(),ct));});
         group.MapDelete("/policies/{id:guid}",async(Guid id,HttpContext ctx,PolicyService service,CancellationToken ct)=>{await service.DeleteAsync(id,ctx.Request.Headers.IfMatch,ctx.Actor(),ct);return Results.NoContent();});
         group.MapPost("/policies/{id:guid}/copy",async(Guid id,CopyPolicyRequest request,HttpContext ctx,PolicyService service,CancellationToken ct)=>GovernanceEndpoints.Command(ctx,await service.CopyAsync(id,request,ctx.Actor(),ct)));

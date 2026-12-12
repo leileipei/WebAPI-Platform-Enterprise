@@ -1,3 +1,5 @@
+import {createServer} from 'node:http';
+import {readFile} from 'node:fs/promises';
 // The built console handles login and navigation. The identity provider and API use local fixtures.
 import {after,before,test} from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,7 +16,7 @@ let browser;
 before(async()=>{browser=await chromium.launch({executablePath:process.env.WEBAPI_CHROMIUM_EXECUTABLE});});
 after(async()=>{await browser?.close();});
 
-async function loginPage(t,entry,{mustChangePassword=false,deployment='Acceptance-East'}={}){
+async function loginPage(t,entry,{mustChangePassword=false,deployment='Acceptance-East',providerUnavailable=false,baseOrigin=origin}={}){
  const page=await browser.newPage();
  t.after(()=>page.close());
  const user={id:'reader',username:'reader',displayName:'测试读者',authSource:'local',mustChangePassword,
@@ -34,6 +36,10 @@ async function loginPage(t,entry,{mustChangePassword=false,deployment='Acceptanc
   if(endpoint==='/auth/login'&&request.method()==='POST'){signedIn=true;return reply(user);}
   if(endpoint==='/auth/change-password'&&request.method()==='POST'){user.mustChangePassword=false;return reply(user);}
   if(endpoint==='/auth/sso/'+providerId+'/start'&&request.method()==='POST'){
+   if(providerUnavailable){
+    const path=new URLSearchParams(request.postData()).get('returnPath');
+    return route.fulfill({status:303,headers:{location:'/login?'+new URLSearchParams({ssoError:'configuration_unavailable',returnPath:path}).toString()}});
+   }
    signedIn=true;
    user.authSource='sso';
    const form=new URLSearchParams(request.postData());
@@ -48,7 +54,7 @@ async function loginPage(t,entry,{mustChangePassword=false,deployment='Acceptanc
   if(endpoint==='/policies/'+policyId+'/references'||endpoint==='/organizations')return reply(emptyPage);
   throw Error('Unexpected login fixture request '+request.method()+' '+endpoint);
  });
- await page.goto(origin+entry);
+ await page.goto(baseOrigin+entry);
  await page.getByRole('heading',{name:'登录管理控制台'}).waitFor();
  return page;
 }
@@ -110,3 +116,20 @@ for(const path of ['/policies/'+policyId,'/policies/'+policyId+'/']){
   assert.equal(await page.getByRole('button',{name:'保存工作配置'}).count(),0);
  });
 }
+
+test('provider failure returns to a usable local login with the original destination',async t=>{
+ const index=await readFile(join(dist,'index.html'));
+ const fallback=createServer((req,res)=>{
+  if(req.method==='GET'&&new URL(req.url,origin).pathname==='/login'){
+   res.writeHead(200,{'content-type':'text/html;charset=utf-8'});res.end(index);
+  }else{res.writeHead(404);res.end();}
+ });
+ await new Promise(resolve=>fallback.listen(0,'127.0.0.1',resolve));
+ t.after(()=>new Promise(resolve=>{fallback.close(resolve);fallback.closeAllConnections();}));
+ const page=await loginPage(t,'/policies/'+policyId,{providerUnavailable:true,baseOrigin:'http://127.0.0.1:'+fallback.address().port});
+ await page.getByRole('button',{name:/企业测试登录/}).click();
+ await page.waitForURL('**/login?ssoError=configuration_unavailable**');
+ assert.equal(new URL(page.url()).searchParams.get('returnPath'),'/policies/'+policyId);
+ await localLogin(page);
+ await page.getByRole('heading',{name:policy.name,exact:true}).waitFor();
+});

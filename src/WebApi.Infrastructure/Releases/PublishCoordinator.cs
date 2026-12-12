@@ -20,7 +20,7 @@ using WebApi.Infrastructure.Gateway;
 using WebApi.Infrastructure.Policies;
 namespace WebApi.Infrastructure.Releases;
 public sealed record PublishSettings(int MinimumNodes=2,int HeartbeatGraceSeconds=120,int AckTimeoutSeconds=120,
-    IReadOnlySet<Guid>? GovernanceSnapshot24Environments=null)
+    IReadOnlySet<Guid>? GovernanceSnapshot24Environments=null,int? ApprovalSlaHours=24)
 {
     public int EffectiveMinimumNodes => Math.Max(2,MinimumNodes);
     public bool EnablesGovernanceSnapshot24(Guid environmentId) => GovernanceSnapshot24Environments?.Contains(environmentId) == true;
@@ -30,6 +30,11 @@ public sealed record PublishSettings(int MinimumNodes=2,int HeartbeatGraceSecond
     public static PublishSettings Read(IConfiguration configuration, IReadOnlySet<Guid>? governanceEnvironments = null)
     {
         var settings = new PublishSettings(GovernanceSnapshot24Environments: governanceEnvironments);
+        if(configuration["Approval:SlaHours"] is string sla){
+            if(!int.TryParse(sla,System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out var hours)||hours is <1 or >8760)
+                throw new InvalidOperationException("Approval:SlaHours must be between 1 and 8760.");
+            settings=settings with {ApprovalSlaHours=hours};
+        }
         if (configuration["Publish:AckTimeoutSeconds"] is not string value) return settings;
         if (!int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var seconds) || seconds <= 0)
             throw new InvalidOperationException("Publish:AckTimeoutSeconds must be a positive integer.");
@@ -56,6 +61,8 @@ public sealed class PublishCoordinator(WebApiDbContext db,AuthorizationService a
                 SnapshotSchemaCapabilities.RequireSupported(nodes, await TargetSchemaAsync(r, entry, inner));
                 await ValidateReviewsAsync(r, actor, scope, inner);
                 await accessContexts.CaptureAsync(r, entry, inner);
+                if (r.ReleaseType == "publish" || Candidate(r).GovernedRollback is not null)
+                    r.SnapshotBuildVersion = await NextConfigVersionAsync(r.EnvironmentId, inner);
                 r.Status = "Building";
                 r.PublishRequestedBy = actor.UserId;
                 r.PublishTraceId = actor.TraceId;
@@ -171,6 +178,14 @@ public sealed class PublishCoordinator(WebApiDbContext db,AuthorizationService a
             (key.BindingMode != "LegacyGlobal" || key.EnvironmentId != null), ct))
             throw ReleaseCandidateBuilder.GovernanceRequired();
     }
+    // The environment is locked by the caller. Failed builds retain their reserved number.
+    private async Task<long> NextConfigVersionAsync(Guid environmentId, CancellationToken ct)
+    {
+        var stored = db.Set<GatewayConfigVersion>().Where(v => v.EnvironmentId == environmentId).Select(v => (long?)v.VersionNo);
+        var reserved = db.Set<ReleaseRecord>().Where(r => r.EnvironmentId == environmentId).Select(r => r.SnapshotBuildVersion);
+        return checked((await stored.Concat(reserved).MaxAsync(ct) ?? 0) + 1);
+    }
+
     public async Task<bool> BuildNextAsync(CancellationToken ct=default)
     {
         await using var tx=await db.Database.BeginTransactionAsync(ct);
@@ -188,12 +203,14 @@ public sealed class PublishCoordinator(WebApiDbContext db,AuthorizationService a
             await ValidateReviewsAsync(r,new(publisher,r.PublishTraceId??r.Id.ToString()),scope,ct);
             var env=await db.Set<EnvironmentRecord>().SingleAsync(e=>e.Id==r.EnvironmentId,ct);var baseline=new RuntimeSnapshot("2.0",env.Id,0,DateTimeOffset.UtcNow,[],[],[],[]);
             if(r.BaselineConfigVersion>0) baseline=(await history.ReadAsync(env.Id,r.BaselineConfigVersion,ct)).Snapshot;
-            var next=(await db.Set<GatewayConfigVersion>().Where(v=>v.EnvironmentId==env.Id).Select(v=>(long?)v.VersionNo).MaxAsync(ct)??0)+1;var frozen=Candidate(r);CompiledSnapshot compiled;
+            var frozen=Candidate(r);CompiledSnapshot compiled;long next;
             var historicalDelivery = r.ReleaseType is ("rollback" or "retry") && frozen.GovernedRollback is null;
             RuntimeSnapshot? historical = null;
             if(historicalDelivery) {next=r.ToConfigVersion;var artifact=await history.ReadAsync(env.Id,next,ct);historical=artifact.Snapshot;compiled=new(artifact.Payload,artifact.Hash,artifact.Size);}
             else
             {
+                next = r.SnapshotBuildVersion ?? await NextConfigVersionAsync(env.Id, ct);
+                r.SnapshotBuildVersion = next;
                 await RequireFrozenGovernanceAsync(r,frozen,env,ct);
                 compiled=compiler.Compile(frozen,baseline,next,DateTimeOffset.UtcNow);
             }
@@ -205,7 +222,12 @@ public sealed class PublishCoordinator(WebApiDbContext db,AuthorizationService a
                 await ReleaseCandidateBuilder.RequireLegacyApplicationsAsync(db,frozen.Applications,ct);
             }
             SnapshotSchemaCapabilities.RequireSupported(nodes,schema);
-            if(!historicalDelivery) {var config=new GatewayConfigVersion {EnvironmentId=env.Id,VersionNo=next,Status="Publishing",CreatedBy=publisher,SnapshotHash=compiled.Hash};config.SnapshotKey=$"environment/{env.Id}/snapshot/{next}";db.Add(config);db.Add(new GatewayConfigSnapshot {ConfigVersionId=config.Id,PayloadBytes=compiled.Payload.ToArray(),Payload=Encoding.UTF8.GetString(compiled.Payload.Span),SizeBytes=compiled.Size});}
+            if(!historicalDelivery) {var config=new GatewayConfigVersion {EnvironmentId=env.Id,VersionNo=next,Status="Validated",CreatedBy=publisher,SnapshotHash=compiled.Hash};config.SnapshotKey=$"environment/{env.Id}/snapshot/{next}";db.Add(config);db.Add(new GatewayConfigSnapshot {ConfigVersionId=config.Id,PayloadBytes=compiled.Payload.ToArray(),Payload=Encoding.UTF8.GetString(compiled.Payload.Span),SizeBytes=compiled.Size});}
+            else
+            {
+                var config=await db.Set<GatewayConfigVersion>().SingleAsync(v=>v.EnvironmentId==env.Id&&v.VersionNo==next,ct);
+                if(config.Status=="Failed" && config.PublishedAt is null) config.Status="Validated";
+            }
             env.DeploymentSequence=checked(env.DeploymentSequence+1);env.DesiredConfigVersion=next;r.ToConfigVersion=next;r.DeploymentSequence=env.DeploymentSequence;r.Status="Publishing";r.DeadlineAt=DateTimeOffset.UtcNow.AddSeconds(settings.AckTimeoutSeconds);
             if(!historicalDelivery)FrozenContractSource.Capture(db,r,frozen);
             if(r.ReleaseType=="retry")ReleaseVersionPublication.CaptureItems(db,r,frozen);

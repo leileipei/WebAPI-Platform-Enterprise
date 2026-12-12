@@ -26,7 +26,15 @@ public sealed class GatewayTelemetryRecorder : IDisposable
         meter.CreateObservableCounter("webapi_telemetry_export_failures_total",()=>tracker.Failures.Select(x=>new Measurement<long>(x.Value,new KeyValuePair<string,object?>("signal",x.Key))));
         meter.CreateObservableGauge("webapi_telemetry_last_loss_timestamp_seconds",()=>tracker.LastLoss.Select(x=>new Measurement<double>(x.Value,new KeyValuePair<string,object?>("signal",x.Key))));
         meter.CreateObservableGauge("webapi_telemetry_last_export_success_timestamp_seconds",()=>tracker.LastSuccess.Select(x=>new Measurement<double>(x.Value,new KeyValuePair<string,object?>("signal",x.Key))));
-        meter.CreateObservableGauge("webapi_destination_health",()=>health.Read().Select(x=>new Measurement<long>(x.Health switch{"Healthy"=>1,"Unhealthy"=>0,"Disabled"=>-2,_=>-1},new[]{new KeyValuePair<string,object?>("webapi.cluster.id",x.ClusterId.ToString()),new("webapi.destination.id",x.DestinationId.ToString())})));
+        // A partial release can serve multiple runtime clusters behind one source destination.
+        // Emit one measurement per label set. OTel gauges retain only the last duplicate.
+        meter.CreateObservableGauge("webapi_destination_health", () => health.Read()
+            .GroupBy(row => (row.ClusterId, row.DestinationId))
+            .Select(group => new Measurement<long>(
+                group.Any(row => row.Health == "Unhealthy") ? 0 : group.All(row => row.Health == "Healthy") ? 1 :
+                group.All(row => row.Health == "Disabled") ? -2 : -1,
+                new KeyValuePair<string,object?>[] { new("webapi.cluster.id", group.Key.ClusterId.ToString()),
+                    new("webapi.destination.id", group.Key.DestinationId.ToString()) })));
         meter.CreateObservableGauge("webapi_destination_health_component", () => health.Read().SelectMany(row =>
             new[] { ("active", row.ActiveHealth), ("passive", row.PassiveHealth) }.Select(component =>
                 new Measurement<long>(component.Item2 switch { "Healthy" => 1, "Unhealthy" => 0, "Disabled" => -2, _ => -1 },
@@ -43,6 +51,7 @@ public sealed class GatewayTelemetryRecorder : IDisposable
             foreach(var p in context.PolicyDecisions.Take(PolicyDecisionValues.MaximumPerRequest).Where(PolicyDecisionValues.Valid)) RecordPolicy(p.PolicyId,p.PolicyType,p.Decision);
             var dimensions=new TagList{{"webapi.api.id",context.ApiId?.ToString()??"Unmatched"},{"webapi.application.id",context.ApplicationKey},{"webapi.destination.id",context.DestinationId?.ToString()??"None"}};
             durations.Record(context.DurationSeconds,dimensions);
+            dimensions.Add("webapi.rate_limited", context.PolicyDecisions.Any(p => p.PolicyType == "rate_limit" && p.Decision == "Exceeded") ? "true" : "false");
             dimensions.Add("http.response.status_code",context.Status?.ToString()??"None");dimensions.Add("webapi.outcome",context.Outcome);dimensions.Add("webapi.success",context.Success?"true":"false");requests.Add(1,dimensions);
             buffer.TryWrite("logs",TelemetryAttributes.Copy(new{timeUnixNano=TelemetryAttributes.Nano(context.Time),observedTimeUnixNano=TelemetryAttributes.Nano(DateTimeOffset.UtcNow),severityNumber=9,severityText="INFO",body=new{stringValue="gateway.request"},traceId=context.TraceId,spanId=context.SpanId,attributes=TelemetryAttributes.From(context)}));
         }

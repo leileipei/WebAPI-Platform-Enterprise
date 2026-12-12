@@ -130,7 +130,7 @@ public sealed class GovernanceGatewayQueryTests(ITestOutputHelper output)
         foreach(var size in new[]{1,50,100})foreach(var page in new[]{1,2,4,1000001})
         {
             var expected=Enumerable.Range(1,151).Reverse().Skip((Math.Min(page,1000000)-1)*size).Take(size).ToArray();var result=await f.Measure("snapshots",3,expected.Length*2+12,p=>p.GetRequiredService<GatewayReadService>().SnapshotsAsync(f.Api.Environment.Id,f.Actor,page,size));
-            Assert.Equal(151,result.Total);Assert.Equal(expected.Select(i=>(long)i),result.Items.Select(s=>s.ConfigVersion));Assert.All(result.Items,s=>{Assert.Equal(f.Latest[s.ConfigVersion].Id,s.LatestReleaseId);Assert.Equal(s.ConfigVersion+1000,s.LatestDeploymentSequence);Assert.Equal("RolledBack",s.LatestDeploymentState);Assert.True(s.SizeBytes>0);Assert.Equal(64,s.PayloadHash.Length);});Assert.DoesNotContain(f.Sql.Templates,s=>s.Contains("payload_bytes",StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(151,result.Total);Assert.Equal(expected.Select(i=>(long)i),result.Items.Select(s=>s.ConfigVersion));Assert.All(result.Items,s=>{Assert.Equal(f.Latest[s.ConfigVersion].Id,s.LatestReleaseId);Assert.Equal(s.ConfigVersion+1000,s.LatestDeploymentSequence);Assert.Equal("RolledBack",s.LatestDeploymentState);Assert.True(s.SizeBytes>0);Assert.Equal(64,s.PayloadHash?.Length);});Assert.DoesNotContain(f.Sql.Templates,s=>s.Contains("payload_bytes",StringComparison.OrdinalIgnoreCase));
         }
     }
     [Theory]

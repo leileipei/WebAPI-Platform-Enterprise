@@ -6,7 +6,7 @@ import {OperationStatus,type GatewayOperation} from '../gateway/OperationStatus'
 import {NodeTrafficControl,type TrafficNode} from '../gateway/NodeTrafficControl';
 import {Details,Editor,Feedback,Pagination,Table,usePaged,useRemote,type Field} from '../ui';
 
-type GatewayNode = TrafficNode & {nodeName:string;eTag:string;diagnostics?:{instanceId:string;observedAt:string;cpuPercent:number|null;workingSetBytes:number;lastKnownGoodVersion:number|null}};
+type GatewayNode = TrafficNode & {nodeName:string;eTag:string;diagnostics?:{instanceId:string;observedAt:string;cpuPercent:number|null;workingSetBytes:number;lastKnownGoodVersion:number|null;concurrentRequests?:number|null;requestsPerSecond?:number|null}};
 const fields:Field[]=[{key:'enabled',label:'启用节点身份',type:'checkbox',
   help:'停用后，该身份无法再次注册、发送心跳或确认配置。停止运行中的代理进程需通过运维操作。'}];
 
@@ -72,6 +72,8 @@ export function GatewayNodeDetail({id}:{id:string}) {
     {node && <><div className="card"><h3>进程资源</h3>
       <dl><dt>CPU 使用率</dt><dd>{node.diagnostics?.cpuPercent!=null?node.diagnostics.cpuPercent.toFixed(1)+'%':'未上报'}</dd>
       <dt>驻留内存</dt><dd>{node.diagnostics?.workingSetBytes!=null?(node.diagnostics.workingSetBytes/1048576).toFixed(1)+' MiB':'未上报'}</dd>
+      <dt>当前并发请求</dt><dd>{!node.offline && node.diagnostics?.concurrentRequests!=null ? node.diagnostics.concurrentRequests : '未确认'}</dd>
+      <dt>每秒请求数（最近心跳间隔）</dt><dd>{!node.offline && node.diagnostics?.requestsPerSecond!=null ? node.diagnostics.requestsPerSecond.toFixed(2) : '未确认'}</dd>
       <dt>最后可用配置（LKG）</dt><dd>{node.diagnostics?.lastKnownGoodVersion!=null?'v'+node.diagnostics.lastKnownGoodVersion:'未确认'}</dd>
       <dt>采样接收时间</dt><dd>{node.diagnostics?.observedAt?new Date(node.diagnostics.observedAt).toLocaleString():'未上报'}</dd></dl>
     </div><div className="card details"><Details value={node}/></div></>}

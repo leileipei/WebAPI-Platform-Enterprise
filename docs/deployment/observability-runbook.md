@@ -4,7 +4,7 @@
 
 ## 构建与可销毁验证
 
-需要Docker Compose、Node22+与pnpm，后端固定SDK10.0.401/Runtime10.0.12由镜像提供。前端在console执行pnpm install --frozen-lockfile，然后从工程根目录执行 scripts/check-console.sh（可用WEBAPI_NODE/WEBAPI_PNPM指定工具路径）。迁移包含原核心加告警增量，无演示规则或自动扩大原管理员权限。
+需要Docker Compose、Node22+与pnpm，后端固定SDK10.0.405/Runtime10.0.16由镜像提供。前端在console执行pnpm install --frozen-lockfile，然后从工程根目录执行 scripts/check-console.sh（可用WEBAPI_NODE/WEBAPI_PNPM指定工具路径）。迁移包含原核心加告警增量，无演示规则或自动扩大原管理员权限。
 
 工程根目录的验证入口：
 

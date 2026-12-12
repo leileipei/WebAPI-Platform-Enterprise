@@ -4,14 +4,15 @@ import {loadRelease} from './lifecycle.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import net from 'node:net';
-import {randomBytes,randomUUID,createHash} from 'node:crypto';
+import {randomBytes,randomUUID} from 'node:crypto';
+import {hashBackupFile,readVerifiedRestoreInput} from './restore-input-snapshot.mjs';
+import {readRestoreManifest} from './restore-manifest.mjs';
 import {repository} from './build.mjs';
 import {docker,inspectResources,assertOwnership} from './docker.mjs';
 import {loadState,writePrivate,safeFile,ownedDirectory,validGuid,RuntimeError,withRuntimeLock} from './state.mjs';
 import {validateSsoDeployment,assertIdpOwnership,ssoConfigName} from './sso-deployment.mjs';
 const volumeNames=['pg','secrets-postgres','secrets-keycloak','client-secret'];
 const secretNames=['postgres-password','idp-admin-password','viewer-password','unknown-password','client-secret'];
-const digest=b=>createHash('sha256').update(b).digest('hex');
 function fields(v,names){if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!names.includes(k)))throw new RuntimeError('Invalid IdP schema.');}
 export function validateIdpState(s,runtime){
  fields(s,['schemaVersion','ownerId','projectName','runtimeOwnerId','runtimeProjectName','runtimeNetwork','port','networkAlias','realm','clientId','subject','unknownSubject','providerId','phase','recovery']);
@@ -102,7 +103,7 @@ export async function backupIdp({runtimeDirectory,directory,target}){
  return withRuntimeLock(runtimeDirectory,async()=>{const ctx=await idpContext(runtimeDirectory,directory),resources=await inspectIdpResources(ctx.state);if(ctx.state.phase!=='Ready')throw new RuntimeError('IdP backup requires completed initialization or restore.');for(const name of volumeNames)if(!resources.some(r=>r.Kind==='volume'&&r.Name===ctx.state.projectName+'_'+name))throw new RuntimeError('IdP backup requires all owned volumes.');await fs.mkdir(target,{mode:0o700});
   try{await ctx.compose('stop','keycloak','postgres');
    const args=['run','--rm','--user','0:0','--mount',`type=bind,src=${target},dst=/backup`];for(const name of volumeNames)args.push('--mount',`type=volume,src=${ctx.state.projectName}_${name},dst=/volumes/${name},readonly`);args.push(ctx.images.sdk,'bash','-c','set -e; umask 077; for name in '+volumeNames.join(' ')+'; do tar --numeric-owner --exclude=./.webapi-idp-restore --exclude=./.webapi-idp-stage -cf /backup/$name.tar -C /volumes/$name .; done');await docker(args);
-   const hashes={};for(const name of backupFiles){if(!name.endsWith('.tar')){await safeFile(path.join(directory,name));await fs.copyFile(path.join(directory,name),path.join(target,name));}await fs.chmod(path.join(target,name),0o600);hashes[name]=digest(await fs.readFile(path.join(target,name)));}await writePrivate(path.join(target,'backup-manifest.json'),{schemaVersion:1,ownerId:ctx.state.ownerId,projectName:ctx.state.projectName,files:hashes});return {projectName:ctx.state.projectName,files:Object.keys(hashes),hashes};
+   const hashes={};for(const name of backupFiles){if(!name.endsWith('.tar')){await safeFile(path.join(directory,name));await fs.copyFile(path.join(directory,name),path.join(target,name));}await fs.chmod(path.join(target,name),0o600);hashes[name]=await hashBackupFile(path.join(target,name));}await writePrivate(path.join(target,'backup-manifest.json'),{schemaVersion:1,ownerId:ctx.state.ownerId,projectName:ctx.state.projectName,files:hashes});return {projectName:ctx.state.projectName,files:Object.keys(hashes),hashes};
   }finally{await ctx.compose('up','-d','--wait','postgres');await ctx.compose('up','-d','keycloak');await waitForIdp(ctx);}
  });
 }
@@ -110,8 +111,10 @@ export async function restoreIdp({runtimeDirectory,directory,target,port},deps={
  return withRuntimeLock(runtimeDirectory,async()=>{
   const runtime=await loadState(runtimeDirectory);try{await fs.lstat(directory);throw new RuntimeError('IdP restore requires fresh directory.');}catch(e){if(e.code!=='ENOENT')throw e;}
   const {manifest}=await validateIdpBackup(target);
-  const previous=JSON.parse(await fs.readFile(path.join(target,'idp.json'),'utf8'));if(previous.ownerId!==manifest.ownerId||previous.projectName!==manifest.projectName)throw new RuntimeError('IdP backup owner mismatch.');const ownerId=randomUUID(),state=validateIdpState({...previous,ownerId,projectName:'webapi-local-idp-'+ownerId,runtimeOwnerId:runtime.ownerId,runtimeProjectName:runtime.projectName,runtimeNetwork:runtime.projectName+'_default',port,networkAlias:'webapi-local-idp-'+ownerId.slice(0,8),providerId:null,phase:'Restoring',recovery:{sourceOwnerId:previous.ownerId,sourceProviderId:previous.providerId}},runtime);
-  await inspectIdpResources(state);await ensurePort(port,[]);await fs.mkdir(directory,{mode:0o700});await writePrivate(path.join(directory,'owner.json'),{ownerId,projectName:state.projectName});await writePrivate(path.join(directory,'idp.json'),state);for(const name of [...secretNames,'realm.json'])await writePrivate(path.join(directory,name),await fs.readFile(path.join(target,name),'utf8'));
+  const previous=JSON.parse(await readVerifiedRestoreInput(target,'idp.json',manifest));
+  const owner=JSON.parse(await readVerifiedRestoreInput(target,'owner.json',manifest));
+  if(previous.ownerId!==manifest.ownerId||previous.projectName!==manifest.projectName||owner.ownerId!==previous.ownerId||owner.projectName!==previous.projectName)throw new RuntimeError('IdP backup owner mismatch.');const ownerId=randomUUID(),state=validateIdpState({...previous,ownerId,projectName:'webapi-local-idp-'+ownerId,runtimeOwnerId:runtime.ownerId,runtimeProjectName:runtime.projectName,runtimeNetwork:runtime.projectName+'_default',port,networkAlias:'webapi-local-idp-'+ownerId.slice(0,8),providerId:null,phase:'Restoring',recovery:{sourceOwnerId:previous.ownerId,sourceProviderId:previous.providerId}},runtime);
+  await inspectIdpResources(state);await ensurePort(port,[]);await fs.mkdir(directory,{mode:0o700});await writePrivate(path.join(directory,'owner.json'),{ownerId,projectName:state.projectName});await writePrivate(path.join(directory,'idp.json'),state);for(const name of [...secretNames,'realm.json'])await writePrivate(path.join(directory,name),(await readVerifiedRestoreInput(target,name,manifest)).toString('utf8'));
   await writePrivate(path.join(directory,'restore-input.json'),{target:await ownedDirectory(target)});const ctx=await idpContext(runtimeDirectory,directory);await resumeIdp(ctx,deps);return {ownerId,projectName:state.projectName,hashesVerified:true,providerId:null};
  });
 }
@@ -120,9 +123,9 @@ export async function cleanupRestoredIdp({runtimeDirectory,directory}){
  return withRuntimeLock(runtimeDirectory,async()=>{const ctx=await idpContext(runtimeDirectory,directory);if(!/^webapi-enterprise-local-test-[a-f0-9-]{36}$/.test(ctx.runtime.projectName))throw new RuntimeError('Persistent IdP cannot be automatically deleted.');await inspectIdpResources(ctx.state);await saveSsoConnection(ctx,false);const platform=await prepareContext(runtimeDirectory,ctx.runtime,await loadRelease(path.join(runtimeDirectory,'release.json')));await platform.compose('stop','control-plane');await platform.compose('rm','-f','control-plane');await ctx.compose('down','--volumes');const resources=await inspectIdpResources(ctx.state);if(resources.length)throw new RuntimeError('IdP cleanup incomplete.');await fs.rm(directory,{recursive:true});return{projectName:ctx.state.projectName,resourcesRemaining:0};});
 }
 async function validateIdpBackup(target){
- target=await ownedDirectory(target);await safeFile(path.join(target,'backup-manifest.json'));const manifest=JSON.parse(await fs.readFile(path.join(target,'backup-manifest.json'),'utf8'));
+ target=await ownedDirectory(target);const manifest=await readRestoreManifest(path.join(target,'backup-manifest.json'));
  if(manifest.schemaVersion!==1||Object.keys(manifest.files).sort().join('|')!==backupFiles.slice().sort().join('|'))throw new RuntimeError('Invalid IdP backup manifest.');
- for(const name of backupFiles){await safeFile(path.join(target,name));if(digest(await fs.readFile(path.join(target,name)))!==manifest.files[name])throw new RuntimeError('IdP backup checksum mismatch.');}return {target,manifest};
+ for(const name of backupFiles){await safeFile(path.join(target,name));if(await hashBackupFile(path.join(target,name))!==manifest.files[name])throw new RuntimeError('IdP backup checksum mismatch.');}return {target,manifest};
 }
 export async function resumeIdp(ctx,{wait=waitForIdp,inspect=inspectIdpResources,run=docker}={}){
  if(ctx.state.phase==='Prepared'){

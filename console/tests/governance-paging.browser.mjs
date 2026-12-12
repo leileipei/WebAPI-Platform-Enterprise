@@ -254,3 +254,36 @@ test('administrator settings require the system platform administrator role',asy
  await page.getByRole('cell',{name:org.name,exact:true}).waitFor();
  assert.equal(await page.getByRole('button',{name:'管理员设置'}).count(),0);
 });
+
+test('organization conflict adoption preserves untouched fields through successive revisions',async t=>{
+ let current={...org,code:'ORG_ONE',revision:1,status:'Active'};
+ const writes=[];
+ const page=await fixture(t,(path,url,route,reply)=>{
+  if(path==='/organizations')return reply(pageOf([current]));
+  assert.equal(path,'/organizations/'+org.id);
+  if(route.request().method()==='GET')return reply(current);
+  const body=route.request().postDataJSON(),etag=route.request().headers()['if-match'];
+  writes.push({body,etag});
+  if(writes.length<=2){
+   current={...current,code:'OTHER_'+writes.length,revision:current.revision+1};
+   return route.fulfill({status:412,json:{detail:'修订已变化'}});
+  }
+  current={...current,...body,revision:current.revision+1};
+  return reply(current);
+ });
+ await page.goto('http://127.0.0.1/organizations');
+ await page.getByRole('row',{name:/ORG_ONE/}).getByRole('button',{name:'编辑'}).click();
+ const dialog=page.getByRole('dialog',{name:'编辑组织管理'});
+ await dialog.getByLabel('名称').fill('本次改名');
+ for(const attempt of [1,2]){
+  await dialog.getByRole('button',{name:'保存',exact:true}).click();
+  await dialog.getByRole('button',{name:'查看最新内容'}).click();
+  await dialog.getByRole('button',{name:'保持我的输入，采用最新修订'}).click();
+  assert.equal(await dialog.getByLabel('编码').inputValue(),'OTHER_'+attempt);
+  assert.equal(await dialog.getByLabel('名称').inputValue(),'本次改名');
+ }
+ await dialog.getByRole('button',{name:'保存',exact:true}).click();
+ await page.getByRole('row',{name:/本次改名/}).waitFor();
+ assert.deepEqual(writes.map(w=>[w.body.code,w.etag]),[['ORG_ONE','"1"'],['OTHER_1','"2"'],['OTHER_2','"3"']]);
+ assert.equal(current.code,'OTHER_2');
+});

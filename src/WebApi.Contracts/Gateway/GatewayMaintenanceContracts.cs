@@ -3,9 +3,9 @@ using System.Text;
 
 namespace WebApi.Contracts.Gateway;
 
-public sealed record NodeDiagnostics(double? CpuPercent, long WorkingSetBytes, long? LastKnownGoodVersion);
+public sealed record NodeDiagnostics(double? CpuPercent, long WorkingSetBytes, long? LastKnownGoodVersion, long? ConcurrentRequests = null, double? RequestsPerSecond = null);
 public sealed record NodeDiagnosticsView(Guid InstanceId, DateTimeOffset ObservedAt, double? CpuPercent,
-    long WorkingSetBytes, long? LastKnownGoodVersion);
+    long WorkingSetBytes, long? LastKnownGoodVersion, long? ConcurrentRequests = null, double? RequestsPerSecond = null);
 public sealed record NodeOperationClaim(Guid InstanceId);
 public sealed record NodeOperationResult(Guid InstanceId, string Outcome, int? HttpStatus = null, long? DurationMs = null);
 public sealed record NodeOperation(Guid Id, Guid NodeId, Guid InstanceId, string Action, DateTimeOffset RequestedAt,

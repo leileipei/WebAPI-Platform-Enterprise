@@ -1,5 +1,5 @@
 const views=['PendingMine','HandledMine','AllVisible'];
-const states=['Draft','WaitingApproval','Ready','Building','Publishing','Succeeded','Failed','Cancelled','Rejected','RolledBack'];
+const states=['Draft','WaitingApproval','Ready','Building','Publishing','Succeeded','Failed','Cancelled','Rejected','RolledBack','Expired'];
 const guid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 export function parseApprovalQuery(search=''){
  const query=new URLSearchParams(search),value=key=>{const all=query.getAll(key);if(all.length>1||all.length===1&&!all[0].trim())throw Error('审批筛选参数无效。');return all[0]??null;};

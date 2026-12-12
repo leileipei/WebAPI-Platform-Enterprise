@@ -5,6 +5,7 @@ public sealed class ReleaseRecord
     public Guid EnvironmentId { get; set; }
     public string ReleaseNo { get; set; } = string.Empty;
     public long FromConfigVersion { get; set; }
+    public long? SnapshotBuildVersion { get; set; }
     public long ToConfigVersion { get; set; }
     public string ReleaseType { get; set; } = string.Empty;
     public string Status { get; set; } = "Active";
@@ -17,6 +18,8 @@ public sealed class ReleaseRecord
     public long? DeploymentSequence { get; set; }
     public long BaselineConfigVersion { get; set; }
     public byte[]? CandidateBytes { get; set; }
+    public DateTimeOffset? ApprovalStartedAt { get; set; }
+    public DateTimeOffset? ApprovalDueAt { get; set; }
     public string? ApprovalPolicy { get; set; }
     public DateTimeOffset? DeadlineAt { get; set; }
     public string? FailureCode { get; set; }

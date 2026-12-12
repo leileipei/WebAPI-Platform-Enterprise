@@ -112,5 +112,9 @@ function ResourceGovernance({kind}:{kind:string}){const ws=useWorkspace(),sessio
  }} onConflict={()=>{
    setRoleNote('用户修订已变更，请重新打开分配角色，核对最新授权后再保存。');reloadRoleSources();
  }}/>}
- {edit&&resourceEditorAllowed&&<Editor {...edit} drawer={resourceEditor?.kind==='organizations'} allowed={resourceEditorAllowed&&(!creatingLocalUser||canCreate)} help="保存后更新管理资源；角色与数据范围按服务端权限规则生效。" save={async(value,key,fresh)=>{await apiRequest(edit.path,{method:edit.method,body:edit.transform?edit.transform(value):value,etag:(fresh?.revision??edit.revision)?`"${fresh?.revision??edit.revision}"`:undefined,idempotencyKey:key});reloadRoleSources();users.reload();ws.refresh();await refresh();}} loadLatest={edit.method==='PUT'?()=>apiRequest(edit.path):undefined} close={()=>setEdit(undefined)}/>}</>;
+ {edit&&resourceEditorAllowed&&<Editor {...edit} drawer={resourceEditor?.kind==='organizations'} allowed={resourceEditorAllowed&&(!creatingLocalUser||canCreate)} help="保存后更新管理资源；角色与数据范围按服务端权限规则生效。" save={async(value,key,fresh)=>{await apiRequest(edit.path,{method:edit.method,body:edit.transform?edit.transform(value):value,etag:(fresh?.revision??edit.revision)?`"${fresh?.revision??edit.revision}"`:undefined,idempotencyKey:key});reloadRoleSources();users.reload();ws.refresh();await refresh();}} adoptLatest={resourceEditor?.kind==='organizations'?(draft,latest,base)=>{
+  const merged={...latest};
+  for(const {key} of resourceFields)if(draft[key]!==base[key])merged[key]=draft[key];
+  return merged;
+ }:undefined} loadLatest={edit.method==='PUT'?()=>apiRequest(edit.path):undefined} close={()=>setEdit(undefined)}/>}</>;
 }

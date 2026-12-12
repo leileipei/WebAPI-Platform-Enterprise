@@ -6,7 +6,7 @@
 
 | 组件 | 版本 | 验证范围 |
 | --- | --- | --- |
-| .NET SDK / Runtime | 10.0.401 / 10.0.12 | 当前固定 SDK 容器 |
+| .NET SDK / Runtime | 10.0.405 / 10.0.16 | 当前固定 SDK 容器 |
 | OTel SDK / Extensions.Hosting / OTLP Exporter | 1.19.1 | NuGet 锁定还原、.NET 10 编译 |
 | ASP.NET Core / Http Instrumentation | 1.19.0 | NuGet 稳定版，与 SDK 1.19.1 编译兼容 |
 | Collector Contrib | 0.162.0-arm64 | 官方 per-arch 镜像；本机 ARM64 |

@@ -9,3 +9,16 @@ test('InvalidFieldsHaveSpecificFeedback',async()=>{const {policyFieldErrors}=awa
 test('UnselectedPolicyFiltersAreOmittedFromRequest',async()=>{const {policyListQuery}=await import('../src/policies/policy-state.mjs');assert.equal(typeof policyListQuery,'function');assert.equal(policyListQuery({type:'',search:'',enabled:''}).has('type'),false);assert.equal(policyListQuery({type:'rate_limit',search:'订单',enabled:'false'}).get('enabled'),'false');});
 
 test('CircuitDefaultCountsEveryServerError',()=>assert.deepEqual(initialPolicyDraft('circuit_breaker').failureStatusCodes,Array.from({length:100},(_,i)=>500+i)));
+
+test('discard restores the last persisted policy and ignores an older read',()=>{
+ const initial={id:'policy',versionNo:1,name:'initial'};
+ const saved={...initial,versionNo:2,name:'saved'};
+ const reduce=policyEditorReducer;
+ let state=reduce({scope:'a',dirty:false},{type:'loaded',draft:initial,scope:'a'});
+ state=reduce(state,{type:'saved',draft:saved});
+ state=reduce(state,{type:'loaded',draft:initial,scope:'a'});
+ state=reduce(state,{type:'change',value:{name:'unsaved'}});
+ state=reduce(state,{type:'discard',initial});
+ assert.deepEqual(state.draft,saved);
+ assert.equal(state.dirty,false);
+});

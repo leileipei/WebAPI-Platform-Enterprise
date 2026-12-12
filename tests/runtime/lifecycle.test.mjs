@@ -53,3 +53,28 @@ test('a modified pending marker is retained and never cleared after migration',a
  const pending=path.join(f.options.directory,'migration-attempt-pending.json');assert.match(await fs.readFile(pending,'utf8'),/"schemaVersion":2/);
  assert.ok(!f.calls.some(args=>args[0]==='up'&&args.includes('control-plane')));
 });
+
+test('port selection survives a resource-producing failed installation and retry',async t=>{
+ const f=await fixture(t), owned=[];
+ f.deps.inspectResources=async()=>owned;
+ f.deps.assertPorts=async()=>{throw Error('original port occupied');};
+ await assert.rejects(initializeRuntime(f.options,f.deps),/original port occupied/);
+ const proposed={...f.options,ports:{console:16432}};
+ f.deps.assertPorts=async()=>{};
+ const compose=f.deps.prepareContext;
+ let interrupt=true;
+ f.deps.prepareContext=async(directory,state,release)=>{
+  const ctx=await compose(directory,state,release);
+  return {...ctx,compose:async(...args)=>{
+   if(args.at(-1)==='init-volumes'&&!owned.length)owned.push({Kind:'volume',Name:state.projectName+'_pg',Labels:{'com.docker.compose.project':state.projectName,'com.webapi.runtime.owner':state.ownerId}});
+   if(interrupt&&args.includes('postgres')){interrupt=false;throw Error('database offline');}
+   return ctx.compose(...args);
+  }};
+ };
+ await assert.rejects(initializeRuntime(proposed,f.deps),/database offline/);
+ assert.equal((await loadState(f.options.directory)).ports.console,16432);
+ await assert.rejects(initializeRuntime({...proposed,ports:{console:16433}},f.deps),/Cannot change runtime ports/);
+ const recovered=await initializeRuntime(proposed,f.deps);
+ assert.equal(recovered.initialized,true);assert.equal(recovered.ports.console,16432);
+ assert.equal(owned.length,1);
+});

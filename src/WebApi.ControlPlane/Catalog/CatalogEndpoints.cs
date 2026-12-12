@@ -31,6 +31,15 @@ public static class CatalogEndpoints
         g.MapPost("/apis/{id:guid}/versions",async(Guid id,CreateVersionRequest request,HttpContext ctx,CatalogService service,CancellationToken ct)=>GovernanceEndpoints.Command(ctx,await service.CreateVersionAsync(id,request,ctx.Actor(),ct)));
         g.MapGet("/versions/{id:guid}",async(Guid id,HttpContext ctx,CatalogService service,CancellationToken ct)=>{var value=await service.VersionAsync(id,ctx.Actor(),ct);ctx.Response.Headers.ETag=RevisionTag.Format(value.Revision);return Results.Ok(value);});
         g.MapPut("/versions/{id:guid}",async(Guid id,CreateVersionRequest request,HttpContext ctx,CatalogService service,CancellationToken ct)=>GovernanceEndpoints.Command(ctx,await service.SaveVersionAsync(id,request,ctx.Request.Headers.IfMatch,ctx.Actor(),ct)));
+        g.MapGet("/versions/{id:guid}/wizard-review",async(Guid id,Guid environmentId,HttpContext ctx,WizardReviewService service,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";return Results.Ok(await service.ReadAsync(id,environmentId,ctx.Actor(),ct));
+        });
+        g.MapPost("/versions/{id:guid}/sync-openapi",async(Guid id,SyncDraftOpenApiRequest request,HttpContext ctx,CatalogService service,CancellationToken ct)=>
+            GovernanceEndpoints.Command(ctx,await service.SyncOpenApiAsync(id,request,ctx.Request.Headers.IfMatch,ctx.Actor(),ct)));
+        g.MapGet("/versions/{id:guid}/sync-openapi/operations",async(Guid id,HttpContext ctx,CatalogService service,CancellationToken ct)=>{
+            var value=await service.SyncOpenApiOperationsAsync(id,ctx.Actor(),ct);ctx.Response.Headers.CacheControl="no-store";
+            ctx.Response.Headers.ETag=RevisionTag.Format(value.Revision);return Results.Ok(value);
+        });
         g.MapDelete("/versions/{id:guid}",async(Guid id,HttpContext ctx,CatalogService service,CancellationToken ct)=>{await service.DeleteVersionAsync(id,ctx.Request.Headers.IfMatch,ctx.Actor(),ct);return Results.NoContent();});
         g.MapGet("/versions/{id:guid}/openapi",async(Guid id,HttpContext ctx,VersionContractSourceService service,string? representation,CancellationToken ct)=>{
             var document=await service.OpenApiAsync(id,representation,ctx.Actor(),ct);

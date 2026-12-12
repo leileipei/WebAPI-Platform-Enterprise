@@ -59,7 +59,7 @@ public sealed class VersionComparisonService(WebApiDbContext db,AuthorizationSer
     public static ComparisonReport Report(ApiVersionComparison entity)
     {
         if(ContractNormalizer.Hash(entity.ReportBytes)!=entity.ReportHash)throw new ApiException(409,"comparison_corrupted","比较证据完整性校验失败。");var report=JsonSerializer.Deserialize<ComparisonReport>(entity.ReportBytes,ContractNormalizer.JsonOptions)??throw new ApiException(409,"comparison_corrupted","比较证据无法读取。");
-        if(entity.EngineVersion==ContractComparisonEngine.EngineVersion&&(report.Provenance is null||report.Provenance.InputHash!=ContractNormalizer.Hash(entity.InputBytes)))throw new ApiException(409,"comparison_corrupted","比较输入摘要与报告来源信息不一致。");return report;
+        if(entity.EngineVersion is LegacyV2Fingerprint.EngineVersion or ContractComparisonEngine.EngineVersion&&(report.Provenance is null||report.Provenance.InputHash!=ContractNormalizer.Hash(entity.InputBytes)))throw new ApiException(409,"comparison_corrupted","比较输入摘要与报告来源信息不一致。");return report;
     }
     public async Task<string> FreshnessAsync(ApiVersionComparison entity,ActorContext actor,CancellationToken ct)
     {

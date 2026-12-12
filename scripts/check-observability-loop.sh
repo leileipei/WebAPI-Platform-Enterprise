@@ -63,7 +63,12 @@ trap cleanup EXIT
 while IFS= read -r assignment; do export "$assignment"; done < "$WEBAPI_E2E_DIRECTORY/ports.env"
 compose create >/dev/null 2>&1
 # Only initialize the two random tmpfs source volumes as the existing smoke does.
-docker run --rm --user 0:0 --entrypoint bash -v "${WEBAPI_E2E_PROJECT}_loki-data:/obs-loki" -v "${WEBAPI_E2E_PROJECT}_tempo-data:/obs-tempo" mcr.microsoft.com/dotnet/sdk@sha256:e70cdb7f80b0348f5cb85f19a8f670fca061f033d57eed12fa003d58b0e06317 -c 'set -e; for volume in /obs-loki /obs-tempo; do test "$(df --block-size=1 --output=size "$volume" | tail -1)" -eq 1073741824; done; chown 10001:10001 /obs-loki /obs-tempo' >/dev/null
+sdk_image=$("$WEBAPI_OBS_NODE" -p 'require("./deploy/images.lock.json").sdk')
+docker run --rm --user 0:0 --entrypoint bash \
+  -v "${WEBAPI_E2E_PROJECT}_loki-data:/obs-loki" \
+  -v "${WEBAPI_E2E_PROJECT}_tempo-data:/obs-tempo" \
+  "$sdk_image" \
+  -c 'set -e; for volume in /obs-loki /obs-tempo; do test "$(df --block-size=1 --output=size "$volume" | tail -1)" -eq 1073741824; done; chown 10001:10001 /obs-loki /obs-tempo' >/dev/null
 compose up -d --wait postgres redis >/dev/null 2>&1
 compose run --rm sdk bash -c 'chmod 700 /evidence && dotnet restore --locked-mode && dotnet build -c Release --no-restore && dotnet src/WebApi.Migrator/bin/Release/net10.0/WebApi.Migrator.dll --bootstrap --seed-catalog'
 compose up -d collector prometheus loki tempo control-plane >/dev/null 2>&1

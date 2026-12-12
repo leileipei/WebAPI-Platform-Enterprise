@@ -17,6 +17,7 @@ public sealed class EnvironmentRecordConfiguration : IEntityTypeConfiguration<En
         b.Property(x => x.ReleasePolicyId).HasColumnName("release_policy_id").HasColumnType("uuid");
         b.Property(x => x.DesiredConfigVersion).HasColumnName("desired_config_version").HasColumnType("bigint");
         b.Property(x => x.DeploymentSequence).HasColumnName("deployment_sequence").HasColumnType("bigint").IsRequired().HasDefaultValue(0L);
+        b.Property(x => x.ExpectedGatewayVersion).HasColumnName("expected_gateway_version").HasColumnType("varchar(64)");
         b.Property(x => x.GatewayPublicUrl).HasColumnName("gateway_public_url").HasColumnType("varchar(2048)");
         b.Property(x => x.GatewayInternalUrl).HasColumnName("gateway_internal_url").HasColumnType("varchar(2048)");
         b.Property(x => x.BasePath).HasColumnName("base_path").HasColumnType("varchar(512)").IsRequired().HasDefaultValue("/");

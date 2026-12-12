@@ -33,7 +33,7 @@ GitHub 主干与本地目录可能处于不同提交。阅读“当前”“已�
 
 登录诊断、缓存回归和 Python CI 已进入该主干。剩余本地分支与未提交资料的内容审计见[本地资料核对](docs/deployment/local-material-audit-20261114.md)。历史两次 CI 失败的根因仍为 Unknown，各轮原始结果保留在[状态记录](docs/deployment/current-project-status.md)；后续成功不改写旧失败，也不代表已部署或完成全部需求验收。
 
-依赖版本以 [SDK 配置](global.json)、[后端集中版本](Directory.Packages.props)、[前端依赖](console/package.json)及对应锁文件为准。当前 SDK 固定为 `10.0.401`，禁止自动滚动到其他版本；CI 配置使用 Node `24.22.1`、pnpm `11.25.0`。Python 离线模块运行 `python3 -B -m unittest discover -s tests/local_diagnostics -p 'test_*.py' -v`，不需要下载依赖或启动现场环境。
+依赖版本以 [SDK 配置](global.json)、[后端集中版本](Directory.Packages.props)、[前端依赖](console/package.json)及对应锁文件为准。当前 SDK 固定为 `10.0.405`，禁止自动滚动到其他版本；CI 配置使用 Node `24.22.1`、pnpm `11.25.0`。Python 离线模块运行 `python3 -B -m unittest discover -s tests/local_diagnostics -p 'test_*.py' -v`，不需要下载依赖或启动现场环境。
 
 前端先执行 `pnpm --dir console install --frozen-lockfile`，再执行 `bash scripts/check-console.sh`。可用 `WEBAPI_NODE`、`WEBAPI_PNPM` 指定已有工具。
 

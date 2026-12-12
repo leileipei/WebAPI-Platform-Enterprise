@@ -49,6 +49,9 @@ internal static class GovernanceSchemaFingerprints
         ["20261119140000_FormalCredentialRotation"] = "ebcfb6d59e33e69c00d447897f707b3b874b7bbbac1a5e3b499f7816fdbbfec0",
         ["20261119150000_FormalRotationDecision"] = "32a2230df07e54a40c3233c265c71abbb65fed42aacc7d9776f0245acba5e677",
         ["20261123010000_ReleasePublicationOutcomes"] = "32a2230df07e54a40c3233c265c71abbb65fed42aacc7d9776f0245acba5e677",
+        ["20261204010000_EnvironmentGatewayVersion"] = "e5d33dc2e64fae529613cdcb23973a607cc4a749a18b5cfa09a4d1ba0710e395",
+        ["20261204012000_SnapshotBuildLifecycle"] = "e9db249fd70833968ecc4bf3039c7a41af8fc78c86503c51f973c87de161fb07",
+        ["20261204014000_ApprovalServiceLevel"] = "2e7449f5e81fef9d9458a364065d08318ca02f7fc1ea4bf85a70ddb28fecc448",
     };
 
     internal const string Query = """

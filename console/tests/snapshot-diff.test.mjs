@@ -9,3 +9,10 @@ test('compares resources by ID and ignores object key order and snapshot bookkee
     ['schemaVersion','schemaVersion','修改'],['routes','new','新增'],['routes','old','移除'],['routes','r','修改']]);
   assert.equal(compareSnapshots(before,after).at(-1).after.priority,3);
 });
+
+test('release summary keeps source identity when the compiler assigns a new runtime revision ID',async()=>{
+  const {compareReleaseResources}=await import('../src/pages/snapshot-diff.mjs');
+  const before={schemaVersion:'2.3',routes:[{id:'remove'},{id:'route',clusterId:'old'}],clusters:[{id:'old',sourceId:'cluster',destinations:[{id:'d',weight:1}]}],policies:[],applications:[]};
+  const after={...before,routes:[{id:'add'},{id:'route',clusterId:'new'}],clusters:[{id:'new',sourceId:'cluster',destinations:[{id:'d',weight:2}]}]};
+  assert.deepEqual(compareReleaseResources(before,after).map(change=>[change.kind,change.id,change.change]),[['routes','add','新增'],['routes','remove','移除'],['clusters','cluster','修改']]);
+});

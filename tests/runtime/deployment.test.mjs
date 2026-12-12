@@ -1,4 +1,16 @@
 import test from'node:test';import assert from'node:assert/strict';import {execFileSync}from'node:child_process';
+import {readFileSync} from 'node:fs';
+
+test('all Compose SDK images match the digest used to build the release', () => {
+  const readDeployFile = name => readFileSync(new URL('../../deploy/' + name, import.meta.url), 'utf8');
+  const {sdk} = JSON.parse(readDeployFile('images.lock.json'));
+  assert.match(sdk, /^mcr\.microsoft\.com\/dotnet\/sdk@sha256:[a-f0-9]{64}$/);
+  for (const name of ['test', 'local', 'e2e', 'runtime', 'notifications-demo']) {
+    const file = 'compose.' + name + '.yml';
+    const images = readDeployFile(file).match(/mcr\.microsoft\.com\/dotnet\/sdk[^"'\s,]*/g);
+    assert.deepEqual(images, [sdk], file);
+  }
+});
 const env={...process.env,WEBAPI_RUNTIME_PROJECT:'webapi-enterprise-local-test-11111111-1111-4111-8111-111111111111',WEBAPI_RUNTIME_OWNER:'22222222-2222-4222-8222-222222222222',WEBAPI_RUNTIME_IMAGE:'sha256:'+'a'.repeat(64),WEBAPI_RUNTIME_SECRET_DIRECTORY:'/tmp/webapi-runtime-test-input',WEBAPI_RUNTIME_BOOTSTRAP_USERNAME:'test-admin',WEBAPI_RUNTIME_ENVIRONMENT_ID:'33333333-3333-4333-8333-333333333333'};
 function config(bound=true,tools=false,overrides={}){const files=['deploy/compose.runtime.yml',...(bound?['deploy/compose.runtime.gateways.yml']:[])];return JSON.parse(execFileSync('docker',['compose',...(tools?['--profile','tools']:[]),...files.flatMap(f=>['-f',f]),'config','--format','json'],{env:{...env,...overrides},encoding:'utf8'}));}
 test('control plane and worker share the alert interval and query delay', () => {

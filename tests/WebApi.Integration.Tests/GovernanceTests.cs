@@ -34,6 +34,31 @@ public sealed class GovernanceTests
         using var result=await api.WriteAsync(HttpMethod.Put,$"/api/v1/organizations/{api.Organization.Id}",new {code="ORG",name="越权",status="Active"},"\"1\"");Assert.Equal(HttpStatusCode.Forbidden,result.StatusCode);
         await using var db=api.Context();Assert.Equal("组织",(await db.Set<Organization>().SingleAsync()).Name);Assert.False(await db.Set<AuditLog>().AnyAsync(x=>x.Action=="organization.update"));
     }
+    [Fact] public async Task DelegatedOrganizationAdministratorMaintainsOnlyItsWritableOrganization()
+    {
+        await using var api=new ApiFixture();await api.InitializeAsync();await api.SeedScopeAsync();
+        var foreign=new Organization{Code="FOREIGN",Name="另一组织"};
+        await using(var db=api.Context()){
+            var role=await db.Set<Role>().SingleAsync();role.Code="OrganizationAdmin";role.IsSystem=true;
+            Assert.Equal(api.Organization.Id,role.OrganizationId);db.Add(foreign);await db.SaveChangesAsync();
+        }
+        using var login=await api.LoginAsync();
+        using var saved=await api.WriteAsync(HttpMethod.Put,$"/api/v1/organizations/{api.Organization.Id}",new{code="ORG",name="组织管理员维护",status="Active"},"\"1\"");
+        Assert.Equal(HttpStatusCode.OK,saved.StatusCode);Assert.Equal("\"2\"",saved.Headers.ETag?.Tag);
+        using var created=await api.WriteAsync(HttpMethod.Post,"/api/v1/organizations",new{code="UNAUTHORIZED",name="无平台授权",status="Active"});
+        Assert.Equal(HttpStatusCode.Forbidden,created.StatusCode);
+        using var foreignRead=await api.Client.GetAsync($"/api/v1/organizations/{foreign.Id}");Assert.Equal(HttpStatusCode.NotFound,foreignRead.StatusCode);
+        using var foreignWrite=await api.WriteAsync(HttpMethod.Put,$"/api/v1/organizations/{foreign.Id}",new{code="FOREIGN",name="越权",status="Active"},"\"1\"");
+        Assert.Equal(HttpStatusCode.Forbidden,foreignWrite.StatusCode);
+        await using(var db=api.Context()){
+            Assert.Equal("组织管理员维护",(await db.Set<Organization>().SingleAsync(x=>x.Id==api.Organization.Id)).Name);
+            Assert.Equal("另一组织",(await db.Set<Organization>().SingleAsync(x=>x.Id==foreign.Id)).Name);
+            Assert.Equal(2,await db.Set<Organization>().CountAsync());
+            (await db.Set<UserProjectScope>().SingleAsync()).AccessMode="read";await db.SaveChangesAsync();
+        }
+        using var readonlyWrite=await api.WriteAsync(HttpMethod.Put,$"/api/v1/organizations/{api.Organization.Id}",new{code="ORG",name="只读不得修改",status="Active"},"\"2\"");
+        Assert.Equal(HttpStatusCode.Forbidden,readonlyWrite.StatusCode);
+    }
     [Fact] public async Task RevokedScopeBlocksExistingSession()
     {
         await using var api=new ApiFixture();await api.InitializeAsync();await api.SeedScopeAsync();using var login=await api.LoginAsync();

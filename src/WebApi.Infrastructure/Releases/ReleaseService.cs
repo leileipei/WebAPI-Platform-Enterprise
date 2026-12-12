@@ -15,7 +15,7 @@ using WebApi.Infrastructure.Persistence;
 using WebApi.Infrastructure.Persistence.Entities;
 using WebApi.Infrastructure.Security;
 namespace WebApi.Infrastructure.Releases;
-public sealed class ReleaseService(WebApiDbContext db,AuthorizationService auth,ScopeResolver scopes,AuditedCommandExecutor commands,IdempotentCommandExecutor idempotency,CommandRequestContext requestContext,ReleaseCandidateBuilder candidates,VersionRiskReviewService reviews,PublishSettings publishSettings,ApprovalEligibilityService approvalEligibility,ReleaseListReader listReader,ReleaseAccessContextService accessContexts,WebApi.Infrastructure.Delivery.DeliveryReleaseGuard deliveryGuard,HistoricalSnapshotService history,SnapshotCompiler compiler)
+public sealed partial class ReleaseService(WebApiDbContext db,AuthorizationService auth,ScopeResolver scopes,AuditedCommandExecutor commands,IdempotentCommandExecutor idempotency,CommandRequestContext requestContext,ReleaseCandidateBuilder candidates,VersionRiskReviewService reviews,PublishSettings publishSettings,ApprovalEligibilityService approvalEligibility,ReleaseListReader listReader,ReleaseAccessContextService accessContexts,WebApi.Infrastructure.Delivery.DeliveryReleaseGuard deliveryGuard,HistoricalSnapshotService history,SnapshotCompiler compiler,TimeProvider? clock=null)
 {
     private readonly GovernedRollbackCandidate governedRollback = new(history, candidates, compiler);
 
@@ -128,6 +128,11 @@ public sealed class ReleaseService(WebApiDbContext db,AuthorizationService auth,
             rules=await db.Set<ApprovalStep>().Where(s=>s.FlowId==flowId).OrderBy(s=>s.StepOrder).Select(s=>new ApprovalRule(s.StepOrder,s.RoleCode,s.RequiredCount)).ToArrayAsync(token);ValidateRules(rules);
             foreach(var rule in rules) for(var n=0;n<rule.RequiredCount;n++) db.Add(new ApprovalTask {FlowId=flow.Id,ReleaseId=r.Id,StepOrder=rule.StepOrder,Status="Pending"});r.Status="WaitingApproval";
         }else r.Status="Ready";
+        if(r.Status=="WaitingApproval"){
+            var started=(clock??TimeProvider.System).GetUtcNow();
+            r.ApprovalStartedAt=started;
+            r.ApprovalDueAt=publishSettings.ApprovalSlaHours is int hours?started.AddHours(hours):null;
+        }
         r.CandidateBytes=CanonicalJson.Serialize(candidate);r.ApprovalPolicy=JsonSerializer.Serialize(rules,CanonicalJson.Options);
         ReleaseVersionPublication.CaptureItems(db,r,candidate);
         // Return pending tasks from tracked entries as well as committed records.

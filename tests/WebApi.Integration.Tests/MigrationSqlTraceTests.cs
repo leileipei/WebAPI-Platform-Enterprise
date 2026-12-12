@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Npgsql;
 using System.Diagnostics;
 using System.Runtime.Versioning;
@@ -227,6 +229,32 @@ public sealed class MigrationSqlTraceTests
     }
 
     [Fact]
+    public async Task ProductUpgradeFingerprintsMatchAtEveryNewMigration()
+    {
+        var observed=new Dictionary<string,List<string>>();
+        for(var install=0;install<2;install++){
+            await using var database=await NewDatabaseAsync();
+            await using var db=database.Context();
+            var migrator=db.GetService<IMigrator>();
+            var upgrades=db.Database.GetMigrations().SkipWhile(id=>id!=ReleasePublicationOutcomes.Id).Skip(1).ToArray();
+            Assert.NotEmpty(upgrades);
+            foreach(var target in upgrades){
+                await migrator.MigrateAsync(target);
+                Assert.Equal(target,(await db.Database.GetAppliedMigrationsAsync()).Last());
+                var actual=await db.Database.SqlQueryRaw<string>(GovernanceSchemaFingerprints.Query).SingleAsync();
+                if(!observed.TryGetValue(target,out var hashes))observed[target]=hashes=[];
+                hashes.Add(actual);
+                Console.WriteLine($"upgrade-fingerprint {target} {actual} install={install}");
+            }
+        }
+        foreach(var (target,hashes) in observed){
+            Assert.Equal(hashes[0],hashes[1]);
+            Assert.True(GovernanceSchemaFingerprints.Expected.TryGetValue(target,out var registered),target);
+            Assert.Equal(registered,hashes[0]);
+        }
+    }
+
+    [Fact]
     public async Task ReceiptSchemaFingerprintMatchesFourIndependentInstalls()
     {
         var databases = new List<PostgresDatabase>();
@@ -244,12 +272,12 @@ public sealed class MigrationSqlTraceTests
             }
             await using var check = database.Context();
             if (!sqlEntry) await check.Database.MigrateAsync();
-            Assert.Equal(ReleasePublicationOutcomes.Id, (await check.Database.GetAppliedMigrationsAsync()).Last());
+            Assert.Equal(ApprovalServiceLevel.Id, (await check.Database.GetAppliedMigrationsAsync()).Last());
             fingerprints.Add(await check.Database.SqlQueryRaw<string>(GovernanceSchemaFingerprints.Query).SingleAsync());
             Console.WriteLine("receipt-schema-fingerprint=" + fingerprints[^1] + "; installer=" + (sqlEntry ? "Sql" : "EF"));
         }
         Assert.All(fingerprints, value => Assert.Equal(fingerprints[0], value));
-        Assert.True(GovernanceSchemaFingerprints.Expected.TryGetValue(ReleasePublicationOutcomes.Id, out var registered));
+        Assert.True(GovernanceSchemaFingerprints.Expected.TryGetValue(ApprovalServiceLevel.Id, out var registered));
         Assert.Equal(registered, fingerprints[0]);
         foreach (var database in databases) await database.DisposeAsync();
     }

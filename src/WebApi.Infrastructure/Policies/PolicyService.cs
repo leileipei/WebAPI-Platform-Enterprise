@@ -29,6 +29,17 @@ public sealed class PolicyService(WebApiDbContext db,AuthorizationService auth,P
     }
     public async Task<PolicyDto> GetAsync(Guid id,ActorContext actor,CancellationToken ct=default)
     {var p=await db.Set<Policy>().AsNoTracking().SingleOrDefaultAsync(p=>p.Id==id,ct)??throw ScopeResolver.Missing();if(!await access.CanReadAsync(new(p.OrganizationId,p.ProjectId),actor,ct)) throw ScopeResolver.Missing();return Dto(p);}
+    public async Task<PolicyDto> GetEditorDetailsAsync(Guid id,ActorContext actor,CancellationToken ct=default)
+    {
+        var policy=await GetAsync(id,actor,ct);
+        if(!await auth.CanAsync(actor,"policy.write",new("policy",id,new(policy.OrganizationId,policy.ProjectId)),ct))return policy;
+        var productionRoutes=from binding in db.Set<RoutePolicyBinding>()
+                             join route in db.Set<ApiRoute>() on binding.RouteId equals route.Id
+                             join environment in db.Set<EnvironmentRecord>() on route.EnvironmentId equals environment.Id
+                             where binding.PolicyId==id && environment.IsProduction
+                             select route.Id;
+        return policy with {HasProductionRoutes=await productionRoutes.AnyAsync(ct)};
+    }
     public async Task<CommandResult<PolicyDto>> SaveAsync(PolicyScopeRequest requested,Guid? id,SavePolicyRequest request,string? ifMatch,ActorContext actor,CancellationToken ct=default)
     {
         var scope=await access.ResolveAsync(requested,ct);

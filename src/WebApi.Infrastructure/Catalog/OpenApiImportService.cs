@@ -18,7 +18,7 @@ public sealed class OpenApiImportService(ImportBatchWriter writer,ScopeResolver 
     }
     public async Task<ImportPreviewResponse> PreviewAsync(ImportPreviewRequest request,ActorContext actor,CancellationToken ct=default)
     {
-        await writer.ScopeAsync(request,actor,ct);var policy=await policies.CurrentAsync(request.ProjectId,ct);var bundle=OpenApiOperationParser.Read(request.Source,policy.Limits);return Describe(new(bundle,policy.Limits));
+        await writer.ScopeAsync(request,actor,ct);var policy=await policies.CurrentAsync(request.ProjectId,ct);var bundle=OpenApiOperationParser.Read(request.Source,policy.Limits);return await writer.DescribeRoutesAsync(request.EnvironmentId,Describe(new(bundle,policy.Limits)),ct);
     }
     public async Task<ImportCommitResponse> CommitAsync(ImportCommitRequest request,ActorContext actor,CancellationToken ct=default)
     {

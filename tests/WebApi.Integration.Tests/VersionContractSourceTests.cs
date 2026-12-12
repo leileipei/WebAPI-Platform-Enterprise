@@ -176,6 +176,53 @@ public sealed class VersionContractSourceTests(MigratedDatabaseTemplateFixture t
     }
     [Fact] public async Task InconsistentRawAndCanonicalVersionRollsBack()
     {var s=await SchemaValidationApiTests.Setup();await using var f=s.Fixture;using var r=await f.WriteAsync(HttpMethod.Put,$"/api/v1/versions/{f.Version.Id}",new{version="changed",openapiDocument=SchemaValidationApiTests.Root,openapiSource=Yaml.Replace("integer","string"),sourceFormat="yaml"},"\"1\"");Assert.Equal(HttpStatusCode.UnprocessableEntity,r.StatusCode);await using var db=f.Context();Assert.Equal(1,(await db.Set<ApiVersion>().SingleAsync()).Revision);Assert.Empty(await db.Set<ApiVersionContractSources>().ToArrayAsync());}
+    [Fact]
+    public async Task RepairingALegacyDraftPreservesItsIndependentDefinitions()
+    {
+        var setup = await SchemaValidationApiTests.Setup(databaseTemplate: template.Template);
+        await using var f = setup.Fixture;
+        const string old = """{"openapi":"3.0.3","paths":{}}""";
+        await using (var db = f.Context())
+        {
+            var version = await db.Set<ApiVersion>().SingleAsync();
+            version.OpenapiDocument = old;
+            version.OpenapiSource = null;
+            await db.SaveChangesAsync();
+            Assert.False(await db.Set<ApiVersionContractSources>().AnyAsync());
+        }
+        var path = $"/api/v1/versions/{f.Version.Id}";
+        using var invalid = await f.WriteAsync(HttpMethod.Put, path,
+            new CreateVersionRequest("1.1", OpenapiDocument: """{"openapi":"3.1.0","paths":{}}"""), "\"1\"");
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, invalid.StatusCode);
+        await using (var db = f.Context())
+        {
+            var original = await db.Set<ApiVersion>().SingleAsync();
+            Assert.Equal(1, original.Revision);
+            Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(
+                System.Text.Json.Nodes.JsonNode.Parse(old), System.Text.Json.Nodes.JsonNode.Parse(original.OpenapiDocument!)));
+            Assert.False(await db.Set<ApiVersionContractSources>().AnyAsync());
+        }
+        const string repaired = """
+            {"openapi":"3.1.0","info":{"title":"Repair","version":"1.1"},
+             "paths":{"/search":{"get":{"operationId":"search",
+                "parameters":[{"name":"searchTerm","in":"query","schema":{"type":"string"}}],
+                "responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"integer"}}}}}}}}}
+            """;
+        using var save = await f.WriteAsync(HttpMethod.Put, path, new CreateVersionRequest("1.1", OpenapiDocument: repaired), "\"1\"");
+        Assert.True(save.IsSuccessStatusCode, await save.Content.ReadAsStringAsync());
+        using var sync = await f.WriteAsync(HttpMethod.Post, path + "/sync-openapi", new { operationId = "search" }, "\"2\"");
+        Assert.True(sync.IsSuccessStatusCode, await sync.Content.ReadAsStringAsync());
+        var draft = (await f.Client.GetFromJsonAsync<VersionDto>(path))!;
+        Assert.Equal(f.Version.Id, draft.Id);
+        Assert.Equal(3, draft.Revision);
+        var parameters = (await f.Client.GetFromJsonAsync<ParameterDto[]>(path + "/parameters"))!;
+        Assert.Equal(setup.Parameter.Id, Assert.Single(parameters, p => p.Name == "q").Id);
+        Assert.Contains(parameters, p => p.Name == "searchTerm");
+        var schemas = (await f.Client.GetFromJsonAsync<SchemaDto[]>(path + "/schemas"))!;
+        Assert.Contains(schemas, s => s.Id == setup.Schema.Id);
+        using var responseSchema = JsonDocument.Parse(Assert.Single(schemas, s => s.StatusCode == 200).SchemaJson);
+        Assert.Equal("integer", responseSchema.RootElement.GetProperty("type").GetString());
+    }
     [Fact] public async Task DirectRootReplacementInvalidatesOldExternalBundle()
     {
         await using var f=await ImportSessionTests.Setup(template.Template);var text=ImportAndCredentialTests.Source.Replace("#/components/schemas/Order","schemas/order.json");var p=await ImportSessionTests.Preview(f,ImportSessionTests.Input(f,text,[new{name="schemas/order.json",content="{\"type\":\"integer\"}",format="json"}]));using var committed=await f.WriteAsync(HttpMethod.Post,$"/api/v1/openapi/import-previews/{p.PreviewId}/commit",ImportSessionTests.Commit(p));committed.EnsureSuccessStatusCode();Guid id;string oldHash;await using(var db=f.Context()){var row=await db.Set<ApiVersionContractSources>().SingleAsync();id=row.ApiVersionId;oldHash=row.BundleHash;}

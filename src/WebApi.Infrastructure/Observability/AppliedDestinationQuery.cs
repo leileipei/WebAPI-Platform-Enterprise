@@ -31,7 +31,7 @@ internal static class AppliedDestinationQuery
     private sealed record NodeVersion(ExpectedObservationNode Node, Guid Version, long Sequence, bool Confirmed, bool WindowOnly = false);
     private sealed record WindowVersion(Guid EnvironmentId, string NodeName, Guid Version, long Sequence);
     private sealed record Member(Guid VersionId, Guid? RuntimeCluster, Guid? ClusterId, Guid? DestinationId);
-    private sealed record FrozenName(Guid VersionId, Guid RuntimeCluster, Guid ClusterId, Guid DestinationId, string Name);
+    private sealed record FrozenName(Guid VersionId, Guid RuntimeCluster, Guid ClusterId, Guid DestinationId, string Name, string? ClusterName);
 
     internal static async Task<DestinationMembership> ReadAsync(WebApiDbContext db, Guid organization, Guid project,
         Guid[] environments, DateTimeOffset? asOf, CancellationToken ct, bool includeNames = true, DateTimeOffset? windowStart = null)
@@ -39,7 +39,7 @@ internal static class AppliedDestinationQuery
         var working = await (from d in db.Set<UpstreamDestination>().AsNoTracking()
             join c in db.Set<UpstreamCluster>() on d.ClusterId equals c.Id
             where c.ProjectId == project && environments.Contains(c.EnvironmentId)
-            select new ObservationDestination(d.Id, c.Id, c.EnvironmentId, d.Name, d.Enabled)).ToDictionaryAsync(d => d.Id, ct);
+            select new ObservationDestination(d.Id, c.Id, c.EnvironmentId, d.Name, d.Enabled, c.Name)).ToDictionaryAsync(d => d.Id, ct);
         var result = new DestinationMembership(working);
         if (asOf is not { } end || environments.Length == 0) return result;
 
@@ -161,7 +161,7 @@ internal static class AppliedDestinationQuery
                 WHERE c->>'environmentId' = s.environment_id::text
             ) member ON TRUE
             """).ToArrayAsync(ct);
-        var names = new Dictionary<Member, string>();
+        var names = new Dictionary<Member, FrozenName>();
         if (includeNames)
         {
             var identified = members.Where(row => row.DestinationId.HasValue).ToArray();
@@ -186,7 +186,7 @@ internal static class AppliedDestinationQuery
                 set.Add((cluster, destination));
                 if (!version.WindowOnly) result.AtWindowEnd.Add(destination);
                 if (named.Add(destination))
-                    result.Destinations[destination] = new(destination, cluster, version.Node.EnvironmentId, names.GetValueOrDefault(member) ?? "未知后端", true);
+                    result.Destinations[destination] = new(destination, cluster, version.Node.EnvironmentId, names.GetValueOrDefault(member)?.Name ?? "未知后端", true, names.GetValueOrDefault(member)?.ClusterName);
             }
             if (version.Confirmed && valid) result.Applied[version.Node] = set;
         }
@@ -220,7 +220,7 @@ internal static class AppliedDestinationQuery
                         ORDER BY r.deployment_sequence LIMIT 1
                     ) frozen
                 ), names AS MATERIALIZED (
-                    SELECT o.environment_id, o.version_no, c->>'id' AS cluster_id, d->>'id' AS destination_id, d->>'name' AS name
+                    SELECT o.environment_id, o.version_no, c->>'id' AS cluster_id, c->>'name' AS cluster_name, d->>'id' AS destination_id, d->>'name' AS name
                     FROM origins o CROSS JOIN LATERAL jsonb_to_record(CASE WHEN o.candidate_bytes IS JSON OBJECT
                         THEN convert_from(o.candidate_bytes, 'UTF8')::jsonb END)
                         AS f("organizationId" text, "projectId" text, "environmentId" text, clusters jsonb)
@@ -230,12 +230,12 @@ internal static class AppliedDestinationQuery
                         AND c->>'projectId' = f."projectId" AND d->>'clusterId' = c->>'id' AND d->>'enabled' = 'true'
                 )
                 SELECT DISTINCT ON (w.id, w.runtime_cluster, w.cluster_id, w.destination_id) w.id AS "VersionId",
-                    w.runtime_cluster AS "RuntimeCluster", w.cluster_id AS "ClusterId", w.destination_id AS "DestinationId", n.name AS "Name"
+                    w.runtime_cluster AS "RuntimeCluster", w.cluster_id AS "ClusterId", w.destination_id AS "DestinationId", n.name AS "Name", n.cluster_name AS "ClusterName"
                 FROM sources w JOIN names n ON n.environment_id = w.environment_id AND n.version_no = w.source_version
                     AND n.cluster_id = w.cluster_id::text AND n.destination_id = w.destination_id::text AND n.name IS NOT NULL
                 ORDER BY w.id, w.runtime_cluster, w.cluster_id, w.destination_id, w.source_version DESC
                 """).ToArrayAsync(ct);
-            foreach (var row in rows) names[new(row.VersionId, row.RuntimeCluster, row.ClusterId, row.DestinationId)] = row.Name;
+            foreach (var row in rows) names[new(row.VersionId, row.RuntimeCluster, row.ClusterId, row.DestinationId)] = row;
         }
     }
 }

@@ -6,7 +6,7 @@ public sealed record PrometheusSeries(IReadOnlyDictionary<string,string> Labels,
 public sealed record PrometheusMatrix(IReadOnlyDictionary<string,string> Labels,IReadOnlyList<(DateTimeOffset Time,double Value)> Points);
 public sealed class PrometheusMetricSource(ObservationSourceClient client,ObservationSourceSettings settings,ObservationCoverageService coverage,CollectorSignalCoverage collector)
 {
-    public static readonly string[] KpiKeys=["request_count","request_rps","success_ratio","error_4xx_count","error_4xx_ratio","error_5xx_count","error_5xx_ratio","latency_p50_ms","latency_p95_ms","latency_p99_ms","unhealthy_destinations","cancelled_count","circuit_rejected_count","rate_limit_store_unavailable_count"];
+    public static readonly string[] KpiKeys=["request_count","request_rps","success_ratio","error_4xx_count","error_4xx_ratio","error_5xx_count","error_5xx_ratio","latency_p50_ms","latency_p95_ms","latency_p99_ms","unhealthy_destinations","cancelled_count","error_count","rate_limited_count","circuit_rejected_count","rate_limit_store_unavailable_count"];
     private const string ResourceLabels="webapi_environment_id,webapi_api_id,webapi_application_id,webapi_destination_id";
     public async Task<ObservationEnvelope<MetricsDto>> QueryAsync(TrustedObservationScope scope,TimeRange range,MetricFilter filter,CancellationToken ct)
     {
@@ -29,7 +29,7 @@ public sealed class PrometheusMetricSource(ObservationSourceClient client,Observ
         var firstTask=V("min_over_time(webapi_telemetry_last_observed_timestamp_seconds"+all+"["+window+"])");
         // Fixed 15s subquery catches an interior collection outage that endpoint checks miss.
         var ageTask=V("max_over_time((time() - webapi_telemetry_last_observed_timestamp_seconds"+all+")["+window+":15s])");
-        var requestTask=V($"sum by ({ResourceLabels},http_response_status_code,webapi_outcome,webapi_success) (clamp_min(increase(webapi_gateway_requests_total{matcher}[{window}]),0))");
+        var requestTask=V($"sum by ({ResourceLabels},http_response_status_code,webapi_outcome,webapi_success,webapi_rate_limited) (clamp_min(increase(webapi_gateway_requests_total{matcher}[{window}]),0))");
         var histogramTask=V($"sum by ({ResourceLabels},le) (clamp_min(increase(webapi_gateway_request_duration_seconds_bucket{matcher}[{window}]),0))");
         var policyTask=V($"sum by (webapi_environment_id,webapi_policy_id,webapi_policy_type,webapi_policy_decision) (clamp_min(increase(webapi_gateway_policy_decisions_total{all}[{window}]),0))");
         var policyTrendTask=M($"sum by (webapi_environment_id,webapi_policy_id,webapi_policy_type,webapi_policy_decision) (clamp_min(increase(webapi_gateway_policy_decisions_total{all}[{bucket}]),0))");
@@ -106,7 +106,12 @@ public sealed class PrometheusMetricSource(ObservationSourceClient client,Observ
         var four=Status(400,500);var five=Status(500,600);var cancelled=requests.Where(x=>x.Labels.GetValueOrDefault("webapi_outcome")=="ClientAborted").Sum(x=>x.Value);
         var samples=(long)Math.Min(long.MaxValue,Math.Round(count));
         MetricValueDto Value(string key,double? value,string unit)=>new(key,missing?null:value,unit,samples,missing?state:value is null?SourceState.NoData:SourceState.Available);
-        return[Value("request_count",count,"requests"),Value("request_rps",count/seconds,"requests/s"),Value("success_ratio",count>0?success/count:null,"ratio"),
+        // Older agents did not distinguish a gateway rejection from an upstream 429.
+        var classified = !requests.Any(r => r.Value > 0 && r.Labels.GetValueOrDefault("http_response_status_code") == "429" &&
+            r.Labels.GetValueOrDefault("webapi_rate_limited") is not ("true" or "false"));
+        var rateLimited = Value("rate_limited_count", requests.Where(r => r.Labels.GetValueOrDefault("webapi_rate_limited") == "true").Sum(r => r.Value), "requests");
+        if (!missing && !classified) rateLimited = rateLimited with { Value = null, State = SourceState.Partial };
+        return[rateLimited,Value("error_count",four+five,"requests"),Value("request_count",count,"requests"),Value("request_rps",count/seconds,"requests/s"),Value("success_ratio",count>0?success/count:null,"ratio"),
             Value("error_4xx_count",four,"requests"),Value("error_4xx_ratio",count>0?four/count:null,"ratio"),Value("error_5xx_count",five,"requests"),Value("error_5xx_ratio",count>0?five/count:null,"ratio"),
             Value("latency_p50_ms",Quantile(histogram,0.5),"ms"),Value("latency_p95_ms",Quantile(histogram,0.95),"ms"),Value("latency_p99_ms",Quantile(histogram,0.99),"ms"),Value("unhealthy_destinations",unhealthy,"destinations"),Value("cancelled_count",cancelled,"requests")];
     }
@@ -159,15 +164,15 @@ public sealed class PrometheusMetricSource(ObservationSourceClient client,Observ
         var destinations = scope.Destinations.Values.Where(d => scope.Membership?.AtWindowEnd.Contains(d.Id) != false).ToLookup(d => d.EnvironmentId);
         string Health(ExpectedObservationNode node, ObservationDestination destination)
         {
-            if (scope.Membership?.UnconfirmedNodes.Contains(node) == true) return "Unknown";
+            if (missing.Contains(node) || scope.Membership?.UnconfirmedNodes.Contains(node) == true) return "Unknown";
             if (scope.Membership?.Applied.TryGetValue(node, out var members) == true && !members.Contains((destination.ClusterId, destination.Id)))
                 return "Disabled";
             var values = samples[(node.EnvironmentId.ToString(), node.NodeName, destination.Id.ToString())];
             if (values.Contains(0)) return "Unhealthy";
-            return values.Any() && values.All(value => value == 1) ? "Healthy" : "Unknown";
+            return values.Any() && values.All(value => value == 1) ? "Healthy" : values.Any() && values.All(value => value == -2) ? "Disabled" : "Unknown";
         }
         return scope.ExpectedNodes.Select(node => new NodeHealthDto(node.NodeName, missing.Contains(node) ? "Stale" : "Available",
-            destinations[node.EnvironmentId].Select(d => new DestinationHealthDto(d.ClusterId, d.Id, Health(node, d))).ToArray(),
+            destinations[node.EnvironmentId].Select(d => new DestinationHealthDto(d.ClusterId, d.Id, Health(node, d), d.ClusterName)).ToArray(),
             node.EnvironmentId)).ToArray();
     }
     private static string Name(TrustedObservationScope scope,string dimension,string key)

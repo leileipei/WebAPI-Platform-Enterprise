@@ -28,7 +28,7 @@ export function NotificationDeliveryList({eventId,scope}:{eventId:string;scope:S
  },[identity,state.selected?.id,state.selected?.revision,state.attemptPage,state.epoch,state.invalid,tick]);
  async function retry(row:NotificationDelivery){if(!mayRetryDelivery(row,session.can('alert.operate',scope,true),ref.current.busy,ref.current.conflict||!!ref.current.error))return;const controller=new AbortController();action.current?.abort();action.current=controller;send({type:'begin',key:crypto.randomUUID()});const current=ref.current;
   try{const result=await notificationApi.retry(row.id,row.revision,current.key!,controller.signal);if(!controller.signal.aborted)send({type:'retried',epoch:current.epoch,row:result});}
-  catch(error){if(!controller.signal.aborted)send({type:'failure',epoch:current.epoch,status:error instanceof ApiError?error.status:0,message:(error as Error).message});}
+  catch(error){if(!controller.signal.aborted)send({type:'retryFailed',epoch:current.epoch,status:error instanceof ApiError?error.status:0,message:(error as Error).message});}
  }
  if(state.identity!==identity)return <p role="status">正在读取当前事件投递记录…</p>;
  if(state.invalid||!session.can('alert.read',scope))return <div className="notice" role="alert">读取权限或资源已失效，投递记录已清空。</div>;
