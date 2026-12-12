@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
+import {readFileSync} from 'node:fs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
-const sdk='sha256:e70cdb7f80b0348f5cb85f19a8f670fca061f033d57eed12fa003d58b0e06317';
+const {sdk}=JSON.parse(readFileSync(path.join(root,'deploy/images.lock.json'),'utf8'));
 function run(script){
   return spawnSync('docker',['run','--rm','--pull','never','--network','none','--read-only','--memory','128m','--cpus','1',
     '--cap-drop','ALL','--cap-add','CHOWN','--cap-add','DAC_OVERRIDE','--cap-add','FOWNER',
@@ -13,6 +14,20 @@ function run(script){
     sdk,'bash','-c','set -euo pipefail\n'+script],{encoding:'utf8'});
 }
 function successful(script){const r=run(script);assert.equal(r.status,0,`${r.stdout}\n${r.stderr}`);}
+
+test('locked SDK includes the .NET 10 fix for CVE-2026-128145', () => {
+  const expected = JSON.parse(readFileSync(path.join(root, 'global.json'), 'utf8')).sdk.version;
+  const result = run('dotnet --list-sdks\ndotnet --list-runtimes');
+  assert.equal(result.status, 0, result.stderr);
+  const lines = result.stdout.trim().split('\n');
+  assert.equal(lines[0].split(' ')[0], expected);
+  for (const framework of ['Microsoft.NETCore.App', 'Microsoft.AspNetCore.App']) {
+    const versions = lines.filter(line => line.startsWith(framework + ' ')).map(line => line.split(' ')[1]);
+    assert.equal(versions.length, 1, framework);
+    assert.match(versions[0], /^10\.0\.\d+$/);
+    assert.ok(Number(versions[0].split('.')[2]) >= 16, framework + ' ' + versions[0]);
+  }
+});
 
 test('only attested new empty volume is initialized',()=>successful(`
 mkdir /scratch/v

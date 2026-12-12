@@ -8,7 +8,6 @@ import {gatewayNames,validateOwner} from "./owner.mjs";
 import {resourceId} from "./management.mjs";
 import {quotas} from "./environment.mjs";
 const exec=promisify(execFile);
-const sdk='mcr.microsoft.com/dotnet/sdk@sha256:e70cdb7f80b0348f5cb85f19a8f670fca061f033d57eed12fa003d58b0e06317';
 export async function privateJson(file,value){await fs.writeFile(file,JSON.stringify(value,null,2)+'\n',{mode:0o600});await fs.chmod(file,0o600);}
 export async function writeGatewayHostConfigs(directory,seed,common,controlPlane) {
   const environment=resourceId(seed,'environment',1);
@@ -54,6 +53,11 @@ export async function assembleValidation(repo,directory){
   return {source:revision,harness:'working-tree-validation',productTree:(await command('git',['-C',repo,'rev-parse',revision+':src'])).stdout.trim(),immutable:false,...await hashHarnessFiles(directory,files)};
 }
 export async function build(manifest,directory,identity,resultDirectory,run=docker){
+  // The exported product owns both global.json and its matching SDK image.
+  const {sdk} = JSON.parse(await fs.readFile(path.join(directory, 'deploy/images.lock.json'), 'utf8'));
+  if (!/^mcr\.microsoft\.com\/dotnet\/sdk@sha256:[a-f0-9]{64}$/.test(sdk)) {
+    throw Error('Performance builds require a digest-pinned .NET SDK image');
+  }
   const project=manifest.project,context=path.dirname(directory),publish=path.join(context,'publish');await fs.mkdir(publish);
   const seed='webapi-enterprise-core-test_nuget-test';await run(['volume','inspect',seed]);
   const script=['set -eu','export DOTNET_CLI_TELEMETRY_OPTOUT=1 NUGET_PACKAGES=/build/.nuget','mkdir -p /build/.nuget','cp -a /nuget-seed/. /build/.nuget/',

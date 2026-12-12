@@ -33,10 +33,11 @@ mkdir -p "$(dirname "$WEBAPI_OBS_EVIDENCE")"
 compose create > /dev/null
 # The one-off pinned SDK helper only initializes this random project's two empty volumes.
 # Runtime collectors and storage servers remain non-root.
+sdk_image=$("$WEBAPI_OBS_NODE" -p 'require("./deploy/images.lock.json").sdk')
 docker run --rm --user 0:0 --entrypoint bash \
   -v "${WEBAPI_OBS_PROJECT}_loki-data:/obs-loki" \
   -v "${WEBAPI_OBS_PROJECT}_tempo-data:/obs-tempo" \
-  mcr.microsoft.com/dotnet/sdk@sha256:e70cdb7f80b0348f5cb85f19a8f670fca061f033d57eed12fa003d58b0e06317 \
+  "$sdk_image" \
   -c 'set -e; for volume in /obs-loki /obs-tempo; do test "$(df --block-size=1 --output=size "$volume" | tail -1)" -eq 1073741824; done; chown 10001:10001 /obs-loki /obs-tempo' > /dev/null
 compose up -d > /dev/null
 endpoint() { local address; address=$(compose port "$1" "$2"); printf 'http://%s' "$address"; }

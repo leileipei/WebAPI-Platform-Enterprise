@@ -40,8 +40,13 @@ test('two_source_builds_keep_both_images_addressable_after_tag_replacement_and_r
    const context=path.join(root,variant),directory=path.join(context,'source'),output=path.join(root,'output-'+variant);
    await fs.mkdir(path.join(directory,'deploy/performance'),{recursive:true});await fs.mkdir(output);
    await fs.writeFile(path.join(directory,'deploy/performance/Dockerfile'),'FROM scratch\n');
+   const sdk = 'mcr.microsoft.com/dotnet/sdk@sha256:' + source[0].repeat(64);
+   await fs.writeFile(path.join(directory, 'deploy/images.lock.json'), JSON.stringify({sdk}));
    const identity={source,harness};
-   built.push({identity,result:await build(manifest,directory,identity,output,run)});
+   const result = await build(manifest,directory,identity,output,run);
+   assert.equal(result.sdk, sdk);
+   assert.equal(result.runtimeBase, sdk);
+   built.push({identity,result});
   }
   assert.equal(new Set(built.map(b=>b.result.imageId)).size,built.length);
   for(const {identity,result} of built){

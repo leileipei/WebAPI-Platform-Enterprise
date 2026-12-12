@@ -55,7 +55,7 @@
 
 | 层 | 选型 |
 |---|---|
-| 运行时 | .NET 10,锁定 SDK 10.0.401(`rollForward: disable`) |
+| 运行时 | .NET 10,锁定 SDK 10.0.405(`rollForward: disable`) |
 | 持久化 | EF Core 10 + Npgsql(PostgreSQL),迁移版本化 |
 | 数据面 | YARP 2.3(反向代理)+ 自研策略中间件管线 |
 | 缓存/消息 | StackExchange.Redis 3.3(快照存储、令牌桶限流、响应缓存、pub/sub) |

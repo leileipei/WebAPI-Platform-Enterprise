@@ -21,7 +21,7 @@ services:
       timeout: 3s
       retries: 30
   sdk:
-    image: mcr.microsoft.com/dotnet/sdk@sha256:e70cdb7f80b0348f5cb85f19a8f670fca061f033d57eed12fa003d58b0e06317
+    image: mcr.microsoft.com/dotnet/sdk@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd
     working_dir: /workspace
     volumes: ['..:/workspace', 'nuget-test:/root/.nuget/packages']
     secrets: [postgres-password]
