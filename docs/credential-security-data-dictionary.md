@@ -66,6 +66,8 @@ ACK 的独立验证记录（七重验证结果、租约绑定）、失败尝试�
 `environment_id uuid` · `node_id uuid` · `hour_start timestamptz` · `state varchar(16)`（Available/NoData/Partial/Unknown/Unavailable）· `accepted_through timestamptz`（可空）· `durable_through timestamptz`（可空） · `gaps jsonb` · `intervals jsonb` · `updated_at timestamptz`
 保存每节点小时覆盖材料；查询状态还须结合预期节点、覆盖区间、持久高水位及缺口重新计算。查询在来源 Available 且该凭证计数为 0 时返回 NoData，表示完整覆盖下的零使用；不能将缺少小时聚合行直接判为零。Partial 可返回已观察到的计数（包括 0），但不证明完整零使用；Unknown/Unavailable 不返回计数。当前小时在来源可判定时仍为 Partial，不覆盖 Unknown/Unavailable。来源见[使用查询](../src/WebApi.Infrastructure/CredentialUsage/CredentialUsageQuery.cs)与[覆盖计算](../src/WebApi.Infrastructure/CredentialUsage/UsageCoverageReader.cs)。
 
+接收端先校验原始区间和缺口。封批时仍在允许窗口内、传输中越过窗口下界的部分会被裁掉，结束时间等于或早于接收下界的区间不再写入。批次去重仍使用完整原文对应的核心哈希。封批时间、持久高水位和每条用量的观测时间都必须满足接收时的时限，过期计数仍会导致整批拒收。
+
 ### `credential_usage_collectors` / `credential_usage_collector_instances`
 收集器配置与其节点实例（上报方身份）。
 

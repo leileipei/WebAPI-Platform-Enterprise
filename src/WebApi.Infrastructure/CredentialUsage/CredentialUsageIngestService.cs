@@ -49,7 +49,8 @@ public sealed class CredentialUsageIngestService(WebApiDbContext db,UsageSnapsho
             // A retired cursor makes no assertion about the incoming content hash and accepts no old counts.
             if(core.Sequence<=collector.AcceptedSequence&&receipt is null)throw new UsageSequenceException(410,"usage_batch_retired",expected);
             var now=clock.GetUtcNow();var bytes=JsonSerializer.SerializeToUtf8Bytes(request,UsageProtocolJson.Options);
-            UsageBatchRules.Parse(bytes,now,options.MaxPendingAgeHours);var hash=UsageBatchRules.CoreHash(core);
+            var coverage=UsageBatchRules.CoverageForReceipt(bytes,now,options.MaxPendingAgeHours);
+            var hash=UsageBatchRules.CoreHash(core);
             if(receipt is not null)
             {
                 if(receipt.CoreHash!=hash)throw new UsageSequenceException(409,"usage_batch_hash_conflict",expected);
@@ -65,7 +66,7 @@ public sealed class CredentialUsageIngestService(WebApiDbContext db,UsageSnapsho
                 return new HourlyDelta(apps[0],group.Key.CredentialId,group.Key.HourStart,group.Sum(x=>x.Count),group.Max(x=>x.LastObservedAt));
             }).OrderBy(x=>x.CredentialId).ThenBy(x=>x.HourStart).ToArray();
             await AddHourlyAsync(identity.EnvironmentId,grouped,ct);
-            await MergeCoverageAsync(identity,core.Intervals,core.Gaps,core.DurableThrough,now,ct);
+            await MergeCoverageAsync(identity,coverage.Intervals,coverage.Gaps,core.DurableThrough,now,ct);
             collector.AcceptedSequence=core.Sequence;collector.AcceptedThrough=Latest(collector.AcceptedThrough,core.DurableThrough);
             db.Add(new CredentialUsageBatch{NodeId=identity.NodeId,CollectorId=core.CollectorId,Sequence=core.Sequence,CoreHash=hash,AppliedAt=now,AcceptedThrough=collector.AcceptedThrough});
             await db.SaveChangesAsync(ct);await transaction.CommitAsync(ct);

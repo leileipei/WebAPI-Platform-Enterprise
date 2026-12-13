@@ -255,6 +255,101 @@ public sealed class CredentialUsageIngestTests
         Assert.Equal("Partial",coverage.State);Assert.Contains("CrashTail",coverage.Gaps,StringComparison.Ordinal);Assert.Contains("from",coverage.Intervals,StringComparison.Ordinal);Assert.Equal(batch.Core.DurableThrough,coverage.AcceptedThrough);
     }
     [Fact]
+    public async Task Aging_coverage_does_not_block_a_frozen_pulse_or_change_its_replay_identity()
+    {
+        await using var s=new Scenario();
+        await s.InitializeAsync();
+        await s.BindAsync();
+        await using(var seed=s.Api.Context())
+            await seed.Set<CredentialUsageCollector>().ExecuteUpdateAsync(x=>x.SetProperty(y=>y.AcceptedSequence,5670L));
+
+        var sealedAt=s.Observed.AddHours(-8);
+        var oldest=sealedAt.AddHours(-24);
+        var pulse=s.Batch(5671);
+        pulse=pulse with{Core=pulse.Core with
+        {
+            SealedAt=sealedAt, DurableThrough=sealedAt, Items=[],
+            Intervals=[new(sealedAt.AddSeconds(-15),sealedAt)],
+            Gaps=[new(oldest,oldest.AddSeconds(10),"PendingExpired"),new(oldest.AddHours(5),oldest.AddHours(6),"NodeStopped")]
+        }};
+        Assert.Equal(5672,(await s.ApplyAsync(pulse)).NextExpectedSequence);
+        Assert.Equal("AlreadyApplied",(await s.ApplyAsync(pulse)).Result);
+        var changed=pulse with{Core=pulse.Core with{Gaps=[pulse.Core.Gaps[1]]}};
+        using var conflict=await s.SendAsync("batches",changed);
+        Assert.Equal(HttpStatusCode.Conflict,conflict.StatusCode);
+        Assert.Equal("usage_batch_hash_conflict",(await conflict.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+        await using(var db=s.Api.Context())
+        {
+            var coverage=await db.Set<CredentialUsageCoverage>().ToArrayAsync();
+            Assert.NotEmpty(coverage);
+            Assert.All(coverage,row=>Assert.Empty(JsonSerializer.Deserialize<UsageGap[]>(row.Gaps,UsageProtocolJson.Options)!));
+            Assert.Empty(await db.Set<CredentialUsageHourly>().ToArrayAsync());
+        }
+        Assert.Equal(5673,(await s.ApplyAsync(s.Batch(5672))).NextExpectedSequence);
+        await s.AssertCountAsync(7);
+    }
+
+    [Fact]
+    public async Task Aging_coverage_is_intersected_with_the_configured_receive_window_before_storage()
+    {
+        await using var s=new Scenario();
+        await s.InitializeAsync(pendingAgeHours:1);
+        await s.BindAsync();
+        var batch=s.Batch();
+        var edge=batch.Core.SealedAt.AddHours(-1);
+        var gapEnd=s.Observed.AddMinutes(-10);
+        batch=batch with{Core=batch.Core with{
+            Intervals=[new(edge,batch.Core.DurableThrough)],Gaps=[new(edge,gapEnd,"CrashTail")]}};
+        var before=DateTimeOffset.UtcNow.AddHours(-1);
+        Assert.Equal("Applied",(await s.ApplyAsync(batch)).Result);
+        Assert.Equal("AlreadyApplied",(await s.ApplyAsync(batch)).Result);
+        await s.AssertCountAsync(7);
+        await using var db=s.Api.Context();
+        var rows=await db.Set<CredentialUsageCoverage>().ToArrayAsync();
+        var gaps=rows.SelectMany(row=>JsonSerializer.Deserialize<UsageGap[]>(row.Gaps,UsageProtocolJson.Options)!).ToArray();
+        var intervals=rows.SelectMany(row=>JsonSerializer.Deserialize<UsageInterval[]>(row.Intervals,UsageProtocolJson.Options)!).ToArray();
+        Assert.NotEmpty(gaps);
+        Assert.All(gaps,g=>Assert.Equal("CrashTail",g.Reason));
+        Assert.Equal(gapEnd,gaps.Max(g=>g.To));
+        var earliest=gaps.Min(g=>g.From);
+        Assert.Equal(earliest,intervals.Min(i=>i.From));
+        Assert.InRange(earliest,before,DateTimeOffset.UtcNow.AddHours(-1));
+        Assert.Equal(batch.Core.DurableThrough,intervals.Max(i=>i.To));
+    }
+
+    [Theory]
+    [InlineData("gap")]
+    [InlineData("interval")]
+    [InlineData("stale-item")]
+    [InlineData("malformed-gap")]
+    public async Task Aging_coverage_still_rejects_invalid_source_data_without_consuming_the_sequence(string fault)
+    {
+        await using var s=new Scenario();
+        await s.InitializeAsync(pendingAgeHours:1);
+        await s.BindAsync();
+        var batch=s.Batch();
+        var edge=batch.Core.SealedAt.AddHours(-1);
+        var item=batch.Core.Items[0];
+        var core=batch.Core with{Gaps=[new(edge,edge.AddSeconds(1),"NodeStopped")]};
+        core=fault switch
+        {
+            "gap"=>core with{Gaps=[new(edge.AddTicks(-1),edge.AddSeconds(1),"NodeStopped")]},
+            "interval"=>core with{Intervals=[new(edge.AddTicks(-1),core.DurableThrough)]},
+            "malformed-gap"=>core with{Gaps=[new(edge,edge.AddSeconds(1),"bad reason")]},
+            _=>core with{Items=[item with{FirstObservedAt=edge,LastObservedAt=edge,
+                HourStart=new DateTimeOffset(edge.Year,edge.Month,edge.Day,edge.Hour,0,0,TimeSpan.Zero)}]}
+        };
+        using var response=await s.SendAsync("batches",batch with{Core=core});
+        Assert.Equal(HttpStatusCode.UnprocessableEntity,response.StatusCode);
+        Assert.Equal("invalid_usage_batch",(await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+        Assert.Equal(1,(await s.BindAsync()).NextExpectedSequence);
+        await using var db=s.Api.Context();
+        Assert.Empty(await db.Set<CredentialUsageBatch>().ToArrayAsync());
+        Assert.Empty(await db.Set<CredentialUsageCoverage>().ToArrayAsync());
+        Assert.Empty(await db.Set<CredentialUsageHourly>().ToArrayAsync());
+    }
+
+    [Fact]
     public async Task Deployed_pending_age_limit_rejects_older_new_sequence()
     {
         await using var s=new Scenario{Observed=DateTimeOffset.UtcNow.AddHours(-2)};await s.InitializeAsync(pendingAgeHours:1);await s.BindAsync();
