@@ -1,0 +1,98 @@
+--- a/Program.cs
++++ b/Program.cs
+@@ -52,6 +52,7 @@
+ app.Logger.LogInformation("Starting isolated lab witness. Ingress probes check the fixed gateway addresses and loaded version. " +
+     "Instance identity, publication hash and ingress isolation rely on the isolated operator registry and network setup. " +
+     "Legacy and archive inventory claims require preserved named permanent-retirement records. All roles still share the local host clock.");
++app.Use(witness.BeforeAuditAsync);
+ app.Use(audit.InvokeAsync);
+ app.Use(async (context, next) =>
+ {
+@@ -126,7 +127,8 @@
+         "observe" when client is "control" or "worker" =>
+             Wire(witness.ObserveProofs(LabWire.Read<GovernanceEvidenceExchangeRequest<FormalRotationProofObservation>>(bytes, canonical: true))),
+         "submit" when client is "gatewayA" or "gatewayB" =>
+-            Wire(witness.StoreProof(LabWire.Read<GovernanceEvidenceExchangeRequest<FormalRotationProofSubmission>>(bytes, canonical: true), client)),
++            Wire(await witness.StoreProofAsync(LabWire.Read<GovernanceEvidenceExchangeRequest<FormalRotationProofSubmission>>(bytes, canonical: true),
++                client, context.RequestAborted)),
+         "observe" or "submit" => throw LabRejection.Forbidden(),
+         _ => throw LabRejection.Invalid()
+     };
+--- a/LabRegistry.cs
++++ b/LabRegistry.cs
+@@ -35,7 +35,7 @@
+         MaxResponseContentBufferSize = 4096
+     };
+
+-    internal LabObservation Current(DateTimeOffset now)
++    internal LabObservation Current(DateTimeOffset now, bool preview = false)
+     {
+         var observation = LabWire.Read<LabObservation>(LabWire.ReadFile(observationsPath, 32 * 1024), canonical: false);
+         var state = store.State;
+@@ -74,7 +74,7 @@
+             unseen.Add(gateway);
+         }
+
+-        if (state.Enrollment is null || unseen.Count > 0)
++        if (!preview && (state.Enrollment is null || unseen.Count > 0))
+         {
+             LabWire.Require(state.Pending is null);
+             store.Save(state with { Enrollment = enrollment, CurrentGateways = sorted, SeenGateways = [.. state.SeenGateways, .. unseen] }, now);
+--- a/LabWireAudit.cs
++++ b/LabWireAudit.cs
+@@ -97,6 +97,10 @@
+                     await ErrorAsync(context, "witness_response_unavailable", 503);
+                 }
+             }
++            // A disconnected client can leave ASP.NET's default 200 with no
++            // signed body. Retain this as unavailable, never as a successful reply.
++            if (context.Response.StatusCode == 200 && capturedResponse.Length == 0)
++                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+             var response = capturedResponse.ToArray();
+             var record = new LabWireAuditRecord(checked(sequence + 1), DateTimeOffset.UtcNow, previous,
+                 context.Request.Method, context.Request.Path.Value!, context.Response.StatusCode, complete,
+--- a/WitnessService.cs
++++ b/WitnessService.cs
+@@ -149,23 +149,17 @@
+         {
+             var now = Now();
+             var current = registry.Current(now);
++            ct.ThrowIfCancellationRequested();
+             var scope = registry.Candidate(current);
+-            if (!ready || !LabRegistry.SameScope(scope, candidate) || store.State.Pending is not null)
++            LabWire.Require(store.State.Pending is null);
++            if (!ready || !LabRegistry.SameScope(scope, candidate))
+             {
+                 if (LabRegistry.SameScope(activeIngress?.Scope, candidate)) activeIngress = null;
+                 throw LabRejection.Unavailable();
+             }
+
++            var validUntil = Activate(candidate, current, now);
+             var state = store.State;
+-            if (!LabRegistry.SameScope(state.LastDeployment, candidate))
+-            {
+-                store.Save(state with { LastDeployment = candidate }, now);
+-                state = store.State;
+-            }
+-
+-            var validUntil = Earlier(now.AddSeconds(14), current.ObservedUntil);
+-            LabWire.Require(validUntil > now.AddSeconds(3.5));
+-            activeIngress = new(candidate, now, validUntil);
+             var runningHash = GovernanceDeploymentEvidenceProtocol.ScopeHash(GovernanceDeploymentEvidenceProtocol.RunningIngress, candidate);
+             var runningProofHash = LabWire.Hash("webapi.lab-witness.probed-ingress.v1", new
+             {
+@@ -189,6 +183,14 @@
+             var allClaims = archives.Select(archive => archive with { ValidUntil = Earlier(archive.ValidUntil, validUntil) }).Prepend(claim).ToArray();
+             var payload = new GovernanceDeploymentEvidencePayload(requestHash, signer.Pin.SourceId, signer.Pin.KeyId, now,
+                 validUntil, allClaims, [horizon]);
++            var retired = RetiredTargets(state, candidate, runningHash, now, validUntil);
++            if (retired.Length > 0)
++            {
++                // Never truncate an inventory or break unrelated live proofs.
++                var full = payload with { RetiredTargets = retired };
++                if (CanonicalJson.Serialize(full).Length <= GovernanceDeploymentEvidenceProtocol.MaxWireBytes - 1024)
++                    payload = full;
++            }
+             return new(payload, signer.Sign(GovernanceDeploymentEvidenceProtocol.ResponseDomain, payload));
+         }
+     }

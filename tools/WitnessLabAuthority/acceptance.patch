@@ -1,0 +1,42 @@
+--- a/Transition.cs
++++ b/Transition.cs
+@@ -74,6 +74,8 @@
+         await SteadyAsync("after-brief-restart",cohort,approved,epoch,valid,retiring,18);
+         await InterruptAsync(2,cohort,approved,revoked,valid,retiring);
+         await SteadyAsync("after-extended-outage",cohort,approved,epoch,valid,retiring,18);
++        var frozenCohort = cohort.ToArray();
++        var removed = new HashSet<Guid>();
+         foreach(var role in LabHosts.GatewayRoles)
+         {
+             var former=cohort.Single(g=>g.ProofProducer==role);
+@@ -82,11 +84,30 @@
+             await WaitAsync("rebound deployment proof after replacement",()=>ProofAsync(cohort,approved,epoch));
+             await RecordAsync("gateway-proof-renewed",new{role,gateways=PublicCohort(cohort)});
+             await RetiredChecksAsync(former.NodeId,former.InstanceId,cohort);
++            removed.Add(former.InstanceId);
+             await SteadyAsync("after-"+role,cohort,approved,epoch,valid,retiring,role==LabHosts.B?305:18);
++            await WaitAsync("expired and permanently closed original "+role, async () =>
++            {
++                var row=(await http.ReadAsync("/api/v1/credential-revocations/"+revoked.OperationId))
++                    .Data<RevocationOperationDto>(HttpStatusCode.OK,"observe retired evidence");
++                Check(row.OperationId==revoked.OperationId && row.Targets.Count==2+removed.Count,"Target count or operation drift");
++                if (row.Status!="FullyApplied") return null;
++                foreach (var initial in frozenCohort)
++                {
++                    var item=row.Targets.Single(t=>t.InstanceGuid==initial.InstanceId && t.NodeId==initial.NodeId);
++                    Check(item.State==(removed.Contains(initial.InstanceId)?"SafeSuperseded":"Applied"),"Wrong frozen target status");
++                }
++                foreach(var peer in cohort)
++                    Check(row.Targets.Single(t=>t.InstanceGuid==peer.InstanceId && t.NodeId==peer.NodeId).State=="Applied","Current target not applied");
++                Check((await ReadExactAcksAsync(row.OperationId,cohort))?.Length==2,"Current ACKs lost");
++                await RecordAsync("post-expiry",new{role,row.OperationId,row.Status,row.Targets,currentAcks=2});
++                return row;
++            });
+         }
+         var reRead=(await http.ReadAsync("/api/v1/credential-revocations/"+revoked.OperationId))
+             .Data<RevocationOperationDto>(HttpStatusCode.OK,"post observation status");
+         Check(reRead.OperationId==revoked.OperationId && (await ReadExactAcksAsync(reRead.OperationId,cohort))?.Length==2,"Revocation identity or current proof lost");
++        Check(reRead.Status=="FullyApplied" && reRead.Targets.Count(t=>t.State=="Applied")==2 && reRead.Targets.Count(t=>t.State=="SafeSuperseded")==2, "Final target coverage missing");
+         await RecordAsync("after-last-window",new{status=reRead.Status,states=reRead.Targets.Select(v=>v.State),currentAcks=2});
+         File.Copy("/isolated-observations/observations.json","/lab-phase/last-observations.json");
+         await RecordAsync("continuity-complete",new {confirmed=2,independentDeployment=true,config=7,sequence=7,epoch});
