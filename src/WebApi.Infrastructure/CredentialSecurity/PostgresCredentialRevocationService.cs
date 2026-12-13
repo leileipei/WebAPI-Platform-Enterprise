@@ -62,7 +62,8 @@ public sealed class PostgresCredentialRevocationService
         var store = new PostgresGovernanceCommitStore(connectionString, new FormalRotationMutation(actor, coverage, requireSession, archive, journal: journal));
         var coordinator = new GovernanceCommitCoordinator(journal, store, witness);
 
-        Task<GovernanceWriteIntent> PrepareAsync() => store.InspectAsync(journal, operationId, async (db, local, saved, token) =>
+        async Task<GovernanceWriteIntent> PlanAsync(WebApiDbContext db, GovernanceLocalJournalState local,
+            GovernanceWriteIntent? saved, LeaseRenewal renewal, CancellationToken token)
         {
             if (saved is not null)
             {
@@ -77,8 +78,8 @@ public sealed class PostgresCredentialRevocationService
                 observed.OperationConfirmation is not null || local.Position != observed.Confirmed)
                 throw new ApiException(503, "credential_governance_recovery_required", "安全账本正在等待恢复或独立确认。");
             RevisionTag.Require(ifMatch, resource.Credential.Revision);
-            return (await mutation.PlanAsync(db, resource, reason, requestHash, token)).Create(operationId, local.Position);
-        }, ct);
+            return (await mutation.PlanAsync(db, resource, reason, requestHash, token, renewal)).Create(operationId, local.Position);
+        }
 
         GovernanceWriteIntent RequireSameRequest(GovernanceWriteIntent saved)
         {
@@ -89,18 +90,8 @@ public sealed class PostgresCredentialRevocationService
             return saved;
         }
 
-        var intent = await PrepareAsync();
-        var result = await coordinator.ExecuteAsync(intent, ct);
-        if (result == GovernanceCommitResult.Conflict)
-        {
-            // Concurrent callers can have captured the same command before
-            // either prepared it. Replay only an exact, now-durable intent.
-            var current = await PrepareAsync();
-            if (current == intent || current.Previous != intent.Previous) throw Conflict();
-            intent = current;
-            result = await coordinator.ExecuteAsync(intent, ct);
-            if (result == GovernanceCommitResult.Conflict) throw Conflict();
-        }
+        var (intent, result) = await store.PlanAndExecuteAsync(journal, operationId, PlanAsync, coordinator, ct);
+        if (result == GovernanceCommitResult.Conflict) throw Conflict();
         return CredentialRevocationIntent.Read(intent).Receipt(intent.OperationId, result == GovernanceCommitResult.Replayed);
     }
 

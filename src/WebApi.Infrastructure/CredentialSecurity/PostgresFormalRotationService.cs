@@ -39,7 +39,8 @@ public sealed partial class PostgresFormalRotationService(string connectionStrin
         var store = new PostgresGovernanceCommitStore(connectionString, mutation);
         var coordinator = new GovernanceCommitCoordinator(journal, store, witness, PrepareOrderedAsync, RequireRecoveredPreparationAsync);
 
-        Task<GovernanceWriteIntent> PlanAsync() => store.InspectAsync(journal, operationId, async (db, local, saved, token) =>
+        async Task<GovernanceWriteIntent> PlanAsync(WebApiDbContext db, GovernanceLocalJournalState local,
+            GovernanceWriteIntent? saved, LeaseRenewal renewal, CancellationToken token)
         {
             if (saved is not null) return RequireSameRequest(saved);
             var observed = await witness.ObserveAsync(journal, operationId, token);
@@ -47,7 +48,7 @@ public sealed partial class PostgresFormalRotationService(string connectionStrin
             RequireContinuous(local, observed);
             if (observed.OperationConfirmation is not null) throw PostgresFormalRotationPreparation.EvidenceUnavailable();
 
-            var preview = await preparation.ReadPreviewAsync(db, local, credentialId, window, ifMatch, actor, requireSession, token);
+            var preview = await preparation.ReadPreviewAsync(db, local, credentialId, window, ifMatch, actor, requireSession, token, renewal);
             if (preview.PreviewHash != request.PreviewHash) throw Changed();
             await FormalRotationMutation.RequireNoScheduleAsync(db, journal, local.Position, credentialId, replacementId, token);
             var credential = await db.Set<ApplicationCredential>().AsNoTracking().SingleAsync(item => item.Id == credentialId, token);
@@ -57,7 +58,7 @@ public sealed partial class PostgresFormalRotationService(string connectionStrin
             var intent = FormalRotationJournalIntent.Create(plan, operationId, local.Position);
             _ = FormalRotationScheduleIntent.Read(intent);
             return intent;
-        }, ct);
+        }
 
         GovernanceWriteIntent RequireSameRequest(GovernanceWriteIntent intent)
         {
@@ -66,16 +67,8 @@ public sealed partial class PostgresFormalRotationService(string connectionStrin
             return intent;
         }
 
-        var intent = await PlanAsync();
-        var result = await coordinator.ExecuteAsync(intent, ct);
-        if (result == GovernanceCommitResult.Conflict)
-        {
-            // A concurrent exact request may have persisted the same command
-            // after this caller sampled its plan.
-            intent = await PlanAsync();
-            result = await coordinator.ExecuteAsync(intent, ct);
-            if (result == GovernanceCommitResult.Conflict) throw Changed();
-        }
+        var (_, result) = await store.PlanAndExecuteAsync(journal, operationId, PlanAsync, coordinator, ct);
+        if (result == GovernanceCommitResult.Conflict) throw Changed();
         return await ReadAsync(operationId, actor, ct, requireSession, result == GovernanceCommitResult.Replayed);
     }
 

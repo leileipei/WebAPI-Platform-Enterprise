@@ -13,6 +13,7 @@ public sealed partial class GovernanceDeploymentEvidenceTests
 {
     [Theory]
     [InlineData("good", true)]
+    [InlineData("concurrent-cancellation", true)]
     [InlineData("wrong-source", false)]
     [InlineData("wrong-signature", false)]
     [InlineData("old-time", false)]
@@ -32,6 +33,9 @@ public sealed partial class GovernanceDeploymentEvidenceTests
         var pinned = new GovernanceWitnessTrust("ingress-fixture", "fixture-key", Convert.ToBase64String(key.ExportSubjectPublicKeyInfo()));
         var cache = new GovernanceDeploymentEvidenceCache(clock);
         var actual = scenario == "wrong-scope" ? scope with { AccessAddressRevision = 4 } : scope;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        if (scenario != "concurrent-cancellation") release.SetResult();
         byte[]? prior = null;
         using var transport = new BoundedWitnessHttpClient(new FixtureHandler(request =>
         {
@@ -49,13 +53,28 @@ public sealed partial class GovernanceDeploymentEvidenceTests
                 HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
             prior = CanonicalJson.Serialize(new SignedGovernanceDeploymentEvidenceResponse(payload, Convert.ToBase64String(signature)));
             return prior;
-        }), TimeSpan.FromSeconds(1));
+        }, ct =>
+        {
+            Interlocked.Increment(ref calls);
+            return release.Task.WaitAsync(ct);
+        }), TimeSpan.FromSeconds(5));
         using var client = new GovernanceDeploymentEvidenceHttpWitness(new Uri("https://ingress.example.test/observe"), pinned,
             journal, clock, cache, transport);
 
         Assert.Null(cache.VerifiedUntil(scope, clock.GetUtcNow()));
         if (scenario is "wrong-source" or "wrong-signature" or "old-time" or "old-claim")
             await Assert.ThrowsAsync<InvalidDataException>(() => client.RefreshAsync(default));
+        else if (scenario == "concurrent-cancellation")
+        {
+            using var caller = new CancellationTokenSource();
+            var cancelled = client.RefreshAsync(caller.Token);
+            var worker = client.RefreshAsync(default);
+            caller.Cancel();
+            try { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled); }
+            finally { release.TrySetResult(); }
+            await worker;
+            Assert.Equal(1, calls);
+        }
         else
             await client.RefreshAsync(default);
 
@@ -70,10 +89,12 @@ public sealed partial class GovernanceDeploymentEvidenceTests
         Assert.Null(cache.VerifiedUntil(scope with { ReleaseId = Guid.NewGuid() }, clock.GetUtcNow()));
     }
 
-    private sealed class FixtureHandler(Func<GovernanceDeploymentEvidenceRequest, byte[]> reply) : HttpMessageHandler
+    private sealed class FixtureHandler(Func<GovernanceDeploymentEvidenceRequest, byte[]> reply,
+        Func<CancellationToken, Task>? beforeReply = null) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            if (beforeReply is not null) await beforeReply(ct);
             var body = await request.Content!.ReadAsByteArrayAsync(ct);
             var evidence = JsonSerializer.Deserialize<GovernanceDeploymentEvidenceRequest>(body, CanonicalJson.Options)!;
             var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(reply(evidence)) };

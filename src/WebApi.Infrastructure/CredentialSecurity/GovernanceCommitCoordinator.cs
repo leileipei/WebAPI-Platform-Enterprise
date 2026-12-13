@@ -73,6 +73,15 @@ public sealed class GovernanceCommitCoordinator
     {
         var next = GovernanceJournalProtocol.NextPosition(journal, intent);
         await using var session = await store.OpenLockedAsync(journal, ct);
+        return await ExecuteLockedAsync(session, intent, next, ct);
+    }
+
+    internal Task<GovernanceCommitResult> ExecuteLockedAsync(IGovernanceCommitSession session, GovernanceWriteIntent intent,
+        CancellationToken ct) => ExecuteLockedAsync(session, intent, GovernanceJournalProtocol.NextPosition(journal, intent), ct);
+
+    private async Task<GovernanceCommitResult> ExecuteLockedAsync(IGovernanceCommitSession session, GovernanceWriteIntent intent,
+        GovernanceJournalPosition next, CancellationToken ct)
+    {
         await session.AuthorizeAsync(intent, ct);
         var local = await ReadLocalAsync(session, ct);
         var observed = await witness.ObserveAsync(journal, intent.OperationId, ct);

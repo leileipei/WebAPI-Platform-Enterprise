@@ -12,7 +12,7 @@ namespace WebApi.Infrastructure.CredentialSecurity;
 public sealed class SecurityOperationStatusReader(WebApiDbContext db,PostgresRevocationReceiptEvidence? evidence=null)
 {
  private sealed record RuntimeStatus(string Status,IReadOnlyList<RevocationTargetDto> Targets,IReadOnlyList<RevocationCoverageGapDto> CoverageGaps,
-  DateTimeOffset ObservedAt,DateTimeOffset? EarliestConfirmedLeaseExpiry);
+  DateTimeOffset ObservedAt,DateTimeOffset? EarliestConfirmedLeaseExpiry,bool WaitingForReceipt);
  private sealed record LockedStatus(RuntimeStatus Runtime,RevocationOperationDto? Receipt,PostgresRevocationReceiptEvidence.LocalEvidence? Evidence);
  private static readonly TimeSpan HeartbeatGrace=TimeSpan.FromSeconds(new PublishSettings().HeartbeatGraceSeconds);
 
@@ -47,21 +47,26 @@ public sealed class SecurityOperationStatusReader(WebApiDbContext db,PostgresRev
      CredentialRevocationEvents.CoverageState(fact))).ToArray(),[]);
   }
 
-  var first=await ReadLockedAsync(operation,AuthorizeAsync,ct,readEvidence:evidence is not null);
-  if(evidence is null||first.Evidence is not { } local)
-   return ProjectReceipt(first.Receipt!,first.Runtime,null,null);
+  var renewal=new LeaseRenewal();
+  while(true)
+  {
+   var first=await ReadLockedAsync(operation,AuthorizeAsync,ct,readEvidence:evidence is not null);
+   if(evidence is null||first.Evidence is not { } local)
+    return ProjectReceipt(first.Receipt!,first.Runtime,null,null);
 
-  // Witness I/O is bracketed by local, authorized samples. The confirmed
-  // journal attests the first sample. The last transaction tests that its
-  // facts are still applicable and that the session can still read them.
-  var independent=await evidence.ObserveAsync(local,ct);
-  var latest=await ReadLockedAsync(operation,AuthorizeAsync,ct,readEvidence:independent is not null,witnesses:local.Witnesses);
-  var receipt=latest.Receipt!;
-  var original=first.Receipt!;
-  var verification=receipt.CredentialId==original.CredentialId&&receipt.CommittedAt==original.CommittedAt&&
-   receipt.Revision==original.Revision&&receipt.Environments.SequenceEqual(original.Environments)
-   ?PostgresRevocationReceiptEvidence.Reconcile(local,independent,latest.Evidence):null;
-  return ProjectReceipt(receipt,latest.Runtime,verification,first.Runtime);
+   // Witness I/O is bracketed by local, authorized samples. If renewal
+   // crosses either sample, discard the entire pair before trying again.
+   var independent=await evidence.ObserveAsync(local,ct);
+   var latest=await ReadLockedAsync(operation,AuthorizeAsync,ct,readEvidence:independent is not null,witnesses:local.Witnesses);
+   var receipt=latest.Receipt!;
+   var original=first.Receipt!;
+   var verification=receipt.CredentialId==original.CredentialId&&receipt.CommittedAt==original.CommittedAt&&
+    receipt.Revision==original.Revision&&receipt.Environments.SequenceEqual(original.Environments)
+    ?PostgresRevocationReceiptEvidence.Reconcile(local,independent,latest.Evidence):null;
+   renewal.WaitingForReceipt=first.Runtime.WaitingForReceipt||latest.Runtime.WaitingForReceipt;
+   if(verification is null||!renewal.CanRetry)return ProjectReceipt(receipt,latest.Runtime,verification,first.Runtime);
+   await renewal.WaitAsync(ct);
+  }
  }
 
  private static ApiException RevocationMissing()=>new(404,"credential_revocation_not_found","找不到撤销操作。");
@@ -165,6 +170,7 @@ public sealed class SecurityOperationStatusReader(WebApiDbContext db,PostgresRev
   foreach(var r in acceptedReceipts)
    if(receiptIssuances.TryGetValue(r.LeaseId,out var issued)&&r.FreshUntil==issued.FreshUntil&&now>=issued.FreshUntil&&observedExpired.Add(r.LeaseId))
     await SecurityLeaseExpiryRecorder.RecordAsync(db,r.LeaseId,now,completionToken);
+  var waitingForReceipt=false;
   bool Confirmed(SecurityOperationTarget target,Guid instance)
   {
    if(clockRegressed||!target.ProtocolSupportedAtFreeze||!nodes.TryGetValue(target.NodeId,out var node)||node.EnvironmentId!=target.EnvironmentId||!securityStates.TryGetValue(target.EnvironmentId,out var securityState)||SecurityApplicationReceipt.Read(node) is not CurrentSecurityReceipt receipt||receipt.InstanceId!=instance||receipt.SecurityGeneration!=securityState.SecurityGeneration||receipt.Epoch!=securityState.Epoch||receipt.HeadHash!=securityState.HeadHash||!SnapshotSchemaCapabilities.SupportsGovernanceAtFloor(node,securityState.MinimumSnapshotSchema))return false;
@@ -174,12 +180,15 @@ public sealed class SecurityOperationStatusReader(WebApiDbContext db,PostgresRev
    // A durable operation ACK cannot prove its own authority. The separately
    // persisted current receipt must be accepted only by the signature/lease
    // validation path before it can support this status.
-   return receiptsByInstance.TryGetValue((target.NodeId,instance),out var r)&&!observedExpired.Contains(r.LeaseId)&&SecurityApplicationReceipt.MatchesAccepted(receipt,r)
-    &&receiptIssuances.TryGetValue(r.LeaseId,out var issuance)&&issuance.NodeId==r.NodeId&&issuance.InstanceId==r.InstanceId
-    // A newer issuance is not proof of application. Conversely, an older
-    // accepted receipt cannot establish current coverage after a different
-    // lease was issued, even if its own expiry has not yet passed.
-    &&latestLeases.TryGetValue((r.NodeId,r.InstanceId),out var latest)&&latest.LeaseId==r.LeaseId
+   if(!receiptsByInstance.TryGetValue((target.NodeId,instance),out var r)||observedExpired.Contains(r.LeaseId)||
+    !SecurityApplicationReceipt.MatchesAccepted(receipt,r)||!latestLeases.TryGetValue((r.NodeId,r.InstanceId),out var latest))return false;
+   // An earlier accepted proof never covers a newer issuance.
+   if(latest.LeaseId!=r.LeaseId)
+   {
+    waitingForReceipt|=LeaseRenewal.InFlight(latest,r,now);
+    return false;
+   }
+   return receiptIssuances.TryGetValue(r.LeaseId,out var issuance)&&issuance.NodeId==r.NodeId&&issuance.InstanceId==r.InstanceId
     &&latest.EnvironmentId==r.EnvironmentId&&latest.ProjectId==r.ProjectId&&latest.OrganizationId==r.OrganizationId
     &&latest.SecurityGeneration==r.SecurityGeneration&&latest.Epoch==r.Epoch&&latest.CheckpointHash==r.CheckpointHash
     &&latest.IssuedAt==issuance.IssuedAt&&latest.FreshUntil==issuance.FreshUntil&&latest.LastIssuedLeaseUntil>=latest.FreshUntil
@@ -240,6 +249,6 @@ public sealed class SecurityOperationStatusReader(WebApiDbContext db,PostgresRev
   // These timestamps describe only this diagnostic observation. The expiry
   // bound does not guarantee unchanged nodes, ledger or traffic availability.
   var earliestExpiry=result.Where(x=>x.State=="Applied").Select(x=>(DateTimeOffset?)receiptsByInstance[(x.NodeId,x.InstanceGuid)].FreshUntil).Min();
-  return new(result.Count>0&&gaps.Count==0&&applied==result.Count?"FullyApplied":applied>0?"Partial":"Unconfirmed",result,gaps,now,earliestExpiry);
+  return new(result.Count>0&&gaps.Count==0&&applied==result.Count?"FullyApplied":applied>0?"Partial":"Unconfirmed",result,gaps,now,earliestExpiry,waitingForReceipt);
  }
 }

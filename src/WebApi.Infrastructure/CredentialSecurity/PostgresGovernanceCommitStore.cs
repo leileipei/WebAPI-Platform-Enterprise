@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
+using WebApi.Contracts.Common;
 using WebApi.Domain.CredentialSecurity;
 using WebApi.Infrastructure.Persistence;
 
@@ -33,6 +34,36 @@ internal sealed class PostgresGovernanceCommitStore(string connectionString, IPo
         Require(operationId != Guid.Empty);
         await using var session = await OpenSessionAsync(journal, ct);
         return await session.InspectAsync(operationId, inspect, ct);
+    }
+
+    internal Task<(GovernanceWriteIntent Intent, GovernanceCommitResult Result)> PlanAndExecuteAsync(
+        GovernanceJournalId journal, Guid operationId,
+        Func<WebApiDbContext, GovernanceLocalJournalState, GovernanceWriteIntent?, LeaseRenewal, CancellationToken, Task<GovernanceWriteIntent>> plan,
+        GovernanceCommitCoordinator coordinator, CancellationToken ct) =>
+        InspectWithRenewalAsync(journal, operationId, plan, async (session, intent, token) =>
+            (intent, await coordinator.ExecuteLockedAsync(session, intent, token)), ct);
+
+    // The plan and its validation must see the same issuance fence. Only the
+    // read-only inspection may request another sample, never prepare or commit.
+    internal async Task<TResult> InspectWithRenewalAsync<T, TResult>(GovernanceJournalId journal, Guid operationId,
+        Func<WebApiDbContext, GovernanceLocalJournalState, GovernanceWriteIntent?, LeaseRenewal, CancellationToken, Task<T>> inspect,
+        Func<IGovernanceCommitSession, T, CancellationToken, Task<TResult>> complete, CancellationToken ct)
+    {
+        Require(operationId != Guid.Empty);
+        var renewal = new LeaseRenewal();
+        for (var retry = false; ; retry = true)
+        {
+            if (retry) await renewal.WaitAsync(ct);
+            await using var session = await OpenSessionAsync(journal, ct);
+            T value;
+            try
+            {
+                value = await session.InspectAsync(operationId,
+                    (db, local, saved, token) => inspect(db, local, saved, renewal, token), ct);
+            }
+            catch (ApiException) when (renewal.CanRetry) { continue; }
+            return await complete(session, value, ct);
+        }
     }
 
     private async Task<Session> OpenSessionAsync(GovernanceJournalId journal, CancellationToken ct)

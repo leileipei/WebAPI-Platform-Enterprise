@@ -21,13 +21,14 @@ public sealed class PostgresFormalRotationPreparation(string connectionString, G
         request = Normalize(request);
         var verifier = new FormalRotationMutation(actor, ingress, requireSession, journal: journal);
         var store = new PostgresGovernanceCommitStore(connectionString, verifier);
-        return store.InspectAsync(journal, credentialId, (db, local, _, token) =>
-            ReadPreviewAsync(db, local, credentialId, request, ifMatch, actor, requireSession, token), ct);
+        return store.InspectWithRenewalAsync<FormalRotationPreviewDto, FormalRotationPreviewDto>(journal, credentialId,
+            (db, local, _, renewal, token) => ReadPreviewAsync(db, local, credentialId, request, ifMatch, actor, requireSession, token, renewal),
+            static (_, preview, _) => Task.FromResult(preview), ct);
     }
 
     internal async Task<FormalRotationPreviewDto> ReadPreviewAsync(WebApiDbContext db, GovernanceLocalJournalState local,
         Guid credentialId, FormalRotationPreviewRequest request, string? ifMatch, ActorContext actor,
-        Func<WebApiDbContext, CancellationToken, Task>? requireSession, CancellationToken ct)
+        Func<WebApiDbContext, CancellationToken, Task>? requireSession, CancellationToken ct, LeaseRenewal? renewal = null)
     {
         if (requireSession is not null) await requireSession(db, ct);
         var credential = await db.Set<ApplicationCredential>().FromSqlInterpolated(
@@ -56,7 +57,7 @@ public sealed class PostgresFormalRotationPreparation(string connectionString, G
         SecurityLedgerMaterial ledger;
         RuntimeSnapshot snapshot;
         CredentialRunningIngressScope ingressScope;
-        try { (current, ledger, snapshot, ingressScope) = await CredentialRevocationMutation.ReadRunningCoverageAsync(db, credential, environment, now, ct); }
+        try { (current, ledger, snapshot, ingressScope) = await CredentialRevocationMutation.ReadRunningCoverageAsync(db, credential, environment, now, ct, renewal); }
         catch (ApiException error) when (error.Status is 404 or 409 or 422) { throw ScopeUnverified(); }
         var ingressExpiry = CredentialRunningIngress.VerifiedUntil(ingress, current, ingressScope, now);
         if (ingressExpiry is null || ingressExpiry <= now || application.Status != "Active" || credential.Status != "Active") throw ScopeUnverified();
@@ -97,7 +98,7 @@ public sealed class PostgresFormalRotationPreparation(string connectionString, G
         if (evidenceAt < now) throw EvidenceUnavailable();
         var proof = await FormalRotationLeaseHorizon.RequireAsync(db,
             new(journal, local.Position, current.OrganizationId, current.ProjectId, environmentId,
-                current.SecurityGeneration, current.Epoch, current.HeadHash), horizon, evidenceAt, request.HardDeadline, ct);
+                current.SecurityGeneration, current.Epoch, current.HeadHash), horizon, evidenceAt, request.HardDeadline, ct, renewal);
         var checkedAt = await SecurityDatabaseClock.ObserveAsync(db, ct);
         var prepareBudget = BoundedWitnessHttpClient.RequestTimeout;
         if (checkedAt < evidenceAt || checkedAt > proof.Upper || proof.ValidUntil - checkedAt <= prepareBudget ||

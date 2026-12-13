@@ -25,6 +25,12 @@ public interface IFormalRotationLeaseHorizonWitness
     FormalRotationLeaseHorizonEvidence? GetVerifiedHorizon(FormalRotationLeaseScope scope);
 }
 
+internal interface IRefreshableRotationHorizon : IFormalRotationLeaseHorizonWitness
+{
+    // Network I/O is permitted only after disposing the inspection session.
+    Task RefreshAsync(CancellationToken ct);
+}
+
 internal static class FormalRotationLeaseHorizon
 {
     private static readonly TimeSpan MaximumClockSkew = TimeSpan.FromSeconds(2);
@@ -34,7 +40,8 @@ internal static class FormalRotationLeaseHorizon
     // The caller obtains the exact journal and confirmed position from the commit store's locked read,
     // requiring no local pending operation. The environment ledger is verified below at that same fence.
     internal static async Task<FormalRotationLeaseHorizonEvidence> RequireAsync(WebApiDbContext db, FormalRotationLeaseScope scope,
-        IFormalRotationLeaseHorizonWitness? witness, DateTimeOffset databaseNow, DateTimeOffset hardDeadline, CancellationToken ct)
+        IFormalRotationLeaseHorizonWitness? witness, DateTimeOffset databaseNow, DateTimeOffset hardDeadline, CancellationToken ct,
+        LeaseRenewal? renewal = null)
     {
         if (witness is null || !ValidScope(scope) || !UtcInstant(databaseNow) || db.Database.CurrentTransaction is null ||
             !await db.Database.SqlQueryRaw<bool>("""
@@ -63,8 +70,16 @@ internal static class FormalRotationLeaseHorizon
             evidence.ValidUntil - evidence.Upper <= prepareBudget ||
             (evidence.LatestAllowExpiry is DateTimeOffset latest && !UtcInstant(latest))) throw EvidenceUnavailable();
 
-        if (known is DateTimeOffset expiry && (!UtcInstant(expiry) || evidence.Lower - expiry < MaximumClockSkew &&
-            (evidence.LatestAllowExpiry is not DateTimeOffset reported || reported < expiry))) throw EvidenceUnavailable();
+        if (known is DateTimeOffset expiry)
+        {
+            if (!UtcInstant(expiry)) throw EvidenceUnavailable();
+            if (evidence.Lower - expiry < MaximumClockSkew &&
+                (evidence.LatestAllowExpiry is not DateTimeOffset reported || reported < expiry))
+            {
+                if (renewal is not null) renewal.OutdatedHorizon = witness as IRefreshableRotationHorizon;
+                throw EvidenceUnavailable();
+            }
+        }
 
         if (!RotationLeaseDeadlinePolicy.CanPrepare(hardDeadline, evidence.Upper, MaximumClockSkew, prepareBudget,
             evidence.LatestAllowExpiry is DateTimeOffset allowExpiry ? [allowExpiry] : []))

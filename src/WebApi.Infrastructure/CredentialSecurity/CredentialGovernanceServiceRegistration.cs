@@ -168,7 +168,7 @@ public static class CredentialGovernanceServiceRegistration
         services.TryAddSingleton<ICredentialRevocationCoverage>(sp => sp.GetRequiredService<GovernanceDeploymentEvidenceCache>());
         services.TryAddSingleton<ICredentialRunningIngressWitness>(sp => sp.GetRequiredService<GovernanceDeploymentEvidenceCache>());
         services.TryAddSingleton<ICredentialArchivedIngressWitness>(sp => sp.GetRequiredService<GovernanceDeploymentEvidenceCache>());
-        services.TryAddSingleton<IFormalRotationLeaseHorizonWitness>(sp => sp.GetRequiredService<GovernanceDeploymentEvidenceCache>());
+        services.TryAddSingleton<IFormalRotationLeaseHorizonWitness>(sp => sp.GetRequiredService<GovernanceDeploymentEvidenceHttpWitness>());
         services.TryAddSingleton<ICredentialRetiredTargetWitness>(sp => sp.GetRequiredService<GovernanceDeploymentEvidenceCache>());
         services.AddHostedService<GovernanceDeploymentEvidenceRefreshWorker>();
     }
