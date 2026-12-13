@@ -9,6 +9,21 @@ public static class UsageBatchRules
 {
     public const int MaximumBytes=256*1024;
     public static UsageBatchRequest Parse(ReadOnlyMemory<byte> utf8,DateTimeOffset now,int maxAgeHours)
+        =>Parse(utf8,now,maxAgeHours,receiving:false);
+
+    // Coverage can age in transit even when the pulse was sealed just now. Validate
+    // the original ranges before clipping. Never change the core used for replay.
+    public static (IReadOnlyList<UsageInterval> Intervals,IReadOnlyList<UsageGap> Gaps) CoverageForReceipt(
+        ReadOnlyMemory<byte> utf8,DateTimeOffset now,int maxAgeHours)
+    {
+        var core=Parse(utf8,now,maxAgeHours,receiving:true).Core;
+        var oldest=now.ToUniversalTime().AddHours(-maxAgeHours);
+        return (
+            core.Intervals.Where(x=>x.To>oldest).Select(x=>x.From<oldest?x with{From=oldest}:x).ToArray(),
+            core.Gaps.Where(x=>x.To>oldest).Select(x=>x.From<oldest?x with{From=oldest}:x).ToArray());
+    }
+
+    private static UsageBatchRequest Parse(ReadOnlyMemory<byte> utf8,DateTimeOffset now,int maxAgeHours,bool receiving)
     {
         if(utf8.Length>MaximumBytes)throw new ApiException(413,"usage_batch_too_large","Credential统计批次超过允许大小。");
         if(maxAgeHours is <1 or >24)throw Invalid();
@@ -17,7 +32,7 @@ public static class UsageBatchRules
             using var document=JsonDocument.Parse(utf8,new JsonDocumentOptions{MaxDepth=8});
             RejectDuplicateFields(document.RootElement);
             var request=document.RootElement.Deserialize<UsageBatchRequest>(UsageProtocolJson.Options)??throw Invalid();
-            Validate(request,now.ToUniversalTime(),maxAgeHours);return request;
+            Validate(request,now.ToUniversalTime(),maxAgeHours,receiving);return request;
         }
         catch(Exception error) when(error is JsonException or ArgumentException or OverflowException)
         {throw Invalid();}
@@ -31,26 +46,29 @@ public static class UsageBatchRules
         }
         else if(value.ValueKind==JsonValueKind.Array)foreach(var item in value.EnumerateArray())RejectDuplicateFields(item);
     }
-    private static void Validate(UsageBatchRequest request,DateTimeOffset now,int maxAgeHours)
+    private static void Validate(UsageBatchRequest request,DateTimeOffset now,int maxAgeHours,bool receiving)
     {
         var core=request.Core;
         if(request.SenderInstanceId==Guid.Empty||core is null||core.Protocol!="1.0"||core.ProducerInstanceId==Guid.Empty||core.CollectorId==Guid.Empty||core.Sequence<1||core.Items is null||core.Intervals is null||core.Gaps is null||core.Items.Count>1000)throw Invalid();
         var oldest=now.AddHours(-maxAgeHours);var future=now.AddMinutes(2);
-        void Time(DateTimeOffset value)
+        void Time(DateTimeOffset value,DateTimeOffset earliest)
         {
             if(value>future)throw new ApiException(422,"usage_clock_skew","统计来源时钟超出允许偏差。");
-            if(value<oldest)throw Invalid();
+            if(value<earliest)throw Invalid();
         }
-        Time(core.SealedAt);Time(core.DurableThrough);if(core.DurableThrough>core.SealedAt)throw Invalid();
+        Time(core.SealedAt,oldest);Time(core.DurableThrough,oldest);if(core.DurableThrough>core.SealedAt)throw Invalid();
+        // Only coverage metadata gets a seal-time lower bound. Counts and
+        // watermarks must still be fresh at receipt, including on retries.
+        var coverageStart=receiving&&core.SealedAt<now?core.SealedAt.ToUniversalTime().AddHours(-maxAgeHours):oldest;
         foreach(var interval in core.Intervals)
         {
             if(interval is null||interval.From>=interval.To||interval.To>core.DurableThrough)throw Invalid();
-            Time(interval.From);Time(interval.To);
+            Time(interval.From,coverageStart);Time(interval.To,coverageStart);
         }
         foreach(var gap in core.Gaps)
         {
             if(gap is null||gap.From>=gap.To||gap.Reason is null||gap.Reason.Length is <1 or >64||gap.Reason.Any(c=>!char.IsAsciiLetterOrDigit(c)&&c is not ('_' or '-')))throw Invalid();
-            Time(gap.From);Time(gap.To);
+            Time(gap.From,coverageStart);Time(gap.To,coverageStart);
         }
         var sources=new HashSet<UsageSource>();var keys=new HashSet<string>(StringComparer.Ordinal);
         foreach(var item in core.Items)
@@ -58,7 +76,7 @@ public static class UsageBatchRules
             if(item is null||item.ApplicationId==Guid.Empty||item.CredentialId==Guid.Empty||item.ApiId==Guid.Empty||item.Source is null||item.Count is <1 or >1000000)throw Invalid();
             var source=item.Source;
             if(source.ReleaseId==Guid.Empty||source.ConfigVersion<1||source.DeploymentSequence<1||source.PayloadHash is null||source.PayloadHash.Length!=64||source.PayloadHash.Any(c=>c is not (>= '0' and <= '9' or >= 'a' and <= 'f')))throw Invalid();
-            Time(item.FirstObservedAt);Time(item.LastObservedAt);
+            Time(item.FirstObservedAt,oldest);Time(item.LastObservedAt,oldest);
             if(item.FirstObservedAt>item.LastObservedAt||item.LastObservedAt>core.DurableThrough||item.FirstObservedAt<item.GrantValidFrom||item.GrantExpiresAt is {} expires&&(expires<=item.GrantValidFrom||item.LastObservedAt>=expires))throw Invalid();
             var first=item.FirstObservedAt.UtcDateTime;var hour=new DateTimeOffset(first.Year,first.Month,first.Day,first.Hour,0,0,TimeSpan.Zero);
             if(item.HourStart!=hour||item.LastObservedAt>=hour.AddHours(1))throw Invalid();
