@@ -33,7 +33,12 @@ export function verifyBaselineCompletion(input={}){
   check(['source','harness','productTree','harnessTree'].every(k=>commit.test(identity[k]??''))&&sha.test(identity.harnessFingerprint??'')&&Object.keys(identity.harnessFiles??{}).length>0&&Object.values(identity.harnessFiles??{}).every(h=>sha.test(h)),'pinned-source-and-harness');
   check(sha.test(input.classificationManifestHash??''),'pinned-sql-classification');
   check(env.verified===true&&sha.test(env.fingerprint??'')&&sameKeys(Object.keys(env.services??{}),['gateway-a','gateway-b','controlplane','backend','postgres','redis','client'])&&['gateway-a','gateway-b','controlplane'].every(n=>env.runtimeState?.[n]?.serverGc===true&&env.runtimeState[n].processorCount===2)&&Object.entries({maxConnections:'100',sharedBuffers:'512MB',workMem:'16MB',maintenanceWorkMem:'256MB',parallelWorkersPerGather:'0',timezone:'UTC'}).every(([k,v])=>env.databaseActual?.[k]===v),'verified-runtime-environment');
-  if(input.experiment==='current-business-combined-v1'){
+  const combined = input.experiment === 'current-business-combined-v1';
+  // A stripped or misspelled label must not bypass the template and role checks.
+  if (input.experiment !== undefined || input.combinedProof !== undefined || input.combinedGateway !== undefined) {
+    check(combined, 'combined-experiment');
+  }
+  if(combined){
     const p=input.combinedProof;
     check(p?.sourceDiffVerified===true&&sha.test(p.sourceDiffSha256??'')&&p.baselineSource!==p.candidateSource&&p.candidateSource==='760493da5a5bc0f0674e7e6398260c8a5ac4a6c0'&&p.candidateProductTree==='1aa393776ac219f43c7a9de48a63632dce1c82bf'&&p.harness===identity.harness&&p.harnessFingerprint===identity.harnessFingerprint&&identity.source===(variant==='baseline'?p.baselineSource:p.candidateSource),'combined-source-difference');
     const validRole=proof=>proof?.complete===true&&proof.experimentRoleVerified===true&&proof.role===variant&&proof.modelMatched===(variant==='candidate')&&sha.test(proof.contractSha256??'')&&sha.test(proof.metadataSha256??'')&&sha.test(proof.indexesSha256??'')&&Array.isArray(proof.missingApprovedIndexes)&&sameKeys(proof.missingApprovedIndexes,variant==='baseline'?approvedIndexes.map(i=>i.name):[]);
