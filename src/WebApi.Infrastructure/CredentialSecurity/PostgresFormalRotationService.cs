@@ -67,7 +67,7 @@ public sealed partial class PostgresFormalRotationService(string connectionStrin
             return intent;
         }
 
-        var (_, result) = await store.PlanAndExecuteAsync(journal, operationId, PlanAsync, coordinator, ct);
+        var (_, result) = await store.PlanAndExecuteAsync(journal, operationId, PlanAsync, coordinator, coverage, ct);
         if (result == GovernanceCommitResult.Conflict) throw Changed();
         return await ReadAsync(operationId, actor, ct, requireSession, result == GovernanceCommitResult.Replayed);
     }

@@ -39,15 +39,17 @@ internal sealed class PostgresGovernanceCommitStore(string connectionString, IPo
     internal Task<(GovernanceWriteIntent Intent, GovernanceCommitResult Result)> PlanAndExecuteAsync(
         GovernanceJournalId journal, Guid operationId,
         Func<WebApiDbContext, GovernanceLocalJournalState, GovernanceWriteIntent?, LeaseRenewal, CancellationToken, Task<GovernanceWriteIntent>> plan,
-        GovernanceCommitCoordinator coordinator, CancellationToken ct) =>
+        GovernanceCommitCoordinator coordinator, ICredentialRevocationCoverage coverage, CancellationToken ct) =>
         InspectWithRenewalAsync(journal, operationId, plan, async (session, intent, token) =>
-            (intent, await coordinator.ExecuteLockedAsync(session, intent, token)), ct);
+            (intent, await coordinator.ExecuteLockedAsync(session, intent, token)), ct,
+            (coverage as GovernanceDeploymentEvidenceCache)?.ObservationGate);
 
     // The plan and its validation must see the same issuance fence. Only the
     // read-only inspection may request another sample, never prepare or commit.
     internal async Task<TResult> InspectWithRenewalAsync<T, TResult>(GovernanceJournalId journal, Guid operationId,
         Func<WebApiDbContext, GovernanceLocalJournalState, GovernanceWriteIntent?, LeaseRenewal, CancellationToken, Task<T>> inspect,
-        Func<IGovernanceCommitSession, T, CancellationToken, Task<TResult>> complete, CancellationToken ct)
+        Func<IGovernanceCommitSession, T, CancellationToken, Task<TResult>> complete, CancellationToken ct,
+        SemaphoreSlim? observationGate = null)
     {
         Require(operationId != Guid.Empty);
         var renewal = new LeaseRenewal();
@@ -62,7 +64,16 @@ internal sealed class PostgresGovernanceCommitStore(string connectionString, IPo
                     (db, local, saved, token) => inspect(db, local, saved, renewal, token), ct);
             }
             catch (ApiException) when (renewal.CanRetry) { continue; }
-            return await complete(session, value, ct);
+            // Never wait on an HTTP observation with a database lock held.
+            // If a refresh already started, discard the plan and sample again.
+            if (observationGate is not null && !observationGate.Wait(0))
+            {
+                renewal.RefreshInProgress = true;
+                if (renewal.CanRetry) continue;
+                throw new ApiException(503, "credential_governance_unavailable", "独立部署证明尚未完成刷新。");
+            }
+            try { return await complete(session, value, ct); }
+            finally { observationGate?.Release(); }
         }
     }
 

@@ -1627,6 +1627,7 @@ public sealed partial class PostgresWitnessedCredentialRevocationTests
         public string? Fault { get; set; }
         public bool HideOperationConfirmation { get; set; }
         public Func<CancellationToken, Task>? BeforeObserve { get; set; }
+        public Action? AfterPrepare { get; set; }
         public DateTimeOffset? FormalNow { get; set; }
         public DateTimeOffset? LatestFormalAllowExpiry { get; set; }
         public int Preparations { get; private set; }
@@ -1731,6 +1732,7 @@ public sealed partial class PostgresWitnessedCredentialRevocationTests
             Assert.Null(Pending);
             Pending = intent;
             Preparations++;
+            AfterPrepare?.Invoke();
             if (Fault == "prepare-reply-lost") throw new IOException("Fixture witness preparation response lost.");
             return Observe(intent.OperationId);
         }

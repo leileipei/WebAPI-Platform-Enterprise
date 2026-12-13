@@ -90,7 +90,7 @@ public sealed class PostgresCredentialRevocationService
             return saved;
         }
 
-        var (intent, result) = await store.PlanAndExecuteAsync(journal, operationId, PlanAsync, coordinator, ct);
+        var (intent, result) = await store.PlanAndExecuteAsync(journal, operationId, PlanAsync, coordinator, coverage, ct);
         if (result == GovernanceCommitResult.Conflict) throw Conflict();
         return CredentialRevocationIntent.Read(intent).Receipt(intent.OperationId, result == GovernanceCommitResult.Replayed);
     }

@@ -35,6 +35,10 @@ internal sealed class GovernanceDeploymentEvidenceHttpWitness(Uri endpoint, Gove
 
     private async Task RefreshCoreAsync()
     {
+        // During journal preparation the authority cannot publish a deployment
+        // snapshot. Start the observation after the local write has finished.
+        if (!await cache.ObservationGate.WaitAsync(BoundedWitnessHttpClient.RequestTimeout))
+            throw new InvalidDataException("credential_governance_deployment_evidence_unavailable");
         try
         {
             requireDisjointSigner?.Invoke();
@@ -58,6 +62,7 @@ internal sealed class GovernanceDeploymentEvidenceHttpWitness(Uri endpoint, Gove
             cache.Clear();
             throw;
         }
+        finally { cache.ObservationGate.Release(); }
     }
 
     public void Dispose() => transport.Dispose();
@@ -72,6 +77,7 @@ internal sealed class GovernanceDeploymentEvidenceCache(TimeProvider clock) : IC
         IReadOnlyDictionary<string, GovernanceRetiredTargetCoverage> RetiredTargets);
 
     private Snapshot? latest;
+    internal SemaphoreSlim ObservationGate { get; } = new(1, 1);
 
     public void Replace(GovernanceDeploymentEvidencePayload payload, long start, long frequency) =>
         Volatile.Write(ref latest, new(payload.ObservedAt, payload.ValidUntil, start, frequency,

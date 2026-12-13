@@ -15,6 +15,94 @@ public sealed partial class PostgresWitnessedCredentialRevocationTests
 {
     [Theory]
     [InlineData("revoke")]
+    [InlineData("confirm")]
+    [InlineData("prepare-reply-lost")]
+    [InlineData("invalidated")]
+    [InlineData("refresh-in-progress")]
+    public async Task LeaseRenewalDefersBackgroundObservationUntilThePreparedWriteFinishes(string action)
+    {
+        await using var fixture = await Fixture.StartAsync(includeCredentialInPublication: true);
+        var clock = TimeProvider.System;
+        var cache = new GovernanceDeploymentEvidenceCache(clock);
+        CredentialRunningIngressScope scope;
+        await using (var db = fixture.Database.Context())
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            await db.Database.ExecuteSqlRawAsync("SELECT pg_catalog.pg_advisory_xact_lock(8901202)");
+            var material = await new SecurityLedgerReader(db).ReadCompleteLockedAsync(fixture.EnvironmentId, default);
+            (scope, _) = await CredentialRunningIngress.ReadAsync(db, fixture.EnvironmentId, material, clock.GetUtcNow(), default);
+        }
+        var now = clock.GetUtcNow();
+        var claim = new GovernanceDeploymentClaim("running-ingress",
+            GovernanceDeploymentEvidenceProtocol.ScopeHash("running-ingress", scope), new string('e', 64), now, now.AddSeconds(18));
+        cache.Replace(new(new string('a', 64), "deployment", "key", now, now.AddSeconds(20), [claim], []),
+            clock.GetTimestamp(), clock.TimestampFrequency);
+        var calls = 0;
+        var handler = new RejectDeployment(() => Interlocked.Increment(ref calls));
+        using var observer = new GovernanceDeploymentEvidenceHttpWitness(new Uri("https://deployment.example.test/observe"),
+            new("deployment", "key", "unused"), fixture.Journal, clock, cache, new(handler, TimeSpan.FromSeconds(5)));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        if (action == "refresh-in-progress")
+        {
+            // An observation already in progress may not be waited on inside
+            // the database fence. Expire the bounded inspection attempts.
+            await cache.ObservationGate.WaitAsync(timeout.Token);
+            try
+            {
+                var blocked = new PostgresCredentialRevocationService(fixture.Database.ConnectionString, fixture.Journal, fixture.Witness, cache);
+                var error = await Assert.ThrowsAsync<ApiException>(() => blocked.RevokeAsync(fixture.CredentialId,
+                    new("Retire", fixture.EnvironmentId), "\"1\"", new("retire"), fixture.Actor, timeout.Token));
+                Assert.Equal("credential_governance_unavailable", error.Code);
+                Assert.Equal(0, fixture.Witness.Preparations);
+                await fixture.AssertFactsAsync(0);
+            }
+            finally { cache.ObservationGate.Release(); }
+        }
+        Task? refresh = null;
+        fixture.Witness.AfterPrepare = () =>
+        {
+            refresh = observer.RefreshAsync(timeout.Token);
+            Assert.Equal(0, Volatile.Read(ref calls));
+            if (action == "invalidated") cache.Clear();
+        };
+        if (action == "confirm")
+        {
+            var request = await PrepareFormalRotationAsync(fixture);
+            var service = new PostgresFormalRotationService(fixture.Database.ConnectionString, fixture.Journal, fixture.Witness,
+                cache, new TestRotationHorizon { Approved = true }, fixture.Archive);
+            await service.ConfirmAsync(fixture.CredentialId, request, "\"1\"", new("scheduled"), fixture.Actor, timeout.Token);
+        }
+        else
+        {
+            if (action == "prepare-reply-lost") fixture.Witness.Fault = action;
+            var service = new PostgresCredentialRevocationService(fixture.Database.ConnectionString, fixture.Journal, fixture.Witness, cache);
+            var command = service.RevokeAsync(fixture.CredentialId, new("Retire", fixture.EnvironmentId), "\"1\"",
+                new("retire"), fixture.Actor, timeout.Token);
+            if (action == "prepare-reply-lost") await Assert.ThrowsAsync<IOException>(() => command);
+            else if (action == "invalidated")
+                Assert.Equal("credential_revocation_coverage_unknown", (await Assert.ThrowsAsync<ApiException>(() => command)).Code);
+            else await command;
+            await fixture.AssertFactsAsync(action is "prepare-reply-lost" or "invalidated" ? 0 : 1);
+        }
+        Assert.NotNull(refresh);
+        await Assert.ThrowsAsync<InvalidDataException>(() => refresh);
+        Assert.Equal(1, calls);
+        Assert.Null(cache.VerifiedUntil(scope, clock.GetUtcNow()));
+        Assert.Equal(1, fixture.Witness.Preparations);
+        Assert.Equal(action is "prepare-reply-lost" or "invalidated" ? 0 : 1, fixture.Witness.Confirmations);
+    }
+
+    private sealed class RejectDeployment(Action called) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            called();
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable));
+        }
+    }
+
+    [Theory]
+    [InlineData("revoke")]
     [InlineData("preview")]
     [InlineData("confirm")]
     [InlineData("receipt-first")]

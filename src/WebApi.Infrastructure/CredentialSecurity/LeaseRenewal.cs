@@ -16,6 +16,7 @@ internal sealed class LeaseRenewal
     private long? started;
 
     internal bool WaitingForReceipt { get; set; }
+    internal bool RefreshInProgress { get; set; }
     internal IRefreshableRotationHorizon? OutdatedHorizon { get; set; }
 
     internal static bool InFlight(GatewaySecurityLease latest, GatewaySecurityCurrentReceipt receipt, DateTimeOffset now) =>
@@ -25,7 +26,7 @@ internal sealed class LeaseRenewal
         latest.Epoch == receipt.Epoch && latest.IssuedAt >= receipt.ReceivedAt && latest.IssuedAt <= now &&
         latest.FreshUntil > now && receipt.FreshUntil > now;
 
-    internal bool CanRetry => retries < MaximumRetries && (WaitingForReceipt ||
+    internal bool CanRetry => retries < MaximumRetries && (WaitingForReceipt || RefreshInProgress ||
         OutdatedHorizon is not null && refreshes < MaximumRefreshes) &&
         (started is null || Stopwatch.GetElapsedTime(started.Value) < WaitBudget);
 
@@ -37,6 +38,7 @@ internal sealed class LeaseRenewal
         var horizon = OutdatedHorizon;
         OutdatedHorizon = null;
         WaitingForReceipt = false;
+        RefreshInProgress = false;
         retries++;
         if (horizon is null)
         {
