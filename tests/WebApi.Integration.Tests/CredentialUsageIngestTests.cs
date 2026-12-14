@@ -76,6 +76,51 @@ public sealed class CredentialUsageIngestTests
             await db.Entry(Api.Application).ReloadAsync();
         }
         public UsageBatchRequest Batch(long sequence=1,long count=7)=>new(Instance,new("1.0",Instance,Collector,sequence,Observed.AddSeconds(2),Observed.AddSeconds(1),[new(Observed.AddSeconds(-1),Observed.AddSeconds(1))],[],[new(Api.Application.Id,Credential.Id,Api.Api.Id,Observed.AddHours(-1),Observed.AddHours(1),Source,Hour,count,Observed,Observed)]));
+        public async Task<UsageBatchRequest> GovernedBatchAsync(string variant)
+        {
+            var basis = JsonSerializer.Deserialize<RuntimeSnapshot>(Payload, CanonicalJson.Options)!;
+            var environment = basis.EnvironmentId;
+            var route = basis.Routes.Single() with { EnvironmentId = environment, AuthorizationRevision = 3 };
+            var application = basis.Applications.Single();
+            var legacy = variant == "legacy";
+            var credential = application.Credentials.Single() with
+            {
+                EnvironmentId = legacy ? null : variant == "foreign" ? Guid.NewGuid() : environment,
+                BindingMode = legacy ? "LegacyGlobal" : "EnvironmentBound"
+            };
+            var permission = application.Permissions.Single() with
+            {
+                EnvironmentId = environment,
+                Mode = legacy ? "LegacyApi" : "RouteMethod",
+                RouteMethods = legacy || variant == "empty" ? [] : [new(route.Id, variant == "stale" ? 2 : 3, ["GET"])]
+            };
+            var governed = basis with
+            {
+                SchemaVersion = variant == "unsupported" ? "2.3" : "2.4", ConfigVersion = 2,
+                RequiredSecurityGeneration = Guid.NewGuid(), RequiredSecurityEpoch = 1,
+                RequireEnvironmentCredentials = !legacy, MinimumSnapshotSchema = legacy ? "2.0" : variant == "unsupported" ? "2.3" : "2.4",
+                Routes = [route], Applications = [application with
+                {
+                    EnvironmentId = environment, Credentials = [credential],
+                    Permissions = variant == "ambiguous" ? [permission, permission] : [permission]
+                }]
+            };
+            var bytes = CanonicalJson.Serialize(governed);
+            var hash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+            var version = new GatewayConfigVersion { EnvironmentId = environment, VersionNo = 2, CreatedBy = Api.User.Id,
+                SnapshotHash = hash, PublishedAt = Observed.AddMinutes(-1), Status = "Published" };
+            var release = new ReleaseRecord { EnvironmentId = environment, ReleaseNo = "usage-governed", RequestedBy = Api.User.Id,
+                ReleaseType = "publish", Status = "Succeeded", FromConfigVersion = 1, ToConfigVersion = 2, DeploymentSequence = 2 };
+            await using var db = Api.Context();
+            db.AddRange(version, release, new GatewayConfigSnapshot { ConfigVersionId = version.Id,
+                Payload = Encoding.UTF8.GetString(bytes), PayloadBytes = bytes, SizeBytes = bytes.Length });
+            await db.SaveChangesAsync();
+            var batch = Batch();
+            var item = batch.Core.Items.Single();
+            var current = item with { Source = new(release.Id, 2, 2, variant == "hash" ? new string('0', 64) : hash),
+                GrantValidFrom = variant == "window" ? item.GrantValidFrom.AddSeconds(1) : item.GrantValidFrom, Count = 3 };
+            return batch with { Core = batch.Core with { Items = [item, current] } };
+        }
         public async Task<HttpResponseMessage> SendAsync(string suffix,object body,Guid? node=null,string? secret=null)
         {
             using var request=new HttpRequestMessage(HttpMethod.Post,$"/internal/v1/nodes/{node??Node.Id}/credential-usage/{suffix}"){Content=JsonContent.Create(body,options:UsageProtocolJson.Options)};
@@ -96,6 +141,51 @@ public sealed class CredentialUsageIngestTests
         }
         public ValueTask DisposeAsync()=>Api.DisposeAsync();
     }
+    [Theory]
+    [InlineData("bound")]
+    [InlineData("legacy")]
+    public async Task Governed_usage_survives_publication_and_replay_without_admitting_a_live_snapshot(string binding)
+    {
+        await using var s = new Scenario();
+        await s.InitializeAsync();
+        await s.BindAsync();
+        var request = await s.GovernedBatchAsync(binding);
+        await using var db = s.Api.Context();
+        var config = await db.Set<GatewayConfigVersion>().SingleAsync(x => x.VersionNo == 2);
+        var row = await db.Set<GatewayConfigSnapshot>().SingleAsync(x => x.ConfigVersionId == config.Id);
+        var source = request.Core.Items.Last().Source;
+        Assert.Throws<InvalidDataException>(() => WebApi.Infrastructure.Runtime.RedisSnapshotStore.Validate(
+            s.Api.Environment.Id, new(source.ReleaseId, 2, 2, source.PayloadHash, row.SizeBytes), row.PayloadBytes));
+        using var response = await s.SendAsync("batches", request);
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        Assert.Equal("Applied", (await response.Content.ReadFromJsonAsync<UsageReceipt>())!.Result);
+        Assert.Equal("AlreadyApplied", (await s.ApplyAsync(request)).Result);
+        Assert.Equal(3, (await s.ApplyAsync(s.Batch(sequence: 2))).NextExpectedSequence);
+        await s.AssertCountAsync(17);
+    }
+
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("stale")]
+    [InlineData("ambiguous")]
+    [InlineData("foreign")]
+    [InlineData("hash")]
+    [InlineData("window")]
+    [InlineData("unsupported")]
+    public async Task Governed_usage_rejects_unproven_sources_atomically(string fault)
+    {
+        await using var s = new Scenario();
+        await s.InitializeAsync();
+        await s.BindAsync();
+        using var response = await s.SendAsync("batches", await s.GovernedBatchAsync(fault));
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Equal("invalid_usage_source", (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+        await using var db = s.Api.Context();
+        Assert.Empty(await db.Set<CredentialUsageBatch>().ToArrayAsync());
+        Assert.Empty(await db.Set<CredentialUsageHourly>().ToArrayAsync());
+        Assert.Equal(0, (await db.Set<CredentialUsageCollector>().SingleAsync()).AcceptedSequence);
+    }
+
     [Fact]
     public async Task Query_cannot_mix_old_zero_with_coverage_committed_by_concurrent_final_batch()
     {
