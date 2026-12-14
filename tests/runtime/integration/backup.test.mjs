@@ -23,6 +23,15 @@ test('real backups cover unbound, bound without demo and bound with demo', async
       const manifest = JSON.parse(await fs.readFile(path.join(target, 'backup-manifest.json'), 'utf8'));
       for (const name of dataVolumes) assert.ok((await fs.stat(path.join(target, name + '.tar'))).size > 0);
       assert.ok(manifest.files['postgres.dump']);
+      const dump = path.join(target,'postgres.dump');
+      assert.equal((await fs.stat(dump)).mode & 0o777,0o600);
+      const handle = await fs.open(dump,'r');
+      try {
+        await ctx.compose('exec','-T','postgres','test','!','-e','/tmp/local-runtime.dump');
+        const pg = (await inspectResources(state)).find(r => r.Kind==='container' &&
+          r.Config?.Labels?.['com.docker.compose.service']==='postgres' && r.State.Running);
+        await docker(['exec','-i',pg.Id,'pg_restore','--list'], {inputFd:handle.fd});
+      } finally { await handle.close(); }
       assert.equal(!!manifest.files['verification-reports.tar'], ctx.reportsSupported);
       if (ctx.reportsSupported) assert.ok((await fs.stat(path.join(target, 'verification-reports.tar'))).size > 0);
       const after = await inspectResources(state);

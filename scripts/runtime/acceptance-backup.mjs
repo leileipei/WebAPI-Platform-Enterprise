@@ -309,9 +309,44 @@ export async function createBackup(ctx,target,{contextFactory=prepareContext}={}
  const directory=ctx.directory;await ownedDirectory(directory);
  return withRuntimeLock(directory,async()=>{await assertRestoreComplete(directory);const current=await loadState(directory);if(current.ownerId!==ctx.state.ownerId||current.projectName!==ctx.state.projectName)throw Error('Backup runtime owner mismatch');if(!current.initialized||current.pendingConfiguration||current.bindingPhase==='Validated')throw Error('Backup requires initialized runtime with no pending configuration; complete configure retry first');const release=await loadRelease(path.join(directory,'release.json'));return writeBackup(await contextFactory(directory,current,release),target);});
 }
+// Stream the custom archive into the private backup directory. No dump file is
+// created inside the long-lived database container, even on interruption.
+export async function dumpPostgres(state, target, {inspect=inspectResources, run=docker}={}) {
+ const resources=await inspect(state);
+ assertOwnership(state,resources);
+ const matches=resources.filter(r=>r.Kind==='container' &&
+  r.Config?.Labels?.['com.docker.compose.service']==='postgres' &&
+  r.Config.Labels['com.docker.compose.oneoff']!=='True');
+ const [pg]=matches;
+ if(matches.length!==1 || !pg.State?.Running || !/^[a-f0-9]{64}$/.test(pg.Id))
+  throw Error('Backup needs exactly one running PostgreSQL container');
+ const file=path.join(await ownedDirectory(target),'postgres.dump');
+ const handle=await fs.open(file,'wx+',0o600);
+ try {
+  const result=await run(['exec',pg.Id,'pg_dump','-U','webapi','-d','webapi','--format=custom'],
+   {outputFd:handle.fd,maxOutputBytes:64*1024});
+  const header=Buffer.alloc(5);
+  const {bytesRead}=await handle.read(header,0,header.length,0);
+  if(result.exitCode!==0 || bytesRead!==header.length || !header.equals(Buffer.from('PGDMP')))
+   throw Error('Invalid PostgreSQL dump');
+  await handle.sync();
+  const opened=await handle.stat(), named=await safeFile(file);
+  if(opened.dev!==named.dev || opened.ino!==named.ino || opened.nlink!==1)
+   throw Error('PostgreSQL dump changed during backup');
+ } catch(error) {
+  try {
+   const opened=await handle.stat(), named=await fs.lstat(file);
+   if(named.dev===opened.dev && named.ino===opened.ino)await fs.unlink(file);
+  } catch(cleanup) {
+   if(cleanup.code!=='ENOENT')throw attachScenarioFailure(error,'dumpCleanupError',cleanup);
+  }
+  throw error;
+ } finally {await handle.close();}
+}
 async function writeBackup(ctx,target){
  const volumes=backupVolumeNames(ctx);const resources=await inspectResources(ctx.state);assertOwnership(ctx.state,resources);for(const name of volumes)if(!resources.some(r=>r.Kind==='volume'&&r.Name===ctx.state.projectName+'_'+name))throw Error('Backup requires every owned data volume to exist');await fs.mkdir(target,{mode:0o700});return withBackupServicesPaused(ctx,async()=>{await ctx.compose('up','-d','--wait','--no-recreate','postgres');
- await ctx.compose('exec','-T','postgres','pg_dump','-U','webapi','-d','webapi','--format=custom','--file=/tmp/local-runtime.dump');const pg=(await inspectResources(ctx.state)).find(r=>r.Kind==='container'&&r.Config?.Labels?.['com.docker.compose.service']==='postgres');await docker(['cp',pg.Id+':/tmp/local-runtime.dump',path.join(target,'postgres.dump')]);await fs.chmod(path.join(target,'postgres.dump'),0o600);await ctx.compose('stop','postgres','redis');
+ await dumpPostgres(ctx.state,target);
+ await ctx.compose('stop','postgres','redis');
  const args=['run','--rm','--user','0:0','--mount',`type=bind,src=${target},dst=/backup`];for(const name of volumes)args.push('--mount',`type=volume,src=${ctx.state.projectName}_${name},dst=/volumes/${name},readonly`);if(ctx.migrationEvidenceSupported)args.push('--mount',`type=bind,src=${path.join(ctx.directory,'artifacts',ctx.release.sourceRevision,'deploy/runtime/archive-migration-evidence.sh')},dst=/archive-evidence,readonly`);args.push(ctx.release.dependencyImages.sdk,'bash','-c','set -e; umask 077; for name in '+volumes.join(' ')+'; do if [ "$name" = migration-evidence ]; then bash /archive-evidence /volumes/$name /backup/$name.tar; else tar --numeric-owner -cf /backup/$name.tar -C /volumes/$name .; fi; done');await docker(args);
  const evidenceInspection=ctx.migrationEvidenceSupported?await inspectMigrationEvidenceArchive(path.join(target,'migration-evidence.tar'),ctx.release.imageId):null;
  await fs.cp(path.join(ctx.directory,'secrets'),path.join(target,'secrets'),{recursive:true});
