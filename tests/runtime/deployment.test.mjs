@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 
 test('backend test SDK does not retain the shared compiler alongside the test host', () => {
   const owner = '11111111-1111-4111-8111-111111111111';
-  const testEnv = {...process.env, UseSharedCompilation: 'true'};
+  const testEnv = {...process.env, UseSharedCompilation: 'true', MSBUILDDISABLENODEREUSE: '0'};
   for (const suite of ['CONTRACT', 'SSO', 'POLICY']) {
     testEnv[`WEBAPI_${suite}_TEST_OWNER`] = owner;
     testEnv[`WEBAPI_${suite}_TEST_DIRECTORY`] = '/tmp/webapi-test-config';
@@ -13,6 +13,7 @@ test('backend test SDK does not retain the shared compiler alongside the test ho
     const {services} = JSON.parse(execFileSync('docker', ['compose', ...files, 'config', '--format', 'json'],
       {env: testEnv, encoding: 'utf8'}));
     assert.equal(services.sdk.environment.UseSharedCompilation, 'false', files.join(' '));
+    assert.equal(services.sdk.environment.MSBUILDDISABLENODEREUSE, '1', files.join(' '));
   }
 });
 

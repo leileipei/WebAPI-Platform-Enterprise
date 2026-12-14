@@ -27,8 +27,9 @@ services:
     secrets: [postgres-password]
     environment:
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
-      # Release compiler memory before the test host starts in this one-shot SDK.
+      # Release compiler and build workers between commands in this one-shot SDK.
       UseSharedCompilation: 'false'
+      MSBUILDDISABLENODEREUSE: '1'
       WEBAPI_TEST_DB_HOST: postgres
 secrets:
   postgres-password:

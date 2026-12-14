@@ -12,7 +12,9 @@ dotnet build "$work/runner/WebApi.Contracts.TestLogger.csproj" --configuration R
   --output "$work/adapter" -p:RestoreLockedMode=true -p:RestoreSources="$work/runner"
 
 export WEBAPI_CONTRACT_RESULT="$work/completion.json"
-dotnet test --test-adapter-path "$work/adapter" --logger WebApiContractCompletion "$@"
+# MSBuild keeps its workers until dotnet test returns. Build in process while
+# leaving the test runner's parallelism (including xUnit settings) unchanged.
+dotnet test -maxcpucount:1 --test-adapter-path "$work/adapter" --logger WebApiContractCompletion "$@"
 if [ -f "$WEBAPI_CONTRACT_RESULT" ]; then
   cat "$WEBAPI_CONTRACT_RESULT" > /contract-completion.json
 fi
