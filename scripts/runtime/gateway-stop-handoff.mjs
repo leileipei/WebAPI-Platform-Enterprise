@@ -14,7 +14,31 @@ const check=(ok,reason)=>{if(!ok)fail(reason);};
 const same=(a,b)=>Object.keys(a).length===Object.keys(b).length && Object.keys(a).every(key=>a[key]===b[key]);
 const digestPattern=/^[a-f0-9]{64}$/;
 const imagePattern=/^sha256:[a-f0-9]{64}$/;
+const legacyOrigin='http://control-plane:8080';
+const secureOrigins=['https://control-plane:8444','https://control-plane:8080'];
 function validMac(a,b){return typeof a==='string'&&digestPattern.test(a)&&timingSafeEqual(Buffer.from(a,'hex'),Buffer.from(b,'hex'));}
+
+function transportBinding(env) {
+  const url=env.Gateway__ControlPlaneUrl;
+  const prefix='Gateway__HttpsHandoff__';
+  const names=Object.keys(env).filter(k=>/^Gateway__HttpsHandoff(?:__|$)/i.test(k));
+  if(!names.length){
+    check(url===legacyOrigin||secureOrigins.includes(url),'unexpected control-plane endpoint.');
+    // Existing signed HTTP preparations have no transport field.
+    return {identity:url,fields:url===legacyOrigin?{}:{transport:url}};
+  }
+  const keys=['Source','Target','EnvironmentId','NodeName','CollectorId','CheckpointSha256','ServerCertificateSha256','StartBeforeUtc'];
+  const values=keys.map(k=>env[prefix+k]);
+  const [source,target,environment,node,collector,checkpoint,certificate,deadline]=values;
+  check(names.length===keys.length&&values.every(Boolean)&&secureOrigins.includes(url)&&source===legacyOrigin&&target===url&&
+    environment===env.Gateway__EnvironmentId.toLowerCase()&&node===env.Gateway__NodeName&&
+    validGuid(collector)&&collector===collector.toLowerCase()&&digestPattern.test(checkpoint)&&digestPattern.test(certificate)&&
+    /^(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d{1,7})?(?:Z|\+00:00)$/.test(deadline)&&Number.isFinite(Date.parse(deadline)),
+    'incomplete or inconsistent HTTPS handoff.');
+  // This deadline restricts startup, not the subsequent capture of an exit.
+  const policy=['webapi/gateway-https-handoff/v1',...values].join('\n');
+  return {identity:source,policy,fields:{transport:url,httpsHandoff:hash(policy)}};
+}
 
 function utcNanoseconds(value) {
   const parts=/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(?:Z|\+00:00)$/.exec(value);
@@ -60,8 +84,8 @@ async function readGateway(run,state,service,containerId,bootId) {
     digestPattern.test(c.Id) && (!containerId||c.Id===containerId) && imagePattern.test(c.Image) &&
     state.binding?.nodeNames.includes(name) && validGuid(env.Gateway__EnvironmentId) &&
     env.Gateway__EnvironmentId.toLowerCase()===state.binding.environmentId.toLowerCase() &&
-    env.Gateway__NodeName===name && env.Gateway__LkgDirectory==='/lkg' &&
-    env.Gateway__ControlPlaneUrl==='http://control-plane:8080','service configuration or process identity does not match.');
+    env.Gateway__NodeName===name && env.Gateway__LkgDirectory==='/lkg','service configuration or process identity does not match.');
+  const binding=transportBinding(env);
   const lkg=c.Mounts.filter(m=>m.Destination==='/lkg'||m.Destination.startsWith('/lkg/'));
   check(lkg.length===1 && lkg[0].Type==='volume' && lkg[0].RW===true && lkg[0].Name===volumeName,
     'each gateway requires its own writable LKG volume.');
@@ -72,7 +96,8 @@ async function readGateway(run,state,service,containerId,bootId) {
   check(engine.length>=16 && engine.length<=128 && !/\s/.test(engine) && validGuid(bootId),'Docker engine or Linux boot identity unavailable.');
   check(Number.isFinite(Date.parse(c.State.StartedAt)) && Number.isInteger(c.RestartCount),'container start identity unavailable.');
   return {process:{engine,bootId,containerId:c.Id,image:c.Image,owner:state.ownerId,project:state.projectName,service,
-    environmentId:env.Gateway__EnvironmentId.toLowerCase(),nodeName:name,lkg:restoreVolumeIdentity(vol),startedAt:c.State.StartedAt,restarts:c.RestartCount},state:c.State,volumeName};
+    environmentId:env.Gateway__EnvironmentId.toLowerCase(),nodeName:name,lkg:restoreVolumeIdentity(vol),startedAt:c.State.StartedAt,restarts:c.RestartCount,
+    ...binding.fields},state:c.State,volumeName,binding};
 }
 
 async function uniqueWriter(run,observation) {
@@ -134,7 +159,9 @@ export async function gatewayStopHandoff(action,{directory,service,nodeId,handof
       const journal=JSON.parse((await run([...sandbox,'--mount',mount,'--entrypoint','dotnet',cp.Image,tool,'traffic-handoff-journal'],
         {maxOutputBytes:8192})).stdout);
       check(journal.bootId===bootId && journal.nodeName===first.process.nodeName && journal.environmentId===first.process.environmentId &&
-        journal.controlPlane==='http://control-plane:8080' && journal.enrollmentHash===hash(key) && validGuid(journal.instanceId) &&
+        journal.controlPlane===first.binding.identity && journal.enrollmentHash===hash(key) && validGuid(journal.instanceId) &&
+        (first.binding.policy ? digestPattern.test(journal.checksum) &&
+          validMac(journal.handoffMac,mac(key,first.binding.policy+'\n'+journal.checksum)) : journal.handoffMac==null) &&
         Date.parse(journal.lastWrite)>Date.parse(journal.firstWrite) &&
         Date.parse(journal.firstWrite)>=Date.parse(first.process.startedAt)-1000,'live journal has a different writer or enrollment.');
       const current=await callNode(run,cp,'read',{service,nodeId,instanceId:journal.instanceId});

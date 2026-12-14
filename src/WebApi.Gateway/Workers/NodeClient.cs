@@ -52,7 +52,9 @@ public sealed class NodeClient : IDisposable
 
         HttpClient CreateClient(TimeSpan timeout)
         {
-            var result=new HttpClient(new SocketsHttpHandler {UseCookies=false,AllowAutoRedirect=false})
+            var handler=new SocketsHttpHandler {UseCookies=false,AllowAutoRedirect=false};
+            settings.HttpsHandoff?.Configure(handler);
+            var result=new HttpClient(handler)
                 {BaseAddress=settings.ControlPlaneUrl,Timeout=timeout,MaxResponseContentBufferSize=48L*1024*1024};
             result.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",secret);
             return result;
