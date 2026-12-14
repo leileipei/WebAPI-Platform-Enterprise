@@ -1,4 +1,27 @@
-# 2.4 隔离见证复验
+# 隔离见证复验
+
+## 2.0 双网关接管
+
+旧版演练在宿主共享目录替换 `observations.json` 时，读方可能短暂找不到文件。同一挑战的历史见证已经成功，时间见证仍可能返回 503。2.0 接管脚本现在将临时文件和实时登记放在本次演练独占的本地卷。演练进程可写，见证只读。登记、签名和时效检查沿用原规则，文件缺失时不读取旧副本。
+
+在项目根目录执行下列命令。输入是 2.0 接管演练包中含 `source/tools` 和 `scripts` 的目录，输出路径须尚不存在。程序仅复制两个演练项目的源码与相关脚本，不会复制密钥、历史回执或已编译的程序。
+
+~~~sh
+python3 -B tools/WitnessLabAuthority/prepare_legacy.py "$LAB_BASE" "$LAB_NEW"
+python3 -B -m unittest discover -s tools/WitnessLabAuthority -p 'test_*.py'
+~~~
+
+沿用配套演练包的依赖、构建流程和独立测试身份，重建见证与场景程序。使用生成的 `scripts/prepare-preprod.py` 及 `scripts/run-preprod.py`。外层启动和回收脚本需要识别本次项目的三个卷，分别为 `postgres-data`、`redis-data`、`observations`。保留归属核查，回收时将场景容器退出码与 `logs/orchestrator.jsonl` 的 `scenario-exited` 事件比对。成功时以 `phase/last-observations.json` 留存末次观测，归档副本不参与运行决策。
+
+接管场景退出成功后，入口还会核对每个挑战的时间、历史应答是否成对且成功。只有通过检查并写入 `challenge-pairs-verified` 回执后，才会在 `logs/exit-code` 记录成功。验收时同时核对入口退出码和该回执。可以单独复查旧记录。
+
+~~~sh
+python3 -B tools/WitnessLabAuthority/check_legacy_challenges.py "$RUN/authority/wire-audit.jsonl"
+~~~
+
+此项只判断该演练的双路请求可用性，配套验签与审计链核对仍需执行。故意发送无效时间或历史挑战的负向测试要分开记录。2.0 未登记 2.4 部署证明时，部署证明的拒绝单独统计。演练数据不用于正式见证登记。
+
+## 2.4 专用卷演练
 
 本目录供单独交付的双网关预生产演练程序使用。平台运行程序不加载这些源码。输入采用 2026-12-13 的 2.4 专用卷演练版本，包含 `WitnessLabAuthority`、`WitnessLabScenario` 两个源码目录。不要修改已归档的演练材料。
 

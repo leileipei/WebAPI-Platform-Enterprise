@@ -1,0 +1,70 @@
+--- a/source/tools/WitnessLabAuthority/Program.cs
++++ b/source/tools/WitnessLabAuthority/Program.cs
+@@ -49,4 +49,4 @@
+ var app = builder.Build();
+-using var registry = new LabRegistry(registryDirectory, store, app.Logger, maintenanceStore);
++using var registry = new LabRegistry("/isolated-observations", store, app.Logger, maintenanceStore);
+ var witness = new WitnessService(identity, store, registry, maintenanceStore, new LabMaintenanceRegistry(registryDirectory));
+ app.Logger.LogInformation("Starting isolated lab witness. Ingress probes check the fixed gateway addresses and loaded version. " +
+--- a/source/tools/WitnessLabScenario/LabObservations.cs
++++ b/source/tools/WitnessLabScenario/LabObservations.cs
+@@ -13,4 +13,4 @@
+ internal sealed class LabObservations(LabHosts hosts, Guid environmentId)
+ {
+-    private const string RegistryPath = "/lab-registry/observations.json";
++    internal const string RegistryPath = "/isolated-observations/observations.json";
+     private GovernanceEnvironmentHistoryCheckpoint? genesis;
+--- a/source/tools/WitnessLabScenario/ScenarioLegacy.cs
++++ b/source/tools/WitnessLabScenario/ScenarioLegacy.cs
+@@ -667,5 +667,8 @@
+         var name = $"p08-retired-running-ingress-{Guid.NewGuid():N}.json";
+         var destination = Path.Combine("/lab-registry/evidence", name);
+-        File.Move("/lab-registry/observations.json", destination, overwrite: false);
++        // Withdraw the live name atomically, then archive its immutable bytes.
++        var retired = Path.Combine(Path.GetDirectoryName(LabObservations.RegistryPath)!, name);
++        File.Move(LabObservations.RegistryPath, retired, overwrite: false);
++        File.Copy(retired, destination, overwrite: false);
+         var bytes = await File.ReadAllBytesAsync(destination, ct);
+         var phasePath = Path.Combine("/lab-phase/p08-evidence", name);
+--- a/source/tools/WitnessLabScenario/Program.cs
++++ b/source/tools/WitnessLabScenario/Program.cs
+@@ -40,4 +40,6 @@
+                     throw new LabFailure("Legacy scenario is not present in this fixed fixture artifact.");
+                 await execution;
++                // Audit export only. The witness never reads this copy.
++                File.Copy(LabObservations.RegistryPath, "/lab-phase/last-observations.json", overwrite: false);
+             }
+             else await scenario.RunAsync();
+--- a/scripts/prepare-preprod.py
++++ b/scripts/prepare-preprod.py
+@@ -129,4 +129,6 @@
+          "volumes":{vol:{"labels":label} for vol in ["postgres-data","redis-data"]},
+          "secrets":{"postgres-password":{"file":str(clients/"postgres-password")}}}
++from legacy_observations import attach
++attach(compose, label)
+ (lab/"compose.json").write_text(json.dumps(compose,indent=2)+"\n")
+ print("project="+project)
+--- a/scripts/run-preprod.py
++++ b/scripts/run-preprod.py
+@@ -65,4 +65,8 @@
+     call(base+["up","-d","--pull","never","--no-deps","scenario"],log="startup.log")
+     instance=owned("scenario")
++    from legacy_observations import verify
++    volume, = json.loads(call(["docker", "volume", "inspect", project + "_observations"]))
++    verify(volume, {service: owned(service)["Mounts"] for service in ("scenario", "witness")}, project, owner)
++    event("verified-private-observation-volume", readerReadOnly=True, local=True)
+     event("scenario-started",containerId=instance["Id"],owner=owner,project=project)
+     deadline=time.monotonic()+1800;restart_seen=None;database_seen=set()
+@@ -70,5 +74,10 @@
+         instance=owned("scenario")
+         if not instance["State"]["Running"]:
+-            success=instance["State"]["ExitCode"]==0
+-            event("scenario-exited",exitCode=instance["State"]["ExitCode"]);break
++            event("scenario-exited", exitCode=instance["State"]["ExitCode"])
++            if instance["State"]["ExitCode"] == 0:
++                from check_legacy_challenges import check
++                with (run / "authority/wire-audit.jsonl").open("rb") as audit_file:
++                    event("challenge-pairs-verified", pairs=check(audit_file))
++                success = True
++            break
+         if time.monotonic()>deadline:raise RuntimeError("owned scenario exceeded 1800-second budget")
