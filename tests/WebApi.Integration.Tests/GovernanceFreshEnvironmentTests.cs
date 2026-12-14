@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using WebApi.Contracts.Catalog;
 using WebApi.Contracts.Governance;
+using WebApi.Infrastructure.CredentialSecurity;
 using WebApi.Infrastructure.Persistence.Entities;
 using WebApi.Integration.Tests.Support;
 using Xunit;
@@ -36,11 +37,44 @@ public sealed class GovernanceFreshEnvironmentTests
         Assert.NotEqual(Guid.Empty, origin.FreshProofId);
         Assert.Null(origin.EvidenceHash);
         Assert.Null(origin.ConfirmedBy);
+        var ledger = await new SecurityLedgerReader(db).ReadCompleteAsync(environmentId);
+        Assert.Equal(api.Organization.Id, ledger.OrganizationId);
+        Assert.Equal(api.Project.Id, ledger.ProjectId);
+        Assert.NotEqual(Guid.Empty, ledger.SecurityGeneration);
+        Assert.Equal(0, ledger.Epoch);
+        Assert.Equal(SecurityEventHash.Genesis, ledger.HeadHash);
+        Assert.False(ledger.InitialRequireEnvironmentCredentials);
+        Assert.False(ledger.RequireEnvironmentCredentials);
+        Assert.Equal("2.0", ledger.MinimumSnapshotSchema);
+        Assert.Empty(ledger.Events);
+        Assert.Empty(ledger.Revocations);
         var audit = await db.Set<AuditLog>().SingleAsync(x => x.Action == "environment.create");
         Assert.Contains("FreshNonStrict", audit.AfterJson);
         Assert.Contains(origin.FreshProofId!.Value.ToString(), audit.AfterJson);
         // Directly seeded old data is not retroactively given a fresh origin.
         Assert.False(await db.Set<EnvironmentSecurityInitialization>().AnyAsync(x => x.EnvironmentId == api.Environment.Id && x.State == "FreshNonStrict"));
+        Assert.False(await db.Set<EnvironmentSecurityState>().AnyAsync(x => x.EnvironmentId == api.Environment.Id));
+    }
+
+    [Fact]
+    public async Task FailedInitialLedgerWriteRollsBackFreshEnvironmentAndAudit()
+    {
+        await using var api = new ApiFixture();
+        await api.InitializeAsync();
+        await api.SeedScopeAsync();
+        using var login = await api.LoginAsync();
+        login.EnsureSuccessStatusCode();
+        await using var db = api.Context();
+        await db.Database.ExecuteSqlRawAsync(
+            "ALTER TABLE environment_security_states ADD CONSTRAINT test_reject_initial_state CHECK (false) NOT VALID");
+
+        using var response = await api.WriteAsync(HttpMethod.Post, $"/api/v1/projects/{api.Project.Id}/environments",
+            new CreateEnvironmentRequest("FAIL-INITIAL", "Rollback fixture"));
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Equal(api.Environment.Id, await db.Set<EnvironmentRecord>().Select(x => x.Id).SingleAsync());
+        Assert.False(await db.Set<EnvironmentSecurityInitialization>().AnyAsync(x => x.State == "FreshNonStrict"));
+        Assert.False(await db.Set<EnvironmentSecurityState>().AnyAsync());
+        Assert.False(await db.Set<AuditLog>().AnyAsync(x => x.Action == "environment.create"));
     }
 
     [Fact]

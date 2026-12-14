@@ -7,9 +7,12 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using WebApi.Contracts.Applications;
 using WebApi.Contracts.Common;
+using WebApi.Contracts.Releases;
 using WebApi.Domain.CredentialSecurity;
 using WebApi.Infrastructure.CredentialSecurity;
+using WebApi.Infrastructure.Gateway;
 using WebApi.Infrastructure.Persistence.Entities;
+using WebApi.Infrastructure.Releases;
 using WebApi.Integration.Tests.Support;
 using Xunit;
 
@@ -278,6 +281,114 @@ public sealed class CredentialGovernanceEndpointTests
         Assert.Equal(status, response.StatusCode);
         var problem = await response.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(code, problem.GetProperty("code").GetString());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FirstGovernedPreviewRequiresMatchingFreshHistory(bool enrollBeforeCreate)
+    {
+        await using var api = new ApiFixture();
+        var journal = new GovernanceJournalId(Guid.NewGuid(), Guid.NewGuid());
+        var observer = new GenesisObserver(journal);
+        var history = new FreshHistory();
+        var enabled = new HashSet<Guid>();
+        await api.InitializeAsync(builder =>
+        {
+            builder.Services.AddSingleton(new PostgresGovernanceJournalEnrollment(api.Database.ConnectionString, journal, observer));
+            builder.Services.AddSingleton<IGovernanceRecoveryContinuity>(
+                new PostgresGovernanceRecoveryContinuity(journal, observer, history));
+            builder.Services.AddSingleton(new PublishSettings(GovernanceSnapshot24Environments: enabled));
+        });
+        await api.SeedScopeAsync(platformAdmin: true);
+        await AddPermissionAsync(api, "credential.governance.recover");
+        await AddPermissionAsync(api, "release.read");
+        await AddPermissionAsync(api, "route.write");
+        using var login = await api.LoginAsync();
+        login.EnsureSuccessStatusCode();
+
+        async Task EnrollAsync()
+        {
+            using var result = await api.WriteAsync(HttpMethod.Post, "/api/v1/credential-governance/journal/enroll");
+            result.EnsureSuccessStatusCode();
+            Assert.True((await result.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("created").GetBoolean());
+        }
+
+        if (enrollBeforeCreate) await EnrollAsync();
+        using var created = await api.WriteAsync(HttpMethod.Post, $"/api/v1/projects/{api.Project.Id}/environments",
+            new { code = "FRESH", name = "Fresh" });
+        created.EnsureSuccessStatusCode();
+        var id = (await created.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        if (!enrollBeforeCreate) await EnrollAsync();
+        enabled.Add(id);
+        await SeedPreviewInputsAsync(api, id);
+        using var route = await api.WriteAsync(HttpMethod.Post, $"/api/v1/environments/{id}/routes", api.RouteBody("/orders"));
+        route.EnsureSuccessStatusCode();
+
+        await using var db = api.Context();
+        var origin = await db.Set<EnvironmentSecurityInitialization>().SingleAsync(x => x.EnvironmentId == id);
+        var generation = await db.Set<EnvironmentSecurityState>().Where(x => x.EnvironmentId == id)
+            .Select(x => x.SecurityGeneration).SingleOrDefaultAsync();
+        var hash = GovernanceEnvironmentHistoryProtocol.InitializationHash(new(id, api.Project.Id,
+            api.Organization.Id, "FreshNonStrict", null, origin.FreshProofId, null, null, null, origin.Revision));
+        var checkpoint = new GovernanceEnvironmentHistoryCheckpoint(api.Organization.Id, api.Project.Id,
+            generation, 0, SecurityEventHash.Genesis, hash, false, "2.0", false);
+        var confirmed = new GovernanceEnvironmentHistory(journal, GovernanceJournalProtocol.Genesis, id, "Confirmed", checkpoint);
+        history.Record = confirmed;
+        Task<HttpResponseMessage> PreviewAsync() => api.WriteAsync(HttpMethod.Post, $"/api/v1/environments/{id}/releases/preview",
+            new PreviewReleaseRequest(0, [api.Version.Id]));
+
+        using var preview = await PreviewAsync();
+        Assert.True(preview.StatusCode == HttpStatusCode.OK, await preview.Content.ReadAsStringAsync());
+        var candidate = (await preview.Content.ReadFromJsonAsync<FrozenCandidateView>())!;
+        Assert.True(candidate.PreconditionsCurrent);
+        Assert.Equal("/orders", Assert.Single(candidate.Routes).Path);
+        Assert.NotEqual(Guid.Empty, generation);
+
+        history.Record = confirmed with { Checkpoint = checkpoint with { SecurityGeneration = Guid.NewGuid() } };
+        using var mismatch = await PreviewAsync();
+        await RequireProblemAsync(mismatch, HttpStatusCode.ServiceUnavailable, "credential_governance_recovery_required");
+        history.Record = null;
+        using var unavailable = await PreviewAsync();
+        await RequireProblemAsync(unavailable, HttpStatusCode.ServiceUnavailable, "credential_governance_recovery_required");
+        Assert.Equal(generation, (await new SecurityLedgerReader(db).ReadCompleteAsync(id)).SecurityGeneration);
+        Assert.False(await db.Set<ReleaseRecord>().AnyAsync(x => x.EnvironmentId == id));
+        Assert.False(await db.Set<GatewayConfigVersion>().AnyAsync(x => x.EnvironmentId == id));
+    }
+
+    private static async Task SeedPreviewInputsAsync(ApiFixture api, Guid environmentId)
+    {
+        await using var db = api.Context();
+        api.Api.OrganizationId = api.Organization.Id;
+        api.Api.ProjectId = api.Project.Id;
+        api.Api.OwnerUserId = api.User.Id;
+        api.Version.ApiId = api.Api.Id;
+        api.Version.CreatedBy = api.User.Id;
+        api.Cluster.ProjectId = api.Project.Id;
+        api.Cluster.EnvironmentId = environmentId;
+        api.Destination.ClusterId = api.Cluster.Id;
+        db.AddRange(api.Api, api.Version, api.Cluster, api.Destination);
+        for (var i = 0; i < 2; i++)
+        {
+            var instance = Guid.NewGuid();
+            var metadata = SnapshotSchemaCapabilities.Merge(null, instance, ["2.0", "2.4"]);
+            db.Add(new GatewayNode
+            {
+                EnvironmentId = environmentId, NodeName = $"fresh-{i}", InstanceId = instance.ToString(),
+                AppVersion = "test", IdentityHash = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32)),
+                LastHeartbeatAt = DateTimeOffset.UtcNow,
+                Metadata = SecurityProtocolCapabilities.Merge(metadata, instance, ["security-ledger-v1"])
+            });
+        }
+        await db.SaveChangesAsync();
+    }
+
+    private sealed class FreshHistory : IGovernanceEnvironmentHistoryWitness
+    {
+        public GovernanceEnvironmentHistory? Record { get; set; }
+
+        public Task<GovernanceEnvironmentHistory> ObserveAsync(GovernanceJournalId journal, GovernanceJournalPosition position,
+            Guid environmentId, CancellationToken ct) => Task.FromResult(Record ?? throw new IOException("History unavailable."));
     }
 
     private sealed class GenesisObserver(GovernanceJournalId journal) : IGovernanceJournalWitness

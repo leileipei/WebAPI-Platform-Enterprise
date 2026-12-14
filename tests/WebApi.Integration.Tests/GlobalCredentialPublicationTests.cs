@@ -31,14 +31,18 @@ public sealed class GlobalCredentialPublicationTests
         response.EnsureSuccessStatusCode();
         var created = (await response.Content.ReadFromJsonAsync<EnvironmentDto>())!;
         await using var db = scenario.Api.Context();
+        var ledger = await new SecurityLedgerReader(db).ReadCompleteAsync(created.Id);
         if (!immediate)
         {
-            Assert.False(await db.Set<EnvironmentSecurityState>().AnyAsync(state => state.EnvironmentId == created.Id));
+            Assert.Empty(ledger.Revocations);
+            Assert.Empty(ledger.Events);
+            Assert.Equal("2.0", ledger.MinimumSnapshotSchema);
+            Assert.False(await db.Set<AuditLog>().AnyAsync(row =>
+                row.Action == "credential.revoke.inherit" && row.EnvironmentId == created.Id));
             return;
         }
 
         var op = await db.Set<SecurityOperation>().SingleAsync(operation => operation.Kind == "CredentialRevoke");
-        var ledger = await new SecurityLedgerReader(db).ReadCompleteAsync(created.Id);
         var tombstone = Assert.Single(ledger.Revocations);
         Assert.Equal(op.Id, tombstone.OperationId);
         Assert.Equal(op.CredentialId, tombstone.CredentialId);
