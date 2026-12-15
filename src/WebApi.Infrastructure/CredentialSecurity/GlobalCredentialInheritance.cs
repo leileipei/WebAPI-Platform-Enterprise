@@ -29,15 +29,17 @@ internal static class GlobalCredentialInheritance
 
     internal static async Task InitializeNewAsync(WebApiDbContext db, Guid environmentId, ScopeRef scope, ActorContext actor, CancellationToken ct)
     {
-        var facts = await Applicable(db, scope.OrganizationId, scope.ProjectId!.Value).ToArrayAsync(ct);
-        if (facts.Length == 0) return;
-
-        // The creation command has saved its environment, fresh-origin row and
-        // audit in the same transaction. The database only permits a new genesis.
-        var environment = await db.Set<EnvironmentRecord>().SingleAsync(x => x.Id == environmentId, ct);
-        db.Add(new EnvironmentSecurityState { OrganizationId = scope.OrganizationId, ProjectId = environment.ProjectId,
+        // The fresh origin has been saved in this transaction. Even an empty
+        // ledger needs a stable generation for its first governed preview.
+        var projectId = scope.ProjectId!.Value;
+        db.Add(new EnvironmentSecurityState { OrganizationId = scope.OrganizationId, ProjectId = projectId,
             EnvironmentId = environmentId, UpdatedAt = await SecurityDatabaseClock.ObserveAsync(db, ct) });
         await db.SaveChangesAsync(ct);
+
+        var facts = await Applicable(db, scope.OrganizationId, projectId).ToArrayAsync(ct);
+        if (facts.Length == 0) return;
+
+        var environment = await db.Set<EnvironmentRecord>().SingleAsync(x => x.Id == environmentId, ct);
         await ApplyAsync(db, environment, scope.OrganizationId, actor, facts, ct);
         await db.SaveChangesAsync(ct);
     }

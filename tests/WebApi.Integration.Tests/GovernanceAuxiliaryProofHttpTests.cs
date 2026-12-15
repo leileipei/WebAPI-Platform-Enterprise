@@ -15,6 +15,37 @@ namespace WebApi.Integration.Tests;
 public sealed class GovernanceAuxiliaryProofHttpTests
 {
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RotationPublisherDistinguishesSignedDispositionFromMissingOrReplayedReceipts(bool stored)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var hash = new string('a', 64);
+        var proof = new FormalRotationRequestProof(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+            Guid.NewGuid(), Guid.NewGuid(), "GET", Guid.NewGuid(), 1, 1, hash, Guid.NewGuid(), 3, hash, Guid.NewGuid(), now, now, 200);
+        using var authority = new Authority();
+        byte[]? first = null;
+        var attempt = 0;
+        using var transport = authority.Transport((_, bytes) =>
+        {
+            var request = authority.Read<FormalRotationProofSubmission>(bytes);
+            Assert.Equal("submit", request.Scope.Action);
+            Assert.Equal(proof, request.Scope.Proof);
+            if (++attempt == 2) return first!;
+            if (attempt == 3) return authority.Reply(FormalRotationProofHttpWitness.Protocol, request, new { });
+            var result = authority.Reply(FormalRotationProofHttpWitness.Protocol, request, new FormalRotationProofStoreResult(stored));
+            first ??= result;
+            return result;
+        });
+        using var witness = new FormalRotationProofHttpWitness(transport);
+        Assert.Equal(stored, await witness.TryStoreAsync(proof, default));
+        await Assert.ThrowsAsync<InvalidDataException>(() => witness.TryStoreAsync(proof, default));
+        await Assert.ThrowsAsync<InvalidDataException>(() => witness.TryStoreAsync(proof, default));
+        if (stored) await witness.StoreAsync(proof, default);
+        else await Assert.ThrowsAsync<InvalidDataException>(() => witness.StoreAsync(proof, default));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task RotationProofSubmissionAndReadUseDistinctNonceBoundSignedExchanges(bool replay)

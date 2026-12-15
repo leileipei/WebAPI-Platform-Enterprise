@@ -60,6 +60,36 @@ public sealed class UsageBatchRulesTests
         }
         Assert.Equal(422,Invalid(n).Status);
     }
+    [Fact] public void One_tick_in_transit_clips_only_the_received_coverage_and_drops_empty_ranges()
+    {
+        var request=Valid();
+        var edge=Now.AddHours(-24);
+        var received=Now.AddTicks(1);
+        var cutoff=edge.AddTicks(1);
+        var raw=Bytes(request with {Core=request.Core with
+        {
+            Intervals=[new(edge,cutoff),new(edge,Now)],
+            Gaps=[new(edge,cutoff,"PendingExpired"),new(edge,Now,"NodeStopped")]
+        }});
+
+        Assert.Equal(edge,UsageBatchRules.Parse(raw,Now,24).Core.Intervals[0].From);
+        Assert.Equal(422,Assert.Throws<ApiException>(()=>UsageBatchRules.Parse(raw,received,24)).Status);
+        var coverage=UsageBatchRules.CoverageForReceipt(raw,received,24);
+        Assert.Equal(new UsageInterval(cutoff,Now),Assert.Single(coverage.Intervals));
+        Assert.Equal(new UsageGap(cutoff,Now,"NodeStopped"),Assert.Single(coverage.Gaps));
+    }
+    [Fact] public void Receipt_does_not_extend_the_lifetime_of_a_seal_or_durable_watermark()
+    {
+        var request=Valid();
+        var edge=Now.AddHours(-24);
+        var core=request.Core with {DurableThrough=edge,Intervals=[],Items=[]};
+        foreach(var seal in new[]{edge,Now})
+        {
+            var raw=Bytes(request with {Core=core with {SealedAt=seal}});
+            Assert.Empty(UsageBatchRules.CoverageForReceipt(raw,Now,24).Intervals);
+            Assert.Equal(422,Assert.Throws<ApiException>(()=>UsageBatchRules.CoverageForReceipt(raw,Now.AddTicks(1),24)).Status);
+        }
+    }
     [Fact] public void Duplicate_fields_at_every_depth_are_rejected()
     {
         var json=Encoding.UTF8.GetString(Bytes(Valid()));

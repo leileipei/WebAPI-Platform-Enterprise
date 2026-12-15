@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using WebApi.Contracts.CredentialUsage;
 using WebApi.Domain.CredentialUsage;
@@ -38,6 +39,10 @@ public sealed class UsageJournal:IDisposable
     private sealed record CleanStop(Guid WriterInstanceId,string Checksum);
     private sealed record Identity(Guid EnvironmentId,string NodeName,string ControlPlane,string EnrollmentHash);
     private sealed record Envelope(int Format,Identity Identity,Guid WriterInstanceId,UsageCheckpoint Checkpoint,string Checksum);
+    private sealed record HandoffProof(string Checksum, string Mac);
+    private const string HandoffFile = "https-handoff.json";
+    private HMACSHA256? signer;
+    private string? committedChecksum;
     private static readonly JsonSerializerOptions Json=new(UsageProtocolJson.Options){MaxDepth=16};
     private const long MaximumFileBytes=128L*1024*1024+20000L*1024+2L*1024*1024;
     private readonly GatewaySettings settings;private readonly CredentialUsageOptions options;private readonly IUsageJournalFileSystem files;private readonly TimeProvider clock;
@@ -73,26 +78,43 @@ public sealed class UsageJournal:IDisposable
                     var gaps=new UsageGapLedger();foreach(var gap in before.Gaps.Concat(checkpoint.Gaps))gaps.Add(gap);checkpoint=checkpoint with{Gaps=gaps.Snapshot()};
                 }
             }
+            else if(settings.HttpsHandoff is not null)throw new InvalidDataException("HTTPS handoff requires an existing checkpoint.");
             else await RetainOrphanedWritesAsync(ct);
             var current=identity!;var envelope=new Envelope(1,current,settings.InstanceId,checkpoint,Checksum(current,settings.InstanceId,checkpoint));
             var bytes=JsonSerializer.SerializeToUtf8Bytes(envelope,Json);if(bytes.LongLength>MaximumFileBytes)throw new InvalidDataException("Usage checkpoint exceeds storage bound.");
             temporary=Path.Combine(Path.GetDirectoryName(FilePath)!,".checkpoint-"+Guid.NewGuid().ToString("N")+".tmp");
-            await files.WriteDurableAsync(temporary,bytes,ct);ct.ThrowIfCancellationRequested();CheckLinks(FilePath);files.Replace(temporary,FilePath);files.SyncDirectory(Path.GetDirectoryName(FilePath)!);LastWriterInstanceId=settings.InstanceId;
+            await files.WriteDurableAsync(temporary,bytes,ct);
+            if (settings.HttpsHandoff is { } handoff)
+            {
+                // Old gateways reject unknown fields. Publish proofs for both sides of the
+                // atomic rename first, without changing the checkpoint or stop formats.
+                HandoffProof Proof(string sum) => new(sum, handoff.Mac(signer!, sum));
+                var proofs = new[] { Proof(committedChecksum!), Proof(envelope.Checksum) };
+                await WriteControlAsync(HandoffFile, JsonSerializer.SerializeToUtf8Bytes(proofs, Json), ct);
+            }
+            ct.ThrowIfCancellationRequested();CheckLinks(FilePath);files.Replace(temporary,FilePath);files.SyncDirectory(Path.GetDirectoryName(FilePath)!);LastWriterInstanceId=settings.InstanceId;
         }
         finally{if(temporary is not null&&File.Exists(temporary))File.Delete(temporary);writer.Release();}
     }
     private async Task<UsageCheckpoint?> ReadCoreAsync(CancellationToken ct)
     {
-        CheckLinks(FilePath);if(!File.Exists(FilePath))return null;
+        CheckLinks(FilePath);
+        var handoff = settings.HttpsHandoff;
+        if(!File.Exists(FilePath))
+        {
+            if (handoff is not null) throw new InvalidDataException("HTTPS handoff requires an existing checkpoint.");
+            return null;
+        }
         Envelope envelope;
+        byte[] bytes;
         try
         {
             if(new FileInfo(FilePath).Length>MaximumFileBytes)throw new InvalidDataException("Usage checkpoint is too large.");
-            var bytes=await files.ReadAsync(FilePath,ct);using var document=JsonDocument.Parse(bytes,new JsonDocumentOptions{MaxDepth=16});Unique(document.RootElement);
+            bytes=await files.ReadAsync(FilePath,ct);using var document=JsonDocument.Parse(bytes,new JsonDocumentOptions{MaxDepth=16});Unique(document.RootElement);
             envelope=document.RootElement.Deserialize<Envelope>(Json)??throw new JsonException();
         }
         catch(Exception error) when(error is JsonException or InvalidDataException)
-        {QuarantineCore();throw new InvalidDataException("Usage checkpoint is corrupt and has been retained.");}
+        {if(handoff is null)QuarantineCore();throw new InvalidDataException("Usage checkpoint is corrupt and has been retained.");}
         // A queue belonging to another identity is not ours to move, reset or replay.
         if(envelope.Identity!=identity)throw new InvalidDataException("Usage checkpoint belongs to another node or control plane.");
         try
@@ -101,7 +123,13 @@ public sealed class UsageJournal:IDisposable
             Validate(envelope.Checkpoint);
         }
         catch(Exception error) when(error is InvalidDataException or WebApi.Contracts.Common.ApiException or ArgumentException or OverflowException)
-        {QuarantineCore();throw new InvalidDataException("Usage checkpoint validation failed and has been retained.");}
+        {if(handoff is null)QuarantineCore();throw new InvalidDataException("Usage checkpoint validation failed and has been retained.");}
+        if (handoff is not null)
+        {
+            if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != handoff.CheckpointSha256)
+                await RequireContinuationAsync(handoff, envelope.Checksum, ct);
+            committedChecksum = envelope.Checksum;
+        }
         LastWriterInstanceId=envelope.WriterInstanceId;var checkpoint=envelope.Checkpoint;
         if(envelope.WriterInstanceId!=settings.InstanceId)
         {
@@ -115,6 +143,25 @@ public sealed class UsageJournal:IDisposable
             checkpoint=checkpoint with{Gaps=ledger.Snapshot()};
         }
         return checkpoint;
+    }
+    private async Task RequireContinuationAsync(GatewayHttpsHandoff handoff, string checksum, CancellationToken ct)
+    {
+        var path = Path.Combine(Path.GetDirectoryName(FilePath)!, HandoffFile);
+        CheckLinks(path);
+        var file = new FileInfo(path);
+        if (file.Exists && file.Length is > 0 and <= 1024)
+        {
+            var expected = handoff.Mac(signer!, checksum);
+            try
+            {
+                var proofs = JsonSerializer.Deserialize<HandoffProof[]>(await files.ReadAsync(path, ct), Json);
+                if (proofs is { Length: 2 } && proofs.Any(p => p?.Checksum == checksum &&
+                    p.Mac is { Length: 64 } && CryptographicOperations.FixedTimeEquals(
+                        Encoding.UTF8.GetBytes(p.Mac), Encoding.UTF8.GetBytes(expected)))) return;
+            }
+            catch (JsonException) { }
+        }
+        throw new InvalidDataException("Usage checkpoint is outside the authorized HTTPS handoff.");
     }
     public async Task MarkCleanStopAsync(CancellationToken ct=default)
     {
@@ -148,7 +195,7 @@ public sealed class UsageJournal:IDisposable
     {
         var directory=Path.GetDirectoryName(FilePath)!;
         var pending=Directory.EnumerateFiles(directory,"*.tmp")
-            .Where(p=>System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(p),@"^(?:\.checkpoint-|clean-stop\.json-|failure-summary\.json-)[a-f0-9]{32}\.tmp$"))
+            .Where(p=>System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(p),@"^(?:\.checkpoint-|clean-stop\.json-|failure-summary\.json-|https-handoff\.json-)[a-f0-9]{32}\.tmp$"))
             .Take(3).ToArray();
         if(pending.Length+Directory.EnumerateFiles(directory,"checkpoint.quarantine-*").Take(2).Count()>2)
             throw new IOException("Interrupted usage writes require operator review before further growth.");
@@ -184,12 +231,15 @@ public sealed class UsageJournal:IDisposable
             var lockPath=Path.Combine(directory,".writer.lock");CheckLinks(lockPath);ownership=new(lockPath,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
             if(!OperatingSystem.IsWindows())File.SetUnixFileMode(lockPath,UnixFileMode.UserRead|UnixFileMode.UserWrite);
             var secret=File.ReadAllText(settings.SecretFile).Trim();if(secret.Length is <32 or >1024)throw new InvalidDataException("Invalid usage node enrollment material.");
-            identity=new(settings.EnvironmentId,settings.NodeName,settings.ControlPlaneUrl.AbsoluteUri.TrimEnd('/'),NodeIdentityService.Hash(secret));
+            if(settings.HttpsHandoff is not null)signer=new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+            identity=new(settings.EnvironmentId,settings.NodeName,settings.StorageControlPlane.AbsoluteUri.TrimEnd('/'),NodeIdentityService.Hash(secret));
         }
     }
     private void Validate(UsageCheckpoint value)
     {
         if(value is null||value.EnvironmentId!=settings.EnvironmentId||value.NodeName!=settings.NodeName||value.CollectorId==Guid.Empty||value.NextSequence<1||value.Active is null||value.Pending is null||value.Gaps is null||value.Active.Count>20000)throw new InvalidDataException("Invalid usage checkpoint.");
+        if(settings.HttpsHandoff is { } handoff && value.CollectorId!=handoff.CollectorId)
+            throw new InvalidDataException("HTTPS handoff cannot change the usage collector.");
         if(value.Active.Any(x=>x.EnvironmentId!=value.EnvironmentId||x.Item.Count<1||x.Item.FirstObservedAt>x.Item.LastObservedAt))throw new InvalidDataException("Invalid active usage delta.");
         if(JsonSerializer.SerializeToUtf8Bytes(value.Gaps,Json).Length>1024*1024)throw new InvalidDataException("Usage gap control budget exceeded.");
         long previous=0;foreach(var batch in value.Pending)
@@ -210,5 +260,5 @@ public sealed class UsageJournal:IDisposable
         if(value.ValueKind==JsonValueKind.Object){var keys=new HashSet<string>(StringComparer.Ordinal);foreach(var p in value.EnumerateObject()){if(!keys.Add(p.Name))throw new JsonException();Unique(p.Value);}}
         else if(value.ValueKind==JsonValueKind.Array)foreach(var item in value.EnumerateArray())Unique(item);
     }
-    public void Dispose(){if(disposed)return;disposed=true;ownership?.Dispose();writer.Dispose();}
+    public void Dispose(){if(disposed)return;disposed=true;signer?.Dispose();ownership?.Dispose();writer.Dispose();}
 }

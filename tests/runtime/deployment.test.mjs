@@ -1,6 +1,22 @@
 import test from'node:test';import assert from'node:assert/strict';import {execFileSync}from'node:child_process';
 import {readFileSync} from 'node:fs';
 
+test('backend test SDK does not retain the shared compiler alongside the test host', () => {
+  const owner = '11111111-1111-4111-8111-111111111111';
+  const testEnv = {...process.env, UseSharedCompilation: 'true', MSBUILDDISABLENODEREUSE: '0'};
+  for (const suite of ['CONTRACT', 'SSO', 'POLICY']) {
+    testEnv[`WEBAPI_${suite}_TEST_OWNER`] = owner;
+    testEnv[`WEBAPI_${suite}_TEST_DIRECTORY`] = '/tmp/webapi-test-config';
+  }
+  for (const overlays of [[], ['contracts-test'], ['contracts-test', 'contracts-postgres-groups'], ['sso-test'], ['policies-test']]) {
+    const files = ['test', ...overlays].flatMap(name => ['-f', `deploy/compose.${name}.yml`]);
+    const {services} = JSON.parse(execFileSync('docker', ['compose', ...files, 'config', '--format', 'json'],
+      {env: testEnv, encoding: 'utf8'}));
+    assert.equal(services.sdk.environment.UseSharedCompilation, 'false', files.join(' '));
+    assert.equal(services.sdk.environment.MSBUILDDISABLENODEREUSE, '1', files.join(' '));
+  }
+});
+
 test('all Compose SDK images match the digest used to build the release', () => {
   const readDeployFile = name => readFileSync(new URL('../../deploy/' + name, import.meta.url), 'utf8');
   const {sdk} = JSON.parse(readDeployFile('images.lock.json'));

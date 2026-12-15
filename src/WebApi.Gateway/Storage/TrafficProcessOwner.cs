@@ -23,7 +23,7 @@ public sealed class TrafficProcessOwner(GatewaySettings settings) : IDisposable
     private Guid? registeredNode;
     private IEnumerator<string>? stopNames;
     private sealed record SignedStop(int Format, Guid EnvironmentId, string NodeName, string ControlPlaneSha256, Guid NodeId, Guid InstanceId, string Mac);
-    private readonly string controlPlaneSha256 = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(settings.ControlPlaneUrl.AbsoluteUri)));
+    private readonly string controlPlaneSha256 = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(settings.StorageControlPlane.AbsoluteUri)));
     private readonly object gate = new();
     public Guid? PreviousStoppedInstance { get { lock (gate) { files?.Verify(); return previous?.InstanceId; } } }
 

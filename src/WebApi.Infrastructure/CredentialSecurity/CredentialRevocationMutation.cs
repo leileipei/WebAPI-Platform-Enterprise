@@ -69,10 +69,11 @@ internal sealed class CredentialRevocationMutation(ActorContext actor, ICredenti
         return new(credential, app, [environment]);
     }
 
-    internal async Task<CredentialRevocationIntent> PlanAsync(WebApiDbContext db, Resource resource, string reason, string requestHash, CancellationToken ct)
+    internal async Task<CredentialRevocationIntent> PlanAsync(WebApiDbContext db, Resource resource, string reason, string requestHash,
+        CancellationToken ct, LeaseRenewal? renewal = null)
     {
         var now = await SecurityDatabaseClock.ObserveAsync(db, ct);
-        var coverageScopes = await ReadVerifiedCoverageAsync(db, resource, now, BoundedWitnessHttpClient.RequestTimeout, ct);
+        var coverageScopes = await ReadVerifiedCoverageAsync(db, resource, now, BoundedWitnessHttpClient.RequestTimeout, ct, renewal);
         var environments = coverageScopes.Select(item => item with
         {
             Challenges = item.Coverage?.Nodes.Select(_ => Guid.NewGuid()).ToArray() ?? []
@@ -178,7 +179,7 @@ internal sealed class CredentialRevocationMutation(ActorContext actor, ICredenti
     }
 
     private async Task<CredentialRevocationEnvironmentIntent[]> ReadVerifiedCoverageAsync(WebApiDbContext db, Resource resource,
-        DateTimeOffset now, TimeSpan minimumRemaining, CancellationToken ct)
+        DateTimeOffset now, TimeSpan minimumRemaining, CancellationToken ct, LeaseRenewal? renewal = null)
     {
         var scopes = new List<CredentialRevocationEnvironmentIntent>(resource.Environments.Length);
         var ingressExpiry = DateTimeOffset.MaxValue;
@@ -193,7 +194,7 @@ internal sealed class CredentialRevocationMutation(ActorContext actor, ICredenti
             }
             else
             {
-                var (scope, _, _, ingress) = await ReadRunningCoverageAsync(db, resource.Credential, environment, now, ct);
+                var (scope, _, _, ingress) = await ReadRunningCoverageAsync(db, resource.Credential, environment, now, ct, renewal);
                 var bound = CredentialRunningIngress.VerifiedUntil(coverage, scope, ingress, now) ?? throw CoverageUnavailable();
                 if (bound < ingressExpiry) ingressExpiry = bound;
                 scopes.Add(new(environment.AuthorizationRevision, scope, []));
@@ -210,7 +211,8 @@ internal sealed class CredentialRevocationMutation(ActorContext actor, ICredenti
 
     internal static async Task<(CredentialRevocationCoverageScope Coverage, SecurityLedgerMaterial Ledger, RuntimeSnapshot Snapshot,
         CredentialRunningIngressScope Ingress)>
-        ReadRunningCoverageAsync(WebApiDbContext db, ApplicationCredential credential, EnvironmentRecord env, DateTimeOffset now, CancellationToken ct)
+        ReadRunningCoverageAsync(WebApiDbContext db, ApplicationCredential credential, EnvironmentRecord env, DateTimeOffset now,
+            CancellationToken ct, LeaseRenewal? renewal = null)
     {
         SecurityLedgerMaterial ledger;
         try { ledger = await new SecurityLedgerReader(db).ReadCompleteLockedAsync(env.Id, ct); }
@@ -237,8 +239,27 @@ internal sealed class CredentialRevocationMutation(ActorContext actor, ICredenti
                                 !db.Set<GatewaySecurityLeaseExpiryObservation>().Any(x => x.LeaseId == receipt.LeaseId)
                             select new CredentialRevocationNode(receipt.NodeId, receipt.InstanceId, receipt.LeaseId, issuance.PayloadHash,
                                 receipt.CheckpointHash, receipt.FreshUntil, lease.LastIssuedLeaseUntil)).ToArrayAsync(ct);
-        var targets = ingress.Instances.Select(n => proven.SingleOrDefault(l => l.NodeId == n.NodeId && l.InstanceId == n.InstanceId)
-            ?? throw CoverageUnavailable()).ToArray();
+        var targets = new List<CredentialRevocationNode>(ingress.Instances.Count);
+        foreach (var instance in ingress.Instances)
+        {
+            var target = proven.SingleOrDefault(l => l.NodeId == instance.NodeId && l.InstanceId == instance.InstanceId);
+            if (target is null)
+            {
+                if (renewal is not null)
+                {
+                    var pair = await (from latest in db.Set<GatewaySecurityLease>().AsNoTracking()
+                                      join receipt in db.Set<GatewaySecurityCurrentReceipt>().AsNoTracking()
+                                          on new { latest.NodeId, latest.InstanceId } equals new { receipt.NodeId, receipt.InstanceId }
+                                      where latest.NodeId == instance.NodeId && latest.InstanceId == instance.InstanceId &&
+                                          latest.EnvironmentId == env.Id && latest.SecurityGeneration == ledger.SecurityGeneration &&
+                                          latest.Epoch == ledger.Epoch && receipt.HeadHash == ledger.HeadHash
+                                      select new { latest, receipt }).SingleOrDefaultAsync(ct);
+                    renewal.WaitingForReceipt = pair is not null && LeaseRenewal.InFlight(pair.latest, pair.receipt, now);
+                }
+                throw CoverageUnavailable();
+            }
+            targets.Add(target);
+        }
         return (new(ledger.OrganizationId, ledger.ProjectId, env.Id, ledger.SecurityGeneration, ledger.Epoch, ledger.HeadHash,
             ingress.ReleaseId, ingress.SnapshotHash, ingress.DeploymentSequence, ingress.ConfigVersion, targets), ledger, published, ingress);
     }

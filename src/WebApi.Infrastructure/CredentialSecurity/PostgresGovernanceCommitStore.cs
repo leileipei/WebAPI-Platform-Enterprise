@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
+using WebApi.Contracts.Common;
 using WebApi.Domain.CredentialSecurity;
 using WebApi.Infrastructure.Persistence;
 
@@ -33,6 +34,47 @@ internal sealed class PostgresGovernanceCommitStore(string connectionString, IPo
         Require(operationId != Guid.Empty);
         await using var session = await OpenSessionAsync(journal, ct);
         return await session.InspectAsync(operationId, inspect, ct);
+    }
+
+    internal Task<(GovernanceWriteIntent Intent, GovernanceCommitResult Result)> PlanAndExecuteAsync(
+        GovernanceJournalId journal, Guid operationId,
+        Func<WebApiDbContext, GovernanceLocalJournalState, GovernanceWriteIntent?, LeaseRenewal, CancellationToken, Task<GovernanceWriteIntent>> plan,
+        GovernanceCommitCoordinator coordinator, ICredentialRevocationCoverage coverage, CancellationToken ct) =>
+        InspectWithRenewalAsync(journal, operationId, plan, async (session, intent, token) =>
+            (intent, await coordinator.ExecuteLockedAsync(session, intent, token)), ct,
+            (coverage as GovernanceDeploymentEvidenceCache)?.ObservationGate);
+
+    // The plan and its validation must see the same issuance fence. Only the
+    // read-only inspection may request another sample, never prepare or commit.
+    internal async Task<TResult> InspectWithRenewalAsync<T, TResult>(GovernanceJournalId journal, Guid operationId,
+        Func<WebApiDbContext, GovernanceLocalJournalState, GovernanceWriteIntent?, LeaseRenewal, CancellationToken, Task<T>> inspect,
+        Func<IGovernanceCommitSession, T, CancellationToken, Task<TResult>> complete, CancellationToken ct,
+        SemaphoreSlim? observationGate = null)
+    {
+        Require(operationId != Guid.Empty);
+        var renewal = new LeaseRenewal();
+        for (var retry = false; ; retry = true)
+        {
+            if (retry) await renewal.WaitAsync(ct);
+            await using var session = await OpenSessionAsync(journal, ct);
+            T value;
+            try
+            {
+                value = await session.InspectAsync(operationId,
+                    (db, local, saved, token) => inspect(db, local, saved, renewal, token), ct);
+            }
+            catch (ApiException) when (renewal.CanRetry) { continue; }
+            // Never wait on an HTTP observation with a database lock held.
+            // If a refresh already started, discard the plan and sample again.
+            if (observationGate is not null && !observationGate.Wait(0))
+            {
+                renewal.RefreshInProgress = true;
+                if (renewal.CanRetry) continue;
+                throw new ApiException(503, "credential_governance_unavailable", "独立部署证明尚未完成刷新。");
+            }
+            try { return await complete(session, value, ct); }
+            finally { observationGate?.Release(); }
+        }
     }
 
     private async Task<Session> OpenSessionAsync(GovernanceJournalId journal, CancellationToken ct)

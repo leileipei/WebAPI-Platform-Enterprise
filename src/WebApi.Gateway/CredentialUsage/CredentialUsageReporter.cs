@@ -6,17 +6,50 @@ public sealed class CredentialUsageReporter(GatewaySettings settings,CredentialU
 {
     private UsageCheckpoint? state;private bool bound;private bool blocked;private DateTimeOffset nextSend;private DateTimeOffset nextSeal;private int failures;
     public string Status {get;private set;}="Starting";
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        if (settings.HttpsHandoff is { } handoff)
+        {
+            // BackgroundService otherwise returns before recovery finishes. Keep the
+            // same journal lock through the probe, the first durable save and all sends.
+            var previous = await journal.LoadAsync(cancellationToken)
+                ?? throw new InvalidDataException("HTTPS handoff requires an existing checkpoint.");
+            await handoff.ProbeAsync(settings.ControlPlaneUrl, cancellationToken);
+            await InitializeAsync(previous, cancellationToken);
+        }
+        await base.StartAsync(cancellationToken);
+    }
+
+    private UsageCheckpoint Seal(UsageCheckpoint value, Guid producer)
+    {
+        var next = sealer.Seal(value, producer, clock.GetUtcNow());
+        if (settings.HttpsHandoff is not null && next.CollectorId != value.CollectorId)
+            throw new InvalidDataException("HTTPS handoff cannot replace unconfirmed usage.");
+        return next;
+    }
+
+    private async Task InitializeAsync(UsageCheckpoint previous, CancellationToken ct)
+    {
+        // Old active data must retain its producing instance before current requests join it.
+        if (journal.LastWriterInstanceId is Guid producer && producer != settings.InstanceId && previous.Active.Count > 0)
+            previous = Seal(previous, producer);
+        await journal.SaveAsync(previous, ct);
+        state = previous;
+        nextSeal = clock.GetUtcNow().AddSeconds(options.FlushIntervalSeconds);
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if(!options.Enabled){Status="Disabled";return;}
         try
         {
-            try{state=await journal.LoadAsync(stoppingToken);}
-            catch(InvalidDataException) when(!File.Exists(journal.FilePath)){state=Fresh(clock.GetUtcNow(),"JournalCorrupt");}
-            state??=Fresh(clock.GetUtcNow(),journal.RecoveredOrphanedWrite?"OrphanedCheckpoint":null);
-            // Old active data must retain its producing instance before current requests join it.
-            if(journal.LastWriterInstanceId is Guid producer&&producer!=settings.InstanceId&&state.Active.Count>0)state=sealer.Seal(state,producer,clock.GetUtcNow());
-            await journal.SaveAsync(state,stoppingToken);nextSeal=clock.GetUtcNow().AddSeconds(options.FlushIntervalSeconds);
+            if (state is null)
+            {
+                try{state=await journal.LoadAsync(stoppingToken);}
+                catch(InvalidDataException) when(!File.Exists(journal.FilePath)){state=Fresh(clock.GetUtcNow(),"JournalCorrupt");}
+                state??=Fresh(clock.GetUtcNow(),journal.RecoveredOrphanedWrite?"OrphanedCheckpoint":null);
+                await InitializeAsync(state, stoppingToken);
+            }
             while(!stoppingToken.IsCancellationRequested)
             {
                 try{await TickAsync(stoppingToken);}
@@ -34,7 +67,7 @@ public sealed class CredentialUsageReporter(GatewaySettings settings,CredentialU
         {
             // A bounded local flush, independent of an unreachable/old control plane.
             using var stop=new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            if(state is not null)try{Capture();state=sealer.Seal(state,settings.InstanceId,clock.GetUtcNow());await journal.SaveAsync(state,stop.Token);await journal.MarkCleanStopAsync(stop.Token);}catch(Exception error) when(error is not OutOfMemoryException){Status="Unavailable";logger.LogWarning("Credential usage stop checkpoint unavailable ({ErrorType}).",error.GetType().Name);}
+            if(state is not null)try{Capture();state=Seal(state,settings.InstanceId);await journal.SaveAsync(state,stop.Token);await journal.MarkCleanStopAsync(stop.Token);}catch(Exception error) when(error is not OutOfMemoryException){Status="Unavailable";logger.LogWarning("Credential usage stop checkpoint unavailable ({ErrorType}).",error.GetType().Name);}
         }
     }
     private UsageCheckpoint Fresh(DateTimeOffset now,string? reason=null)=>new(settings.EnvironmentId,settings.NodeName,Guid.NewGuid(),1,now,[],[],reason is null?[]:[new(now.AddTicks(-1),now,reason)]);
@@ -57,7 +90,7 @@ public sealed class CredentialUsageReporter(GatewaySettings settings,CredentialU
     private async Task TickAsync(CancellationToken ct)
     {
         Capture();var now=clock.GetUtcNow();var previous=state!.CollectorId;
-        if(now>=nextSeal){state=sealer.Seal(state,settings.InstanceId,now);nextSeal=now.AddSeconds(options.FlushIntervalSeconds);}
+        if(now>=nextSeal){state=Seal(state,settings.InstanceId);nextSeal=now.AddSeconds(options.FlushIntervalSeconds);}
         if(previous!=state.CollectorId)bound=false;
         await journal.SaveAsync(state,ct); // Never send an increment that has not reached durable storage.
         if(blocked||now<nextSend)return;
@@ -89,6 +122,15 @@ public sealed class CredentialUsageReporter(GatewaySettings settings,CredentialU
     private void DelayRetry(){failures=Math.Min(failures+1,6);nextSend=clock.GetUtcNow().AddSeconds(Math.Min(30,Math.Pow(2,failures-1))*(0.8+Random.Shared.NextDouble()*0.2));}
     private async Task RewindAsync(CancellationToken ct)
     {
+        if (settings.HttpsHandoff is not null)
+        {
+            // A conflicting server cursor is not proof of delivery and does not
+            // authorize abandoning the collector bound to this deployment.
+            blocked = true;
+            Status = "Unavailable";
+            logger.LogWarning("HTTPS handoff usage cursor conflict. The original queue has been retained.");
+            return;
+        }
         var now=clock.GetUtcNow();var from=state!.Pending.SelectMany(x=>x.Intervals.Select(y=>y.From).Concat(x.Items.Select(y=>y.FirstObservedAt))).Append(state.DurableThrough).Min();
         await journal.QuarantineAsync("CheckpointRewind",ct);
         // Pending may already have applied; neither replay it under a new identity nor relabel active uncertainty.

@@ -7,17 +7,38 @@ using WebApi.Domain.CredentialSecurity;
 namespace WebApi.Infrastructure.CredentialSecurity;
 
 internal sealed class GovernanceDeploymentEvidenceHttpWitness(Uri endpoint, GovernanceWitnessTrust trust, GovernanceJournalId journal,
-    TimeProvider clock, GovernanceDeploymentEvidenceCache cache, BoundedWitnessHttpClient transport, Action? requireDisjointSigner = null) : IDisposable
+    TimeProvider clock, GovernanceDeploymentEvidenceCache cache, BoundedWitnessHttpClient transport, Action? requireDisjointSigner = null)
+    : IRefreshableRotationHorizon, IDisposable
 {
     internal static readonly TimeSpan MaximumSkew = TimeSpan.FromSeconds(2);
+    private readonly object refreshLock = new();
+    private Task? refreshing;
 
     public GovernanceDeploymentEvidenceHttpWitness(IndependentWitnessRole role, GovernanceJournalId journal,
         TimeProvider clock, GovernanceDeploymentEvidenceCache cache, Action requireDisjointSigner)
         : this(BoundedWitnessHttpClient.RequireEndpoint(role.Endpoint), new(role.SourceId, role.KeyId, role.SubjectPublicKeyInfoBase64),
-            journal, clock, cache, new(), requireDisjointSigner) { }
+            journal, clock, cache, BoundedWitnessHttpClient.ForDeploymentEvidence(), requireDisjointSigner) { }
 
-    public async Task RefreshAsync(CancellationToken ct)
+    public FormalRotationLeaseHorizonEvidence? GetVerifiedHorizon(FormalRotationLeaseScope scope) => cache.GetVerifiedHorizon(scope);
+
+    // The periodic worker and concurrent requests share one bounded observation.
+    // A caller cancelling its wait must not invalidate another caller's evidence.
+    public Task RefreshAsync(CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+        lock (refreshLock)
+        {
+            if (refreshing is not { IsCompleted: false }) refreshing = RefreshCoreAsync();
+            return refreshing.WaitAsync(ct);
+        }
+    }
+
+    private async Task RefreshCoreAsync()
+    {
+        // During journal preparation the authority cannot publish a deployment
+        // snapshot. Start the observation after the local write has finished.
+        if (!await cache.ObservationGate.WaitAsync(BoundedWitnessHttpClient.RequestTimeout))
+            throw new InvalidDataException("credential_governance_deployment_evidence_unavailable");
         try
         {
             requireDisjointSigner?.Invoke();
@@ -25,7 +46,7 @@ internal sealed class GovernanceDeploymentEvidenceHttpWitness(Uri endpoint, Gove
             var wall = clock.GetUtcNow();
             var start = clock.GetTimestamp();
             var frequency = clock.TimestampFrequency;
-            var wire = await transport.PostAsync(endpoint, CanonicalJson.Serialize(request), GovernanceDeploymentEvidenceProtocol.MaxWireBytes, ct);
+            var wire = await transport.PostAsync(endpoint, CanonicalJson.Serialize(request), GovernanceDeploymentEvidenceProtocol.MaxWireBytes, CancellationToken.None);
             var payload = GovernanceDeploymentEvidenceProtocol.Verify(request, wire, trust);
             var end = clock.GetTimestamp();
             var completed = clock.GetUtcNow();
@@ -41,6 +62,7 @@ internal sealed class GovernanceDeploymentEvidenceHttpWitness(Uri endpoint, Gove
             cache.Clear();
             throw;
         }
+        finally { cache.ObservationGate.Release(); }
     }
 
     public void Dispose() => transport.Dispose();
@@ -55,6 +77,7 @@ internal sealed class GovernanceDeploymentEvidenceCache(TimeProvider clock) : IC
         IReadOnlyDictionary<string, GovernanceRetiredTargetCoverage> RetiredTargets);
 
     private Snapshot? latest;
+    internal SemaphoreSlim ObservationGate { get; } = new(1, 1);
 
     public void Replace(GovernanceDeploymentEvidencePayload payload, long start, long frequency) =>
         Volatile.Write(ref latest, new(payload.ObservedAt, payload.ValidUntil, start, frequency,

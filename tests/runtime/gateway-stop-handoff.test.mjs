@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {createHash, randomUUID} from 'node:crypto';
+import {createHash, createHmac, randomUUID} from 'node:crypto';
 import {gatewayStopHandoff,verifyContainerExit} from '../../scripts/runtime/gateway-stop-handoff.mjs';
 import {initializeState,saveState,writePrivate} from '../../scripts/runtime/state.mjs';
 
@@ -32,7 +32,8 @@ test('a nanosecond exit timestamp cannot precede binding within the same millise
   assert.throws(()=>verifyContainerExit(binding,exited));
 });
 
-test('managed handoff binds the live writer, persists an offline exit, and authenticates replay after source removal',async t=>{
+for(const mode of ['http','https','upgrade'])
+test(`managed ${mode} handoff binds the live writer, persists an offline exit, and authenticates replay after source removal`,async t=>{
   const parent=await fs.mkdtemp(path.join(os.tmpdir(),'webapi-handoff-'));
   t.after(()=>fs.rm(parent,{recursive:true,force:true}));
   const directory=path.join(parent,'runtime'), project='webapi-enterprise-local-test-'+randomUUID();
@@ -46,9 +47,20 @@ test('managed handoff binds the live writer, persists an offline exit, and authe
   const labels={'com.docker.compose.project':project,'com.webapi.runtime.owner':state.ownerId};
   const started='2026-11-01T01:00:00Z',finished='2026-11-01T01:03:00Z';
   const volume=project+'_lkg-a',settings={service:'gateway-a',directory};
-  const journal={environmentId,nodeName:'local-gateway-a',controlPlane:'http://control-plane:8080',instanceId,bootId,
+  const source='http://control-plane:8080',target='https://control-plane:8444';
+  let transport=mode==='http'?source:target;
+  const journal={environmentId,nodeName:'local-gateway-a',controlPlane:mode==='https'?target:source,instanceId,bootId,
     enrollmentHash:createHash('sha256').update(key).digest('hex'),firstWrite:'2026-11-01T01:01:00Z',
     lastWrite:'2026-11-01T01:01:01Z',observedAt:'2026-11-01T01:01:02Z'};
+  const upgrade=[];
+  if(mode==='upgrade'){
+    const policy={Source:source,Target:target,EnvironmentId:environmentId,NodeName:journal.nodeName,CollectorId:randomUUID(),
+      CheckpointSha256:'a'.repeat(64),ServerCertificateSha256:'b'.repeat(64),StartBeforeUtc:'2026-11-02T00:00:00Z'};
+    for(const [k,v] of Object.entries(policy))upgrade.push('Gateway__HttpsHandoff__'+k+'='+v);
+    journal.checksum='c'.repeat(64);
+    journal.handoffMac=createHmac('sha256',key)
+      .update(['webapi/gateway-https-handoff/v1',...Object.values(policy),journal.checksum].join('\n')).digest('hex');
+  }
   let sourcePresent=true,cpOnline=true,running=true,activeReaders=1,enrolled=true,submitted;
   const out=value=>({stdout:typeof value==='string'?value:JSON.stringify(value)});
   const run=async(args,options={})=>{
@@ -68,12 +80,25 @@ test('managed handoff binds the live writer, persists an offline exit, and authe
       assert.equal(sourcePresent,true,'the signed exit proof should survive removal of the original host/container');
       return out([{Id:gatewayId,Image:image,Path:'dotnet',Args:['/app/gateway/WebApi.Gateway.dll'],RestartCount:0,
         Config:{Labels:{...labels,'com.docker.compose.service':'gateway-a'},Env:['Gateway__EnvironmentId='+environmentId,
-          'Gateway__NodeName=local-gateway-a','Gateway__LkgDirectory=/lkg','Gateway__ControlPlaneUrl=http://control-plane:8080']},
+          'Gateway__NodeName=local-gateway-a','Gateway__LkgDirectory=/lkg','Gateway__ControlPlaneUrl='+transport,...upgrade]},
         State:{StartedAt:started,Status:running?'running':'exited',Pid:running?42:0,Running:running,Restarting:false,Dead:false,
           ExitCode:0,FinishedAt:finished},Mounts:[{Destination:'/lkg',Type:'volume',RW:true,Name:volume}]}]);
     }
     throw new Error('unexpected Docker operation '+args[0]);
   };
+  const expectedTransport=transport,expectedIdentity=journal.controlPlane;
+  transport='https://unrelated:8444';
+  await assert.rejects(gatewayStopHandoff('prepare',{...settings,nodeId},run));
+  transport=expectedTransport;
+  journal.controlPlane=expectedIdentity===source?target:source;
+  await assert.rejects(gatewayStopHandoff('prepare',{...settings,nodeId},run));
+  journal.controlPlane=expectedIdentity;
+  if(mode==='upgrade'){
+    const signature=journal.handoffMac;
+    journal.handoffMac='0'.repeat(64);
+    await assert.rejects(gatewayStopHandoff('prepare',{...settings,nodeId},run));
+    journal.handoffMac=signature;
+  }
   activeReaders=2;
   await assert.rejects(gatewayStopHandoff('prepare',{...settings,nodeId},run),/sole live container/);
   activeReaders=1;enrolled=false;
@@ -84,6 +109,11 @@ test('managed handoff binds the live writer, persists an offline exit, and authe
   const stopped=path.join(directory,'gateway-stop-handoffs',handoffId,'stopped.json');
   await assert.rejects(confirm(),/no exit/);
   await assert.rejects(fs.stat(stopped),{code:'ENOENT'});
+  running=false;
+  transport=mode==='http'?target:source;
+  await assert.rejects(confirm());
+  await assert.rejects(fs.stat(stopped),{code:'ENOENT'});
+  transport=expectedTransport;
   running=false;cpOnline=false;
   await assert.rejects(confirm(),/control-plane container is unavailable/);
   const proof=await fs.readFile(stopped),digest=createHash('sha256').update(proof).digest('hex');

@@ -12,6 +12,15 @@ internal sealed class BoundedWitnessHttpClient : IDisposable
 
     public BoundedWitnessHttpClient(X509Certificate2? certificate = null) : this(CreateHandler(certificate), RequestTimeout) { }
 
+    internal static BoundedWitnessHttpClient ForDeploymentEvidence(HttpMessageHandler? handler = null)
+    {
+        // Reserve three seconds after the optional read-only wait for the
+        // final dual probe, signature and response. Other roles keep 5s.
+        var transport = new BoundedWitnessHttpClient(handler ?? CreateHandler(null), TimeSpan.FromSeconds(10));
+        transport.client.DefaultRequestHeaders.Add("Prefer", "wait=7");
+        return transport;
+    }
+
     private static SocketsHttpHandler CreateHandler(X509Certificate2? certificate)
     {
         var handler = new SocketsHttpHandler

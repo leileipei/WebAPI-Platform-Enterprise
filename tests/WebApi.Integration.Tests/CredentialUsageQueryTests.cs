@@ -18,13 +18,26 @@ namespace WebApi.Integration.Tests;
 
 public sealed class CredentialUsageQueryTests
 {
+    private sealed class WindowClock(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
     private sealed class Fixture:IAsyncDisposable
     {
         public readonly ApiFixture Api=new();public readonly DateTimeOffset To=Floor(DateTimeOffset.UtcNow);public DateTimeOffset From=>To.AddHours(-2);
         public readonly RequestSqlProbe Probe=new();public ApplicationCredential Credential=null!;public GatewayNode Node=null!;
-        public async Task InitializeAsync(bool cohort=true,bool complete=true,int credentials=1,int retention=30,int batchHashHours=25,DateTimeOffset? registeredAt=null)
+        public async Task InitializeAsync(bool cohort=true,bool complete=true,int credentials=1,int retention=30,int batchHashHours=25,DateTimeOffset? registeredAt=null,TimeProvider? clock=null)
         {
-            await Api.InitializeAsync(b=>{b.Configuration["CredentialUsage:RetentionDays"]=retention.ToString(CultureInfo.InvariantCulture);b.Configuration["CredentialUsage:BatchHashHours"]=batchHashHours.ToString(CultureInfo.InvariantCulture);b.Services.AddDbContext<WebApiDbContext>(o=>o.AddInterceptors(Probe));});await Api.SeedConsumerAsync();using var login=await Api.LoginAsync();login.EnsureSuccessStatusCode();
+            await Api.InitializeAsync(b =>
+            {
+                if (clock is not null) b.Services.AddSingleton<TimeProvider>(clock);
+                b.Configuration["CredentialUsage:RetentionDays"] = retention.ToString(CultureInfo.InvariantCulture);
+                b.Configuration["CredentialUsage:BatchHashHours"] = batchHashHours.ToString(CultureInfo.InvariantCulture);
+                b.Services.AddDbContext<WebApiDbContext>(o => o.AddInterceptors(Probe));
+            });
+            await Api.SeedConsumerAsync();using var login=await Api.LoginAsync();login.EnsureSuccessStatusCode();
             await using var db=Api.Context();
             for(var i=0;i<credentials;i++){var credential=new ApplicationCredential{ApplicationId=Api.Application.Id,OrganizationId=Api.Organization.Id,AccessKey="query-key-"+i.ToString("D4"),SecretHash="never-returned",SecretLast4="1234",ValidFrom=From.AddDays(-50),ExpiresAt=To.AddDays(1),LastUsedAt=To.AddMinutes(10)};if(i==0)Credential=credential;db.Add(credential);}
             if(cohort)
@@ -162,7 +175,31 @@ public sealed class CredentialUsageQueryTests
     [Theory][InlineData("half-hour")][InlineData("reverse")][InlineData("31days")][InlineData("page0")][InlineData("size101")][InlineData("future")]
     public async Task Invalid_windows_and_paging_are_rejected(string sample)
     {
-        await using var f=new Fixture();await f.InitializeAsync();var path=sample switch{"half-hour"=>f.Path(from:f.From.AddMinutes(30)),"reverse"=>f.Path(from:f.To),"31days"=>f.Path(from:f.To.AddDays(-31)),"page0"=>f.Path(page:0),"size101"=>f.Path(size:101),_=>f.Path(to:f.To.AddHours(2))};using var response=await f.Api.Client.GetAsync(path);Assert.Equal(HttpStatusCode.UnprocessableEntity,response.StatusCode);
+        await using var f = new Fixture();
+        // Initialization can cross the hour. Advance only this fixture's clock at the boundary.
+        var nextHour = f.To.AddHours(1);
+        var clock = sample == "future" ? new WindowClock(nextHour.AddSeconds(-1)) : null;
+        await f.InitializeAsync(clock: clock);
+        var path = sample switch
+        {
+            "half-hour" => f.Path(from: f.From.AddMinutes(30)),
+            "reverse" => f.Path(from: f.To),
+            "31days" => f.Path(from: f.To.AddDays(-31)),
+            "page0" => f.Path(page: 0),
+            "size101" => f.Path(size: 101),
+            "future" => f.Path(to: nextHour.AddHours(1)),
+            _ => throw new ArgumentOutOfRangeException(nameof(sample))
+        };
+        using var response = await f.Api.Client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        if (clock is not null)
+        {
+            using var boundary = await f.Api.Client.GetAsync(f.Path(to: nextHour));
+            Assert.Equal(HttpStatusCode.OK, boundary.StatusCode);
+            clock.Now = nextHour;
+            using var afterRollover = await f.Api.Client.GetAsync(path);
+            Assert.Equal(HttpStatusCode.OK, afterRollover.StatusCode);
+        }
     }
     [Fact]
     public async Task Equivalent_offset_windows_are_normalized_and_current_hour_is_partial()

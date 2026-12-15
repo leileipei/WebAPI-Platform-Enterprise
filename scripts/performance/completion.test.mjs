@@ -52,6 +52,27 @@ test('combined gate requires target/template/role/backend plus all legacy eviden
  for(const missing of ['target','template','role','backend','window']){const input=fixture();input.experiment='current-business-combined-v1';input.combinedProof={sourceDiffVerified:true,sourceDiffSha256:hash};if(missing==='window')input.cells.pop();if(missing==='backend')input.micro.forEach(m=>m.entries.forEach(e=>e.backend='runtime-frozen-dictionary-v1'));assert.equal(verifyBaselineCompletion(input).complete,false,missing);}
 });
 
+test('combined evidence cannot fall back to ordinary completion when its experiment is missing or unknown', () => {
+  for (const retained of ['combinedProof', 'combinedGateway']) {
+    for (const label of [undefined, null, '', 'current-business-combined-v99']) {
+      const input = combinedFixture();
+      if (label === undefined) delete input.experiment;
+      else input.experiment = label;
+      if (retained === 'combinedGateway') {
+        input.combinedGateway = input.combinedProof.gateway;
+        delete input.combinedProof;
+      }
+      const result = verifyBaselineCompletion(input);
+      assert.equal(result.complete, false);
+      assert.ok(result.missing.includes('combined-experiment'));
+    }
+  }
+  const unknown = fixture();
+  unknown.experiment = 'unrecognized';
+  assert.equal(verifyBaselineCompletion(unknown).complete, false);
+  assert.equal(verifyBaselineCompletion(fixture()).complete, true);
+});
+
 function combinedFixture(){
  const x=fixture();x.experiment='current-business-combined-v1';x.cleanup.owner='d09a7407-3d06-45be-932b-5037422a89d2';
  const candidateSource='760493da5a5bc0f0674e7e6398260c8a5ac4a6c0';

@@ -19,7 +19,8 @@ internal sealed class FormalRotationProofDelivery(IServiceProvider services, ILo
         {
             await foreach (var proof in pending.Reader.ReadAllAsync(ct))
             {
-                try { await services.GetRequiredService<FormalRotationProofHttpWitness>().StoreAsync(proof, ct); }
+                // Most successful requests are outside a rotation. Only a signed receipt can decline storage.
+                try { await services.GetRequiredService<FormalRotationProofHttpWitness>().TryStoreAsync(proof, ct); }
                 catch (Exception error) when (!ct.IsCancellationRequested && error is (InvalidDataException or IOException or
                     ApiException or ArgumentException or InvalidOperationException))
                 {

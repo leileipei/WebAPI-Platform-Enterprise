@@ -9,6 +9,7 @@ using WebApi.Contracts.Gateway;
 internal static class TrafficHandoffCommand
 {
     private const string Journal = "/evidence/credential-usage/checkpoint.json";
+    private const string HandoffFile = "/evidence/credential-usage/https-handoff.json";
     private sealed record JournalObservation(Guid Instance, Guid Environment, string Node, string ControlPlane,
         string EnrollmentHash, DateTime WriteTime);
     private sealed record Call(string Service, Guid NodeId, Guid InstanceId, string? EvidenceSha256, string? Mac);
@@ -20,16 +21,17 @@ internal static class TrafficHandoffCommand
         {
             if (command == "traffic-handoff-journal")
             {
-                var first = await ObserveAsync(deadline.Token);
+                var (first, _) = await ObserveAsync(deadline.Token);
                 while (true)
                 {
                     await Task.Delay(250, deadline.Token);
                     if (File.GetLastWriteTimeUtc(Journal) <= first.WriteTime) continue;
-                    var next = await ObserveAsync(deadline.Token);
+                    var (next, checksum) = await ObserveAsync(deadline.Token);
                     if (next with { WriteTime = first.WriteTime } != first || next.WriteTime <= first.WriteTime)
                         throw new InvalidDataException();
+                    var handoffMac = await ReadHandoffMacAsync(checksum, deadline.Token);
                     Write(new { instanceId=next.Instance, environmentId=next.Environment, nodeName=next.Node,
-                        next.ControlPlane, next.EnrollmentHash, firstWrite=first.WriteTime, lastWrite=next.WriteTime,
+                        next.ControlPlane, next.EnrollmentHash, checksum, handoffMac, firstWrite=first.WriteTime, lastWrite=next.WriteTime,
                         observedAt=DateTimeOffset.UtcNow, bootId=Guid.Parse(File.ReadAllText("/proc/sys/kernel/random/boot_id").Trim()) });
                     return 0;
                 }
@@ -72,7 +74,21 @@ internal static class TrafficHandoffCommand
         }
     }
 
-    private static async Task<JournalObservation> ObserveAsync(CancellationToken ct)
+    private static async Task<string?> ReadHandoffMacAsync(string checksum, CancellationToken ct)
+    {
+        var file = new FileInfo(HandoffFile);
+        if (file.LinkTarget is not null) throw new InvalidDataException();
+        if (!file.Exists) return null;
+        await using var stream = File.OpenRead(HandoffFile);
+        if (stream.Length is < 1 or > 1024) throw new InvalidDataException();
+        using var document = await JsonDocument.ParseAsync(stream, new JsonDocumentOptions { MaxDepth = 3 }, ct);
+        if (document.RootElement.GetArrayLength() != 2) throw new InvalidDataException();
+        foreach (var proof in document.RootElement.EnumerateArray())
+            if (proof.GetProperty("checksum").GetString() == checksum) return proof.GetProperty("mac").GetString();
+        return null;
+    }
+
+    private static async Task<(JournalObservation Observation, string Checksum)> ObserveAsync(CancellationToken ct)
     {
         if (new DirectoryInfo("/evidence/credential-usage").LinkTarget is not null || new FileInfo(Journal).LinkTarget is not null)
             throw new InvalidDataException();
@@ -93,8 +109,9 @@ internal static class TrafficHandoffCommand
         using var sink=new CryptoStream(Stream.Null,hash,CryptoStreamMode.Write);
         await JsonSerializer.SerializeAsync(sink,new{format=1,identity,writerInstanceId=writer,checkpoint},UsageProtocolJson.Options,ct);
         await sink.FlushFinalBlockAsync(ct);
-        if (Convert.ToHexStringLower(hash.Hash!)!=root.GetProperty("checksum").GetString()) throw new InvalidDataException();
-        return new(writer,environment,node,identity.GetProperty("controlPlane").GetString()!,identity.GetProperty("enrollmentHash").GetString()!,written);
+        var checksum = Convert.ToHexStringLower(hash.Hash!);
+        if (checksum != root.GetProperty("checksum").GetString()) throw new InvalidDataException();
+        return (new(writer,environment,node,identity.GetProperty("controlPlane").GetString()!,identity.GetProperty("enrollmentHash").GetString()!,written), checksum);
     }
     private static void Write<T>(T value) => Console.WriteLine(JsonSerializer.Serialize(value,new JsonSerializerOptions(JsonSerializerDefaults.Web)));
 }

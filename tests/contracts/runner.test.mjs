@@ -8,6 +8,23 @@ import test from 'node:test';
 const source = path.resolve(import.meta.dirname, '../..');
 const filter = ['--filter', 'ReaderTests'];
 
+test('the SDK runs MSBuild in process without overriding test parallelism', async t => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'contract-msbuild-'));
+  t.after(() => fs.rm(tmp, {recursive: true, force: true}));
+  await fs.writeFile(path.join(tmp, 'dotnet'), `#!${process.execPath}
+    if (process.argv[2] === 'test') console.log(JSON.stringify(process.argv.slice(3)));
+  `, {mode: 0o700});
+  const args = ['--no-restore', 'Example.csproj', ...filter, '--', 'xUnit.MaxParallelThreads=10'];
+  const run = spawnSync('bash', ['scripts/contracts/run-with-completion.sh', ...args], {
+    cwd: source, encoding: 'utf8',
+    env: {...process.env, TMPDIR: tmp, PATH: tmp + path.delimiter + process.env.PATH}
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const forwarded = JSON.parse(run.stdout);
+  assert.ok(forwarded.slice(0, -args.length).includes('-maxcpucount:1'));
+  assert.deepEqual(forwarded.slice(-args.length), args);
+});
+
 async function run(t, {fault = '', exit = 0, mode = 'domain', split = '0', args = filter} = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'contract-runner-'));
   t.after(() => fs.rm(root, {recursive: true, force: true}));

@@ -2,11 +2,17 @@ using Xunit;
 using Xunit.Abstractions;
 using System.Diagnostics;
 using System.Net;
-using System.Security.Cryptography;
 using StackExchange.Redis;
 using WebApi.Contracts.Security;
 using WebApi.Infrastructure.Security;
 namespace WebApi.Integration.Tests;
+
+// Redis connect and script execution share a real one-second deadline. Other
+// collections can occupy the worker pool while an async connection is pending.
+[CollectionDefinition(nameof(LoginRateStoreCollection), DisableParallelization = true)]
+public sealed class LoginRateStoreCollection;
+
+[Collection(nameof(LoginRateStoreCollection))]
 public sealed class LoginRateStoreTests(ITestOutputHelper output)
 {
     private static string Connection=>Environment.GetEnvironmentVariable("WEBAPI_TEST_REDIS")??"redis:6379";
@@ -18,6 +24,7 @@ public sealed class LoginRateStoreTests(ITestOutputHelper output)
         var request=new LoginRateRequest(Identity("192.0.2.1","concurrent"),new(2,60,10,60));
         var results=await Task.WhenAll(Enumerable.Range(0,100).Select(i=>(i%2==0?a:b).TryAcquireAsync(request,default).AsTask()));
         Assert.Equal(2,results.Count(r=>r.Kind==LoginRateDecisionKind.Allowed));
+        Assert.Equal(98,results.Count(r=>r.Kind==LoginRateDecisionKind.Limited));
         Assert.All(results.Where(r=>r.Kind==LoginRateDecisionKind.Limited),r=>Assert.InRange(r.RetryAfterSeconds,1,60));
         // Exhaust account with one IP; rejected second-IP attempt must not consume its IP budget.
         var limits=new LoginRateLimits(2,60,1,60);
@@ -41,11 +48,15 @@ public sealed class LoginRateStoreTests(ITestOutputHelper output)
     {
         var prefix="test-login-"+Guid.NewGuid().ToString("N");using var store=new RedisLoginRateStore(Connection,prefix);
         var request=new LoginRateRequest(Identity("192.0.2.4","window"),new(1,1,1,1));
-        Assert.Equal(LoginRateDecisionKind.Allowed,(await store.TryAcquireAsync(request,default)).Kind);
+        // Open the independent observer before starting the short window.
         using var mux=await ConnectionMultiplexer.ConnectAsync(Connection);var db=mux.GetDatabase();
-        var key=store.BudgetKeys(request)[0];var before=await db.KeyTimeToLiveAsync(key);
+        var keys=store.BudgetKeys(request);
+        Assert.Equal(LoginRateDecisionKind.Allowed,(await store.TryAcquireAsync(request,default)).Kind);
+        var before=await Task.WhenAll(keys.Select(key=>db.KeyExpireTimeAsync(key)));
+        Assert.All(before,deadline=>Assert.NotNull(deadline));
         Assert.Equal(LoginRateDecisionKind.Limited,(await store.TryAcquireAsync(request,default)).Kind);
-        Assert.True(await db.KeyTimeToLiveAsync(key)<=before);
+        var after=await Task.WhenAll(keys.Select(key=>db.KeyExpireTimeAsync(key)));
+        Assert.Equal(before,after);
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(4));LoginRateDecision result;
         do{await Task.Delay(30,timeout.Token);result=await store.TryAcquireAsync(request,timeout.Token);}while(result.Kind==LoginRateDecisionKind.Limited);
         Assert.Equal(LoginRateDecisionKind.Allowed,result.Kind);

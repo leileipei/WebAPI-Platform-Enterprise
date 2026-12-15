@@ -2,7 +2,6 @@ using Microsoft.EntityFrameworkCore;
 using WebApi.Contracts.Common;
 using WebApi.Contracts.CredentialUsage;
 using WebApi.Contracts.Runtime;
-using WebApi.Domain.Runtime;
 using WebApi.Infrastructure.Persistence;
 using WebApi.Infrastructure.Persistence.Entities;
 using WebApi.Infrastructure.Runtime;
@@ -23,15 +22,26 @@ public sealed class UsageSnapshotProofReader(WebApiDbContext db)
         foreach(var source in sources)
         {
             var row=rows.SingleOrDefault(x=>x.ReleaseId==source.ReleaseId&&x.VersionNo==source.ConfigVersion&&x.Sequence==source.DeploymentSequence&&x.Hash==source.PayloadHash)??throw Invalid();
-            try{RedisSnapshotStore.Validate(environmentId,new(source.ReleaseId,source.DeploymentSequence,source.ConfigVersion,source.PayloadHash,row.SizeBytes),row.PayloadBytes);parsed[source]=SnapshotValidator.ParsePayload(row.PayloadBytes,environmentId);}
+            // Accounting checks the immutable source of an earlier request. It never
+            // delivers this snapshot or grants permission to serve new traffic.
+            try
+            {
+                parsed[source] = RedisSnapshotStore.ReadArtifact(environmentId,
+                    new(source.ReleaseId, source.DeploymentSequence, source.ConfigVersion, source.PayloadHash, row.SizeBytes),
+                    row.PayloadBytes, allowGovernance24: true);
+            }
             catch(Exception error) when(error is InvalidDataException or ApiException or ArgumentException){throw Invalid();}
         }
         // Build all lookup sets once per immutable source; never read mutable application/credential/grant rows.
         foreach(var source in sources)
         {
-            var snapshot=parsed[source];var apps=snapshot.Applications.ToDictionary(a=>a.Id);var apiKeys=snapshot.Routes.Where(r=>r.RequireApiKey).Select(r=>r.ApiId).ToHashSet();
+            var snapshot = parsed[source];
+            var apps = snapshot.Applications.ToDictionary(a => a.Id);
+            var routes = snapshot.Routes.Where(r => r.RequireApiKey).ToDictionary(r => r.Id);
+            var apiKeys = routes.Values.Select(r => r.ApiId).ToHashSet();
             var credentials=snapshot.Applications.SelectMany(a=>a.Credentials.Select(c=>(Application:a.Id,Credential:c))).ToLookup(x=>(x.Application,x.Credential.Id));
-            var grants=snapshot.Applications.SelectMany(a=>a.Permissions.Select(p=>(a.Id,p.ApiId,p.ValidFrom,p.ExpiresAt))).ToHashSet();
+            var grants = snapshot.Applications.SelectMany(app =>
+                EligiblePermissions(snapshot, app, routes).Select(p => (app.Id, p.ApiId, p.ValidFrom, p.ExpiresAt))).ToHashSet();
             foreach(var item in items.Where(i=>i.Source==source))
             {
                 if(!apiKeys.Contains(item.ApiId)||!apps.TryGetValue(item.ApplicationId,out var app)||app.Status!="Active")throw Invalid();
@@ -40,5 +50,21 @@ public sealed class UsageSnapshotProofReader(WebApiDbContext db)
             }
         }
     }
+
+    private static IEnumerable<RuntimePermission> EligiblePermissions(RuntimeSnapshot snapshot, RuntimeApplication app,
+        IReadOnlyDictionary<Guid, RuntimeRoute> keyRoutes)
+    {
+        if (snapshot.SchemaVersion != "2.4") return app.Permissions;
+
+        // The gateway requires a single permission per API. Usage is aggregated by
+        // API and window, so at least one route must still match in that snapshot.
+        // ReadArtifact already validates methods for matching revisions.
+        return app.Permissions.GroupBy(p => p.ApiId).Where(group => group.Count() == 1)
+            .Select(group => group.Single())
+            .Where(p => p.Mode == "LegacyApi" || p.Mode == "RouteMethod" && p.RouteMethods!.Any(grant =>
+                keyRoutes.TryGetValue(grant.RouteId, out var route) && route.ApiId == p.ApiId &&
+                route.AuthorizationRevision == grant.AuthorizationRevision));
+    }
+
     private static ApiException Invalid()=>new(422,"invalid_usage_source","统计来源、凭证或冻结API授权窗口无法验证。");
 }

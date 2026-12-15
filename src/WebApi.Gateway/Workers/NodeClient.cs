@@ -52,7 +52,9 @@ public sealed class NodeClient : IDisposable
 
         HttpClient CreateClient(TimeSpan timeout)
         {
-            var result=new HttpClient(new SocketsHttpHandler {UseCookies=false,AllowAutoRedirect=false})
+            var handler=new SocketsHttpHandler {UseCookies=false,AllowAutoRedirect=false};
+            settings.HttpsHandoff?.Configure(handler);
+            var result=new HttpClient(handler)
                 {BaseAddress=settings.ControlPlaneUrl,Timeout=timeout,MaxResponseContentBufferSize=48L*1024*1024};
             result.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",secret);
             return result;
@@ -124,12 +126,30 @@ public sealed class NodeClient : IDisposable
     {await RegisterAsync(ct);var query=securityCapabilities is null && traffic is null?"":$"?instanceId={settings.InstanceId}";using var response=await (securityClient??client).GetAsync($"/internal/v1/nodes/{NodeId}/desired{query}",ct);if(response.StatusCode==HttpStatusCode.NoContent) return null;await EnsureCurrentAsync(response,NodeId,ct);return await response.Content.ReadFromJsonAsync<DesiredConfigResponse>(ct);}
     public async Task<bool> AckAsync(SnapshotEnvelope envelope,bool success,string? code,CancellationToken ct)
     {await RegisterAsync(ct);using var response=await (securityClient??client).PostAsJsonAsync($"/internal/v1/nodes/{NodeId}/ack",new NodeAck(settings.InstanceId,envelope.ReleaseId,envelope.ConfigVersion,envelope.DeploymentSequence,envelope.PayloadHash,DateTimeOffset.UtcNow,success,code),ct);if(response.StatusCode==HttpStatusCode.Conflict) {await ObserveRetirementAsync(response,NodeId,ct);return false;}response.EnsureSuccessStatusCode();return true;}
-    public async Task HeartbeatAsync(RuntimeGenerationStore store,CancellationToken ct,IGovernanceAdmissionStateProvider? governance=null)
-    {if (traffic?.Stopped == true) { if (RegisteredId is Guid id) await FlushStopReceiptsAsync(id,ct); return; }
-        await RegisterAsync(ct);var generation=store.Current;var ready=generation is not null && (traffic?.CanServe ?? true) && GovernanceReadiness.CanUse(generation,governance);using var response=await client.PostAsJsonAsync($"/internal/v1/nodes/{NodeId}/heartbeat",new NodeHeartbeat(settings.InstanceId,generation?.Envelope.ConfigVersion??0,generation?.Envelope.DeploymentSequence??0,ready?"Ready":"NotReady",snapshotSchemas,securityCapabilities,SampleDiagnostics(),traffic is null ? null : traffic.Revision ?? -1),ct);await EnsureCurrentAsync(response,NodeId,ct);
+    public Task HeartbeatAsync(RuntimeGenerationStore store,CancellationToken ct,IGovernanceAdmissionStateProvider? governance=null)
+        => ReportHeartbeatAsync(store, ct, governance);
+
+    internal async Task<bool> ReportHeartbeatAsync(RuntimeGenerationStore store, CancellationToken ct,
+        IGovernanceAdmissionStateProvider? governance)
+    {
+        if (traffic?.Stopped == true)
+        {
+            if (RegisteredId is Guid id) await FlushStopReceiptsAsync(id, ct);
+            return false;
+        }
+        await RegisterAsync(ct);
+        var generation = store.Current;
+        var trafficAllowed = traffic?.CanServe ?? true;
+        var ready = generation is not null && trafficAllowed && GovernanceReadiness.CanUse(generation, governance);
+        using var response = await client.PostAsJsonAsync($"/internal/v1/nodes/{NodeId}/heartbeat",
+            new NodeHeartbeat(settings.InstanceId, generation?.Envelope.ConfigVersion ?? 0,
+                generation?.Envelope.DeploymentSequence ?? 0, ready ? "Ready" : "NotReady", snapshotSchemas,
+                securityCapabilities, SampleDiagnostics(), traffic is null ? null : traffic.Revision ?? -1), ct);
+        await EnsureCurrentAsync(response, NodeId, ct);
         if(response.Headers.Contains("X-WebApi-Traffic-Update")) await SynchronizeTrafficAsync(NodeId!.Value,ct);
         if(response.Headers.Contains("X-WebApi-Pending-Operation")) maintenance.Writer.TryWrite(true);
         await FlushStopReceiptsAsync(NodeId!.Value, ct);
+        return !ready && generation is not null && trafficAllowed && governance is not null;
     }
     private async Task EnsureCurrentAsync(HttpResponseMessage response, Guid? nodeId, CancellationToken ct)
     {
@@ -268,8 +288,13 @@ public sealed class NodeClient : IDisposable
         return await response.Content.ReadFromJsonAsync<SecurityNodeMaterial>(ct)??throw new InvalidDataException("Missing node security material.");
     }
 
-    internal Task RecordSecurityProofAsync(CurrentSecurityProof proof,CancellationToken ct) =>
-        SendSecurityReportAsync("current-proof",proof,ct);
+    internal HeartbeatRecovery HeartbeatRecovery { get; } = new();
+
+    internal async Task RecordSecurityProofAsync(CurrentSecurityProof proof, CancellationToken ct)
+    {
+        await SendSecurityReportAsync("current-proof", proof, ct);
+        HeartbeatRecovery.ProofAccepted();
+    }
 
     internal Task RecordSecurityAckAsync(SecurityAck ack,CancellationToken ct) =>
         SendSecurityReportAsync("ack",ack,ct);
