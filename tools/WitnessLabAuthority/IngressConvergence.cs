@@ -2,13 +2,19 @@ namespace WitnessLabAuthority;
 
 internal static class IngressConvergence
 {
-    // The client deadline is five seconds. Reserve time for the final scope
-    // check, signing and transport. Only an explicit "not ready" can be retried.
+    private static readonly TimeSpan DefaultBudget = TimeSpan.FromSeconds(3);
+
+    // Only the deployment client with the longer deadline opts in. Do not
+    // let arbitrary preference values increase the server's waiting time.
+    internal static TimeSpan PreviewBudget(bool deployment, string preference) =>
+        deployment && preference == "wait=7" ? TimeSpan.FromSeconds(7) : DefaultBudget;
+
+    // Only an explicit "not ready" can be retried.
     internal static async Task<T?> WaitAsync<T>(Func<CancellationToken, Task<T?>> observe,
         CancellationToken request, TimeSpan? budget = null) where T : class
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(request);
-        deadline.CancelAfter(budget ?? TimeSpan.FromSeconds(3));
+        deadline.CancelAfter(budget ?? DefaultBudget);
         var token = deadline.Token;
         try
         {

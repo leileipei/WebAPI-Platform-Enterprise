@@ -92,6 +92,15 @@ public sealed class WitnessLabContinuityTests
         Assert.Equal(3, calls);
     }
 
+    [Theory]
+    [InlineData(true, "wait=7", 7)]
+    [InlineData(false, "wait=7", 3)]
+    [InlineData(true, "", 3)]
+    [InlineData(true, "wait=999", 3)]
+    [InlineData(true, "wait=7,wait=7", 3)]
+    public void ExtendedWaitRequiresDeploymentClientOptIn(bool deployment, string preference, int seconds) =>
+        Assert.Equal(TimeSpan.FromSeconds(seconds), IngressConvergence.PreviewBudget(deployment, preference));
+
     [Fact]
     public async Task TimeoutCannotReturnLateSuccessAndCallerCancellationPropagates()
     {

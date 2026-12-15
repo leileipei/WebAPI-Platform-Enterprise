@@ -17,7 +17,7 @@ internal sealed class GovernanceDeploymentEvidenceHttpWitness(Uri endpoint, Gove
     public GovernanceDeploymentEvidenceHttpWitness(IndependentWitnessRole role, GovernanceJournalId journal,
         TimeProvider clock, GovernanceDeploymentEvidenceCache cache, Action requireDisjointSigner)
         : this(BoundedWitnessHttpClient.RequireEndpoint(role.Endpoint), new(role.SourceId, role.KeyId, role.SubjectPublicKeyInfoBase64),
-            journal, clock, cache, new(), requireDisjointSigner) { }
+            journal, clock, cache, BoundedWitnessHttpClient.ForDeploymentEvidence(), requireDisjointSigner) { }
 
     public FormalRotationLeaseHorizonEvidence? GetVerifiedHorizon(FormalRotationLeaseScope scope) => cache.GetVerifiedHorizon(scope);
 

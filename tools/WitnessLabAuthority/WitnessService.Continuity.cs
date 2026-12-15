@@ -55,9 +55,10 @@ internal sealed partial class WitnessService
     internal async Task BeforeAuditAsync(HttpContext context, RequestDelegate next)
     {
         var token = context.RequestAborted;
+        var deployment = context.Request.Path == "/deploy";
         var rotation = context.Request.Path == "/rotation" &&
             identity.ClientId(await context.Connection.GetClientCertificateAsync(token)) is "gatewayA" or "gatewayB";
-        if (HttpMethods.IsPost(context.Request.Method) && (context.Request.Path == "/deploy" || rotation))
+        if (HttpMethods.IsPost(context.Request.Method) && (deployment || rotation))
         {
             try
             {
@@ -76,7 +77,7 @@ internal sealed partial class WitnessService
                             LabRegistry.SameScope(active.Scope, candidate)) return candidate;
                     }
                     return await registry.ProbesMatchAsync(observation, candidate, cancellation) ? candidate : null;
-                }, token);
+                }, token, IngressConvergence.PreviewBudget(deployment, context.Request.Headers["Prefer"].ToString()));
             }
             catch (Exception error) when (error is LabRejection or IOException or InvalidDataException or
                 UnauthorizedAccessException or System.Text.Json.JsonException)
