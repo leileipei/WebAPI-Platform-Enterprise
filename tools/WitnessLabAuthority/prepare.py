@@ -13,6 +13,7 @@ BASE = {
     "WitnessLabAuthority/LabRegistry.cs": "ac47c2aef79789c0d98787999be98bde39923f2cbf1c7e92fb9dec4fc0331fed",
     "WitnessLabAuthority/LabWireAudit.cs": "7233bf4a6bd72ecab8d9ad55714f3043ccd993a109f49f8f3bf7434dc44e0712",
     "WitnessLabAuthority/WitnessService.cs": "31b2afd83ac0826f42497bd0a0307ec65f882b8d94f6f0046ad0582d546d2f4f",
+    "WitnessLabAuthority/WitnessService.Rotation.cs": "ff53a0963c4f2572a84468d6dc09d21a2470d7a15656c6e6641703a7e3ead775",
     "WitnessLabScenario/Transition.cs": "72a9defe2f6ea3d0ddfba79a5cf09018071c473486d847a51dcb746b517bcd79",
 }
 

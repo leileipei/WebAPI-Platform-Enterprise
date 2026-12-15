@@ -71,10 +71,16 @@ public sealed class FormalRotationProofHttpWitness : IFormalRotationRequestProof
         return reply.Proofs;
     }
 
-    public async Task StoreAsync(FormalRotationRequestProof proof, CancellationToken ct)
+    /// <summary>Returns the signed storage decision. A verified submission may have no applicable rotation.</summary>
+    public async Task<bool> TryStoreAsync(FormalRotationRequestProof proof, CancellationToken ct)
     {
         var reply = await transport.ExchangeAsync<FormalRotationProofSubmission, FormalRotationProofStoreResult>(Protocol, new(proof), ct);
-        if (!reply.Stored) throw Unavailable();
+        return reply.Stored;
+    }
+
+    public async Task StoreAsync(FormalRotationRequestProof proof, CancellationToken ct)
+    {
+        if (!await TryStoreAsync(proof, ct)) throw Unavailable();
     }
 
     private static InvalidDataException Unavailable() => new("credential_governance_rotation_request_proof_unavailable");

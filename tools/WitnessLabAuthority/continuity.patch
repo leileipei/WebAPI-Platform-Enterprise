@@ -96,3 +96,63 @@
              return new(payload, signer.Sign(GovernanceDeploymentEvidenceProtocol.ResponseDomain, payload));
          }
      }
+--- a/WitnessService.Rotation.cs
++++ b/WitnessService.Rotation.cs
+@@ -25,7 +25,8 @@
+                 throw LabRejection.Forbidden();
+
+-            var eligible = OpenRotations(state).Where(rotation => rotation.Abort is null &&
+-                MatchesProof(proof!, rotation.Plan, running, now)).ToArray();
+-            LabWire.Require(eligible.Length > 0);
++            var eligible = EligibleRotations(state, proof!, running, now);
++            if (eligible.Length == 0)
++                return SignExchange(protocol, requestHash, new FormalRotationProofStoreResult(false));
++
+             var additions = eligible.Select(rotation => new StoredProof(rotation.Id, proof!)).Except(state.Proofs).ToArray();
+             if (additions.Length > 0)
+@@ -135,9 +136,34 @@
+     }
+
++    private OpenRotation[] EligibleRotations(LabState state, FormalRotationRequestProof proof,
++        CredentialRunningIngressScope running, DateTimeOffset now)
++    {
++        // Gateways submit completed requests without knowing the journal's open schedules.
++        // Decline storage only for a valid request outside all matching schedules.
++        LabWire.Require(MatchesRunningRequest(proof, running, now));
++        var candidates = OpenRotations(state).Where(rotation =>
++            rotation.Plan.Window.ReplacementCredentialId == proof.CredentialId).ToArray();
++        if (candidates.Length == 0) return [];
++
++        var eligible = candidates.Where(rotation => rotation.Abort is null &&
++            MatchesSchedule(proof, rotation.Plan)).ToArray();
++        LabWire.Require(eligible.Length > 0);
++        return eligible;
++    }
++
+     private bool MatchesProof(FormalRotationRequestProof proof, FormalRotationScheduleIntent plan,
++        CredentialRunningIngressScope running, DateTimeOffset now) =>
++        MatchesSchedule(proof, plan) && MatchesRunningRequest(proof, running, now);
++
++    private static bool MatchesSchedule(FormalRotationRequestProof proof, FormalRotationScheduleIntent plan) =>
++        proof.EnvironmentId == plan.Window.EnvironmentId && proof.CredentialId == plan.Window.ReplacementCredentialId &&
++        proof.ApplicationId == plan.ApplicationId && proof.AdmittedAt >= plan.RecordedAt &&
++        proof.AdmittedAt >= plan.Window.NewValidFrom && proof.CompletedAt < plan.Window.HardDeadline &&
++        proof.CompletedAt < plan.Window.NewExpiresAt;
++
++    private bool MatchesRunningRequest(FormalRotationRequestProof proof,
+         CredentialRunningIngressScope running, DateTimeOffset now)
+     {
+-        if (proof.EnvironmentId != running.EnvironmentId || proof.EnvironmentId != plan.Window.EnvironmentId ||
+-            proof.CredentialId != plan.Window.ReplacementCredentialId || proof.ApplicationId != plan.ApplicationId ||
++        if (proof.EnvironmentId != running.EnvironmentId || proof.CredentialId == Guid.Empty || proof.ApplicationId == Guid.Empty ||
+             proof.RouteId == Guid.Empty || proof.Method is not { Length: >= 1 and <= 24 } ||
+             !proof.Method.All(char.IsAsciiLetterUpper) || proof.ReleaseId != running.ReleaseId || proof.ConfigVersion != running.ConfigVersion ||
+@@ -146,7 +172,5 @@
+             proof.SecurityHeadHash != running.HeadHash || proof.StatusCode is < 200 or >= 400 ||
+             !LabWire.Utc(proof.AdmittedAt) || !LabWire.Utc(proof.CompletedAt) ||
+-            proof.AdmittedAt < plan.RecordedAt || proof.AdmittedAt < plan.Window.NewValidFrom ||
+-            proof.CompletedAt < proof.AdmittedAt || proof.CompletedAt >= plan.Window.HardDeadline ||
+-            proof.CompletedAt >= plan.Window.NewExpiresAt || proof.CompletedAt > now + ClockUncertainty ||
++            proof.CompletedAt < proof.AdmittedAt || proof.CompletedAt > now + ClockUncertainty ||
+             !running.Instances.Any(node => node.NodeId == proof.NodeId && node.InstanceId == proof.InstanceId))
+             return false;
