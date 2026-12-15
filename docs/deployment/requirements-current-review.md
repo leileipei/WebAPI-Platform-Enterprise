@@ -1,8 +1,12 @@
-# 当前需求追溯与交付缺口复核
+# 需求追溯与历次复核记录
+
+## 2026-12-13 逐项验收汇总
+
+按需求编号跨版本去重，原 40 页共 454 项已通过隔离验收，待复验 0 项。[逐项台账](requirements-acceptance-current.json)保留各批次实际验证的版本。[当前状态](current-project-status.md)列明适用范围和生产准入条件。下文按日期保留当时的缺口与结论。
 
 ## 2026-11-27 登录、组织与环境治理隔离验收
 
-产品提交 `af78d70` 完成 P01-C05、P03-C02、P05-A03 和 P05-C04 的真实控制面和浏览器复验。454 项原需求中，当前有 18 项已通过固定版本的隔离验收，436 项待复验。原型页码、原文、历史结论与前两批资格均可逐项追溯。[本批操作和截图](../evidence/product-acceptance/2026-11-27-governance-environment/README.md) · [逐项台账](requirements-acceptance-current.json)
+产品提交 `af78d70` 完成 P01-C05、P03-C02、P05-A03 和 P05-C04 的真实控制面和浏览器复验。截至 2026-11-27，454 项原需求中有 18 项已通过固定版本的隔离验收，436 项待复验。原型页码、原文、历史结论与前两批资格均可逐项追溯。[本批操作和截图](../evidence/product-acceptance/2026-11-27-governance-environment/README.md) · [逐项台账](requirements-acceptance-current.json)
 
 ## 2026-11-21 API 授权矩阵隔离验收
 

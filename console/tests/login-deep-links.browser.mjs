@@ -85,6 +85,31 @@ async function assertDestination(page,path,heading){
  await page.getByRole('heading',{name:heading,exact:true}).waitFor();
 }
 
+test('login keeps initial scripts within 500 kB and fetches the protected page on demand',async t=>{
+ const page=await loginPage(t,'/policies');
+ const scripts=()=>page.evaluate(()=>performance.getEntriesByType('resource')
+  .map(entry=>new URL(entry.name).pathname).filter(path=>path.startsWith('/assets/')&&path.endsWith('.js')));
+ const initial=await scripts();
+ const sizes=await Promise.all(initial.map(path=>readFile(join(dist,path.slice(1))).then(b=>b.length)));
+ const bytes=sizes.reduce((sum,size)=>sum+size,0);
+ assert(bytes>0&&bytes<=500000,'initial login scripts total '+bytes+' bytes');
+ await localLogin(page);
+ await assertDestination(page,'/policies','策略中心');
+ assert((await scripts()).some(path=>!initial.includes(path)),'policy page should load after login');
+});
+
+test('unavailable page script offers a manual reload that preserves the deep link',async t=>{
+ const page=await loginPage(t,'/policies?from=login');
+ const block=route=>route.abort();
+ await page.route('**/assets/*.js',block);
+ await localLogin(page);
+ const reload=page.getByRole('button',{name:'重新加载页面',exact:true});
+ await reload.waitFor({timeout:5000});
+ await page.unroute('**/assets/*.js',block);
+ await reload.click();
+ await assertDestination(page,'/policies?from=login','策略中心');
+});
+
 for(const [path,heading] of [['/dashboard','企业工作台'],['/dashboard/','企业工作台'],['/policies','策略中心'],['/policies/','策略中心']]){
  test('local login returns to '+path,async t=>{
   const page=await loginPage(t,path);
