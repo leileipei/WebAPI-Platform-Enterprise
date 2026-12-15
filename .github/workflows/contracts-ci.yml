@@ -22,11 +22,11 @@ jobs:
   contracts:
     name: contracts-${{ matrix.suite }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: ${{ matrix.suite == 'integration' && 90 || 45 }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        suite: [domain, integration, gateway]
+        suite: [domain, gateway]
     env:
       WEBAPI_CONTRACT_SUITE: ${{ matrix.suite }}
     steps:
@@ -47,9 +47,46 @@ jobs:
           docker compose version
 
       - name: Test contracts
-        env:
-          WEBAPI_CONTRACT_SPLIT_POSTGRES: ${{ matrix.suite == 'integration' && '1' || '0' }}
         run: bash scripts/check-contracts.sh "$WEBAPI_CONTRACT_SUITE"
+
+  integration-parts:
+    name: integration-${{ matrix.part }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [a-n, other]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+
+      - name: Test integration contracts
+        env:
+          WEBAPI_CONTRACT_SPLIT_POSTGRES: '1'
+          WEBAPI_CONTRACT_INTEGRATION_PART: ${{ matrix.part }}
+        run: bash scripts/check-contracts.sh integration
+
+  integration-result:
+    # Keep the required branch check. A skipped dependency must not skip the gate.
+    name: contracts-integration
+    needs: integration-parts
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Require every integration part
+        env:
+          PARTS_RESULT: ${{ needs.integration-parts.result }}
+        run: test "$PARTS_RESULT" = success
 
   windows-gateway-stop:
     name: windows-gateway-stop

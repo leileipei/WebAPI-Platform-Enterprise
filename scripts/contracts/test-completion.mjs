@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export function verifyCompletion(file, owner) {
+export function verifyCompletion(file, owner, {requireAll = false} = {}) {
   let report;
   try {
     const stat = typeof file === 'number' ? fs.fstatSync(file) : fs.statSync(file);
@@ -12,11 +12,12 @@ export function verifyCompletion(file, owner) {
   const count = value => Number.isSafeInteger(value) && value >= 0;
   if (typeof owner === 'string' && owner.length > 0 && report?.owner === owner && report.completed === true && report.failed === 0 &&
       count(report.executed) && count(report.passed) && count(report.skipped) &&
-      report.passed > 0 && report.executed === report.passed + report.skipped) {
+      report.passed > 0 && (!requireAll || report.skipped === 0) && report.executed === report.passed + report.skipped) {
     console.log(`Verified contract test run: ${report.passed} passed, ${report.skipped} skipped, ${report.executed} total.`);
     return true;
   }
-  console.error('Missing or invalid completion for this contract run. Expected a completed VSTest run with at least one passing test and no failures.');
+  console.error('Missing or invalid completion for this contract run. Expected a completed VSTest run with at least one passing test and no failures.' +
+    (requireAll ? ' Integration parts also require zero skips.' : ''));
   return false;
 }
 

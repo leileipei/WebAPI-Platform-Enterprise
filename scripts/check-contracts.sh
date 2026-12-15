@@ -2,6 +2,26 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mode=${1:-}; shift || true
+if [ "${WEBAPI_CONTRACT_INTEGRATION_PART+set}" = set ]; then
+  [[ "$mode" == integration ]] || { echo 'Only integration supports test partitions.' >&2; exit 2; }
+  case "$WEBAPI_CONTRACT_INTEGRATION_PART" in
+    a-n) op='~'; join='|' ;;
+    other) op='!~'; join='&' ;;
+    *) echo 'Expected integration part a-n or other.' >&2; exit 2 ;;
+  esac
+  for arg in "$@"; do
+    case "$arg" in
+      --filter*|--testcasefilter*|*VSTestTestCaseFilter*) echo 'Cannot override the partition filter.' >&2; exit 2 ;;
+    esac
+  done
+  # Generate a predicate and its logical complement from one list. New namespaces
+  # and names outside A-N are covered by the second job automatically.
+  selection=''
+  for initial in {A..N}; do
+    selection+="${selection:+$join}FullyQualifiedName${op}WebApi.Integration.Tests.${initial}"
+  done
+  set -- --filter "$selection" "$@"
+fi
 case "$mode" in
   domain) test_project=tests/WebApi.Domain.Tests/WebApi.Domain.Tests.csproj ;;
   integration) test_project=tests/WebApi.Integration.Tests/WebApi.Integration.Tests.csproj ;;

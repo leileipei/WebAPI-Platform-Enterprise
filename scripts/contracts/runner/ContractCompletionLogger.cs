@@ -13,6 +13,19 @@ public sealed class ContractCompletionLogger : ITestLogger
         var owner = Environment.GetEnvironmentVariable("WEBAPI_CONTRACT_TEST_OWNER");
         var path = Environment.GetEnvironmentVariable("WEBAPI_CONTRACT_RESULT")
             ?? throw new InvalidOperationException("Missing contract result path.");
+        if (Environment.GetEnvironmentVariable("WEBAPI_CONTRACT_SPLIT_POSTGRES") == "1")
+        {
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            int finished = 0;
+            events.TestResult += (_, _) =>
+            {
+                var count = Interlocked.Increment(ref finished);
+                // Report progress even when CI times out before TestRunComplete.
+                // Test parameters and result text may contain private fixture data.
+                if (count % 100 == 0)
+                    Console.WriteLine($"Integration progress: {count} finished in {elapsed.Elapsed.TotalSeconds:F0}s");
+            };
+        }
         events.TestRunComplete += (_, run) =>
         {
             var statistics = run.TestRunStatistics;
