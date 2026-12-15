@@ -25,14 +25,16 @@ function credential(n, validFrom, expiresAt, status = 'Active') {
     revision:1, activation:'WorkingConfiguration'};
 }
 
-async function openCredentials(t, credentials, {list = false, usageStatus = 200, readOnly = false, timezoneId, environments = [], usagePage} = {}) {
+async function openCredentials(t, credentials, {list = false, usageStatus = 200, readOnly = false, timezoneId, environments = [], usagePage, advanceClock = false} = {}) {
   const page = await browser.newPage({timezoneId});
   t.after(() => page.close());
   page.setDefaultTimeout(5000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.clock.install({time:new Date(now.getTime() - 60000)});
-  await page.clock.pauseAt(now);
+  // Keep rendering timers running while the lazy page and its data arrive.
+  // Only the boundary test needs to advance time after the table is visible.
+  if (advanceClock) await page.clock.install({time:new Date(now.getTime() - 60000)});
+  else await page.clock.setFixedTime(now);
   await page.route('**/*', route => {
     const path = new URL(route.request().url()).pathname;
     const reply = (json, status = 200) => route.fulfill({json,status});
@@ -59,6 +61,7 @@ async function openCredentials(t, credentials, {list = false, usageStatus = 200,
   await page.getByRole('heading',{name:application.name}).waitFor();
   if (usageStatus === 200) await page.getByRole('status').filter({hasText:'尚无可用采集'}).waitFor();
   else await page.getByRole('alert').filter({hasText:'统计暂不可用'}).waitFor();
+  if (advanceClock) await page.clock.pauseAt(now);
   const row = key => page.getByRole('row').filter({has:page.getByText('••••' + key.accessKey.slice(-4),{exact:true})});
   const status = key => row(key).getByRole('cell').nth(1);
   return {page,row,status,errors};
@@ -132,7 +135,7 @@ test('application list opens distinguishable credential windows while keeping ed
 
 test('an open detail table crosses its exact start and expiry without a refresh or a usage poll', async t => {
   const key = credential(15,'2026-11-22T12:00:01+08:00','2026-11-22T04:00:02.0000001Z');
-  const {page,status,errors} = await openCredentials(t,[key]);
+  const {page,status,errors} = await openCredentials(t,[key],{advanceClock:true});
   assert.equal(await status(key).innerText(),'待生效');
   await page.clock.runFor(999);
   assert.equal(await status(key).innerText(),'待生效');
