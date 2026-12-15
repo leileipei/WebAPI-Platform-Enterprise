@@ -25,7 +25,7 @@ test('the SDK runs MSBuild in process without overriding test parallelism', asyn
   assert.deepEqual(forwarded.slice(-args.length), args);
 });
 
-async function run(t, {fault = '', exit = 0, mode = 'domain', split = '0', args = filter} = {}) {
+async function run(t, {fault = '', exit = 0, mode = 'domain', split = '0', args = filter, part} = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'contract-runner-'));
   t.after(() => fs.rm(root, {recursive: true, force: true}));
   const scripts = path.join(root, 'scripts');
@@ -144,6 +144,7 @@ async function run(t, {fault = '', exit = 0, mode = 'domain', split = '0', args 
         const destination = mount.slice(0, -':/contract-completion.json'.length);
         if (path.dirname(destination) !== dir || (fs.statSync(destination).mode & 0o777) !== 0o600) process.exit(91);
         let report = {owner, completed: true, executed: 12, passed: 11, skipped: 1, failed: 0};
+        if (fault === 'all-passed') Object.assign(report, {passed: 12, skipped: 0});
         if (fault === 'old') report.owner = '00000000-0000-4000-8000-000000000000';
         if (fault === 'interrupted') report.completed = false;
         if (fault === 'empty') Object.assign(report, {executed: 0, passed: 0, skipped: 0});
@@ -165,6 +166,7 @@ async function run(t, {fault = '', exit = 0, mode = 'domain', split = '0', args 
   const result = spawnSync('bash', ['scripts/check-contracts.sh', mode, ...args], {cwd: root, encoding: 'utf8',
     env: {...process.env, PATH: root + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + hook,
       WEBAPI_NODE: process.execPath, WEBAPI_CONTRACT_SPLIT_POSTGRES: split, WEBAPI_CONTRACT_TEST_SUBNET: '',
+      WEBAPI_CONTRACT_INTEGRATION_PART: part,
       WEBAPI_CONTRACT_NUGET_SEED: 'fixture-external-seed', CAPTURE: capture, FAULT: fault, SDK_EXIT: String(exit)}, timeout: 15_000});
   assert.ifError(result.error);
   await fs.access(other);
@@ -338,4 +340,39 @@ test('database grouping rejects non-integration suites and invalid values before
     assert.equal(r.status, 2, r.stderr);
     assert.deepEqual(r.calls, []);
   }
+});
+
+test('integration parts select complementary VSTest filters, including tests in new namespaces', async t => {
+  const filters = [];
+  for (const part of ['a-n', 'other']) {
+    const r = await run(t, {mode: 'integration', split: '1', part, args: [], fault: 'all-passed'});
+    assert.equal(r.status, 0, r.stderr);
+    const sdk = r.calls.find(a => a[0] === 'compose' && a.includes('run'));
+    assert.equal(sdk.at(-2), '--filter');
+    filters.push(sdk.at(-1));
+  }
+  const included = filters[0].split('|').map(term => term.split('FullyQualifiedName~')[1]);
+  const excluded = filters[1].split('&').map(term => term.split('FullyQualifiedName!~')[1]);
+  assert.deepEqual(included, excluded);
+  assert.ok(included.every(Boolean));
+  for (const [name, group] of [['WebApi.Integration.Tests.AckTests.Read', 0],
+    ['WebApi.Integration.Tests.NetworkTests.Get', 0], ['WebApi.Integration.Tests.Orders.Get', 1],
+    ['NewNamespace.SomeTests.Create', 1]]) {
+    assert.equal(included.some(p => name.includes(p)) ? 0 : 1, group);
+  }
+});
+
+test('integration parts reject invalid selection and extra filters before starting Docker', async t => {
+  for (const options of [{part: ''}, {part: 'bad'}, {part: 'other', mode: 'gateway'},
+    {part: 'a-n', args: filter}, {part: 'other', args: ['--filter=ReaderTests']}]) {
+    const r = await run(t, {mode: 'integration', args: [], ...options});
+    assert.equal(r.status, 2);
+    assert.deepEqual(r.calls, []);
+  }
+});
+
+test('integration parts reject a completion that includes skipped tests and still clean up', async t => {
+  const r = await run(t, {mode: 'integration', part: 'other', args: []});
+  assert.equal(r.status, 3);
+  assert.deepEqual(r.remaining, []);
 });

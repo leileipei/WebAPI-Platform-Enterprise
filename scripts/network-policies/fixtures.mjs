@@ -166,13 +166,14 @@ export async function makeNetworkPolicyProtectionEvidence({ before, after, sourc
     const runtime = tables => ({ ...Object.fromEntries(Object.entries(before.runtime).filter(([key]) => key !== 'tables')), tables: stable(tables) });
     return { sourceRevision, imageId, ownerId, projectName, id: 'P3-12', actual: true, mainBefore: before.main, mainAfter: after.main, runtimeBefore: runtime(before.runtime.tables), runtimeAfter: runtime(after.runtime.tables), package2Paused: true, pauseReceipt, modelCoverage, pendingModelChanges: false };
 }
-export function assertProtectedTableMultisets(before, after) {
+export function protectedTableChanges(before, after) {
     assert.deepEqual(Object.keys(after).sort(), Object.keys(before).sort());
+    const changes = [];
     const counts = values => {
         assert(Array.isArray(values));
         const map = new Map();
         for (const v of values) {
-            assert(/^[a-f0-9]{64}$/.test(v));
+            assert(typeof v === 'string' && /^[a-f0-9]{64}$/.test(v));
             map.set(v, (map.get(v) ?? 0) + 1);
         }
         return map;
@@ -184,11 +185,18 @@ export function assertProtectedTableMultisets(before, after) {
         if (b.mode === 'ephemeral')
             continue;
         const bc = counts(b.rowHashes), ac = counts(a.rowHashes);
-        if (b.mode === 'exact')
-            assert.deepEqual([...ac].sort(), [...bc].sort());
-        else
-            for (const [key, count] of bc)
-                assert((ac.get(key) ?? 0) >= count, '原行或重复行缺失 ' + name);
+        let missing = 0;
+        for (const [key, count] of bc)
+            missing += Math.max(0, count - (ac.get(key) ?? 0));
+        const added = a.rowHashes.length - (b.rowHashes.length - missing);
+        if (missing || (b.mode === 'exact' && added))
+            changes.push({ table: name, mode: b.mode, before: b.rowHashes.length, after: a.rowHashes.length, missing, added });
     }
+    return changes;
+}
+export function assertProtectedTableMultisets(before, after) {
+    const changes = protectedTableChanges(before, after);
+    assert(!changes.length, changes.map(({ table, missing, added }) =>
+        table + ' 原行或重复行缺失 ' + missing + '，新增 ' + added).join('；'));
     return true;
 }

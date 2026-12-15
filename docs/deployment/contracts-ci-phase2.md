@@ -1,5 +1,18 @@
 # 后端自动检查第二批：配置与验证
 
+## 当前集成测试入口
+
+GitHub 工作流将集成测试分到两个独立的 Linux 作业，每组保留 90 分钟上限和分组数据库。第一组匹配完整测试名中包含 `WebApi.Integration.Tests.A` 到 `WebApi.Integration.Tests.N` 之一的用例，第二组使用相同条件的逻辑补集，涵盖后来新增的其他命名空间。每完成 100 个结果打印一次累计进度与耗时。每组都须有用例、完成回执且无失败或跳过。两组全部成功，原有的 `contracts-integration` 检查才会通过。保留两组的耗时记录，便于发现单组耗时偏长的问题。
+
+本地默认 `bash scripts/check-contracts.sh integration` 仍跑全部用例。复核分组时分别运行下面两条命令，不能叠加其他用例过滤条件。
+
+```bash
+WEBAPI_CONTRACT_SPLIT_POSTGRES=1 WEBAPI_CONTRACT_INTEGRATION_PART=a-n bash scripts/check-contracts.sh integration
+WEBAPI_CONTRACT_SPLIT_POSTGRES=1 WEBAPI_CONTRACT_INTEGRATION_PART=other bash scripts/check-contracts.sh integration
+```
+
+## 最初接入记录
+
 日期：2026-11-10。配置阶段输入提交 `536efe17ffa3db4229d152783096cdc58fe79747`，继承首批 `console` 检查。配置阶段遵循用户“先保留本地提交”的选择；后续取得明确授权后已发布并合入 PR #5，修正候选及 main 的实际检查均通过。主干保护未修改。以下本地验证记录保留原阶段范围，后续结果见文末。
 
 ## 配置范围
