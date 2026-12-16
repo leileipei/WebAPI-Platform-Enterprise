@@ -45,7 +45,10 @@ export function Credentials({application,rows,reload}:{application:any;rows:any[
  const [clockRevision, refreshClock] = useReducer((revision:number) => revision + 1, 0);
  const now = Date.now();
  const displayed = credentialRows.map(row => ({...row, window:credentialWindowState(row.key, now)}));
- const nextChangeAt = displayed.reduce((next,row) => Math.min(next,row.window.nextChangeAt ?? Infinity), Infinity);
+ // The wizard can select credentials outside the current usage page.
+ const nextChangeAt = rotation
+   ? rows.reduce((next,key) => Math.min(next,credentialWindowState(key,now).nextChangeAt ?? Infinity),Infinity)
+   : displayed.reduce((next,row) => Math.min(next,row.window.nextChangeAt ?? Infinity), Infinity);
  useEffect(() => {
    const delay = Math.max(0, nextChangeAt - Date.now());
    const timer = Number.isFinite(delay) ? setTimeout(refreshClock, Math.min(delay, 2_147_483_647)) : undefined;

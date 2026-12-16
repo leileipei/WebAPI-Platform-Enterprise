@@ -32,7 +32,7 @@ async function metricsPage(t, projectId, environmentId) {
     if (path.startsWith('/assets/')) return route.fulfill({path:join(dist, path.slice(1))});
     if (!path.startsWith('/api/v1/')) return route.fulfill({path:join(dist, 'index.html')});
     if (path === '/api/v1/auth/me') return reply({id:'reader', username:'reader', displayName:'测试用户',
-      permissions:['app.read','metrics.read','log.read'], scopes:[{scope:{organizationId}, accessMode:'read_only'}]});
+      permissions:['app.read','metrics.read','log.read','trace.read'], scopes:[{scope:{organizationId}, accessMode:'read_only'}]});
     if (path === '/api/v1/scope-tree') return reply({organizations:[{id:organizationId, name:'组织', status:'Active'}], projects, environments});
     if (path === '/api/v1/applications/' + app) return reply({
       application:{id:app, organizationId, projectId:null, code:'SHARED', name:'组织共享应用', status:'Active', revision:1},
@@ -43,7 +43,7 @@ async function metricsPage(t, projectId, environmentId) {
       page:{items:[], total:0, page:1, pageSize:50}
     });
     if (path === '/api/v1/observability/metrics') return reply(envelope({kpis:[], trends:{}, groups:[]}));
-    if (path === '/api/v1/observability/logs') return reply(envelope({items:[], nextCursor:null, truncated:false}));
+    if (path === '/api/v1/observability/logs' || path === '/api/v1/observability/traces') return reply(envelope({items:[], nextCursor:null, truncated:false}));
     return reply({items:[], total:0, page:1, pageSize:50});
   });
   return page;
@@ -161,3 +161,91 @@ test('project-wide node health maps equal node names to their own environment an
   assert.match(notice, /node-0.*alpha qa/);
   assert.doesNotMatch(notice, /alpha dev/);
 });
+
+test('application metrics opens logs at the exact displayed 24-hour window after changing environments', async t => {
+  const page = await openMetrics(t,'alpha','alpha-dev');
+  const [metrics] = await Promise.all([
+    page.waitForRequest(r=>new URL(r.url()).pathname.endsWith('/observability/metrics') &&
+      new URL(r.url()).searchParams.get('environmentId')==='alpha-qa'),
+    page.getByLabel('应用指标环境').selectOption('alpha-qa')
+  ]);
+  const [logs] = await Promise.all([
+    page.waitForRequest(r=>new URL(r.url()).pathname.endsWith('/observability/logs')),
+    page.getByText('查看应用访问日志',{exact:false}).click()
+  ]);
+  const m=new URL(metrics.url()).searchParams, l=new URL(logs.url()).searchParams;
+  assert.equal(Date.parse(m.get('end'))-Date.parse(m.get('start')),86400000);
+  for(const field of ['environmentId','projectId','applicationId','start','end'])assert.equal(l.get(field),m.get(field),field);
+});
+
+async function investigation(t, kind, extra='') {
+  const page=await metricsPage(t,'alpha','alpha-dev'), requests=[];
+  const path='/observability/'+kind, endpoint='/api/v1'+path;
+  const isList=req=>new URL(req.url()).pathname===endpoint;
+  page.on('request',req=>{if(isList(req))requests.push(new URL(req.url()).searchParams);});
+  await page.goto('http://127.0.0.1'+path+'?range=24h&end='+fixedRange.end+extra);
+  const submit=page.locator('form .investigation-filter-actions button').first();
+  const reset=page.getByRole('button',{name:'重置筛选'});
+  await submit.waitFor();
+  await page.waitForLoadState('networkidle');
+  const query = async (button=submit) => {
+    const [req]=await Promise.all([page.waitForRequest(isList),button.click()]);
+    return new URL(req.url()).searchParams;
+  };
+  return {page,requests,submit,reset,query};
+}
+
+for (const [kind,label,param] of [
+  ['logs','筛选应用','applicationId'],['logs','筛选后端目标','destinationId'],
+  ['logs','筛选策略','policyId'],['traces','筛选策略','policyId']
+]) test(kind+' rejects a malformed '+param+' before querying', async t=>{
+  const {page,requests,submit,query}=await investigation(t,kind);
+  const field=page.getByLabel(label,{exact:true});
+  await field.fill('123456789012345678901234567890123456');
+  await submit.click();
+  assert.equal(await field.evaluate(el=>el.validity.patternMismatch),true);
+  if(kind==='logs')assert.ok(await page.getByText('导出当前查询').isDisabled());
+  assert.equal(requests.length,1);
+  await field.fill(app);
+  const corrected=await query();
+  assert.equal(corrected.get(param),app);
+  assert.equal(requests.length,2);
+});
+
+for(const kind of ['logs','traces']){
+  test(kind+' refuses a bad policy in a bookmark before any list request and allows correction',async t=>{
+    const {page,requests,query}=await investigation(t,kind,'&policy=not-an-id');
+    assert.equal(requests.length,0);
+    if(kind==='logs')assert.ok(await page.getByText('导出当前查询').isDisabled());
+    const field=page.getByLabel('筛选策略');
+    assert.equal(await field.inputValue(),'not-an-id');
+    await field.fill(app);
+    assert.equal((await query()).get('policyId'),app);
+    assert.equal(requests.length,1);
+  });
+
+  test(kind+' resets an unapplied API draft even when the applied query is unchanged', async t=>{
+    const {page,query,reset}=await investigation(t,kind);
+    const field=page.getByLabel('筛选 API',{exact:true});
+    await field.fill(ordersApi);
+    if(kind==='logs')await page.getByLabel('精确 IP').fill('192.0.2.7');
+    await query(reset);
+    assert.equal(await field.inputValue(),'');
+    if(kind==='logs')assert.equal(await page.getByLabel('精确 IP').inputValue(),'');
+    const next=await query();
+    assert.equal(next.has('apiId'),false);
+    assert.equal(next.has('ip'),false);
+    assert.equal(next.get('end'),fixedRange.end);
+  });
+
+  test(kind+' resets applied filters and cursor while preserving time and scope',async t=>{
+    const {page,query,reset}=await investigation(t,kind,'&api='+ordersApi+'&cursor=after&page=2&all=true');
+    const next=await query(reset);
+    assert.equal(next.has('cursor'),false);
+    assert.equal(next.has('apiId'),false);
+    assert.equal(next.get('end'),fixedRange.end);
+    assert.equal(next.get('allAccessibleEnvironments'),'true');
+    assert.equal(await page.getByLabel('筛选 API',{exact:true}).inputValue(),'');
+    assert.equal(new URL(page.url()).searchParams.get('page'),'1');
+  });
+}
