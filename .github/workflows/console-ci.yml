@@ -57,6 +57,7 @@ jobs:
           tests/contracts/runner.test.mjs
           tests/contracts/legacy-entry.test.mjs
           tests/network-policies/protection-window.test.mjs
+          tests/observability/tempo-search.test.mjs
           tests/runtime/restore-storage-budget.test.mjs
           tests/runtime/restore-acceptance-entrypoints.test.mjs
           tests/runtime/restore-quota-provider.test.mjs

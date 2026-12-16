@@ -4,6 +4,12 @@ import {pathToFileURL} from 'node:url';
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const nano=ms=>(BigInt(ms)*1_000_000n).toString();
 const attr=(key,value)=>({key,value:{stringValue:value}});
+export function matchesTempoTraceId(actual,expected){
+ // Search results may omit leading zeroes. Never compare just a suffix.
+ return typeof actual==='string'&&/^[0-9a-f]{1,32}$/i.test(actual)&&
+  typeof expected==='string'&&/^[0-9a-f]{32}$/i.test(expected)&&!/^0+$/.test(expected)&&
+  actual.padStart(32,'0').toLowerCase()===expected.toLowerCase();
+}
 export function validateTraceContract(proof){
  for(const key of ["serverFound","clientFound","resourceScopeFound","parentFound","safeAttributes","searchFound"])if(proof[key]!==true)throw new Error("Actual trace server/client, parent, trusted resource scope, safe attributes and search are required");
 }
@@ -114,7 +120,7 @@ async function smoke(file,project,collector,health,prometheus,loki,tempo){
     if(process.env.WEBAPI_OBS_TRACE_PAYLOAD_FILE)writeFileSync(process.env.WEBAPI_OBS_TRACE_PAYLOAD_FILE,JSON.stringify({traceId,environmentId,apiId,destinationId,payload:j}));
     return true;
   },'Trace ingestion');
-  traceContract.searchFound=await poll(async()=>{const q=`{ resource.webapi.environment.id = "${environmentId}" && span.webapi.api.id = "${apiId}" } with (most_recent=true)`;const j=await(await response(`${tempo}/api/search?${new URLSearchParams({q,start:String(Math.floor((now-60000)/1000)),end:String(Math.ceil(Date.now()/1000)),limit:'201'})}`)).json();return (j.traces??[]).some(x=>x.traceID===traceId);},'Resource-filtered TraceQL search');
+  traceContract.searchFound=await poll(async()=>{const q=`{ resource.webapi.environment.id = "${environmentId}" && span.webapi.api.id = "${apiId}" } with (most_recent=true)`;const j=await(await response(`${tempo}/api/search?${new URLSearchParams({q,start:String(Math.floor((now-60000)/1000)),end:String(Math.ceil(Date.now()/1000)),limit:'201'})}`)).json();return (j.traces??[]).some(x=>matchesTempoTraceId(x.traceID,traceId));},'Resource-filtered TraceQL search');
   validateTraceContract(traceContract);
   const proof={requestCounter,logMarkerFound,traceFound};validateProof(proof);
   writeFileSync(file,JSON.stringify({project,startedAt,completedAt:new Date().toISOString(),endpoints,environmentId,traceId,marker,proof,metricContract,logContract:logMetadata,traceContract,cleanup:null,kind:'synthetic-otlp-protocol-only',verifiedVolumeCapacityBytes:{loki:1073741824,tempo:1073741824}},null,2));
