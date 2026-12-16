@@ -1,10 +1,23 @@
 const ranges=['1h','6h','24h','7d'],groups=['None','Api','Application','Destination','Status'];
 const metricSorts=['request_count','request_rps','latency_p50_ms','latency_p95_ms','latency_p99_ms','error_4xx_ratio','error_5xx_ratio','success_ratio','circuit_rejected_count','rate_limit_store_unavailable_count'],trendMetrics=['request_rps','latency_p50_ms','latency_p95_ms','latency_p99_ms','error_4xx_ratio','error_5xx_ratio','success_ratio','circuit_rejected_count','rate_limit_store_unavailable_count'];
-const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const observationIdPattern='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
+const uuid=new RegExp('^'+observationIdPattern+'$');
+const idFields=['api','app','destination','policy'];
+export function hasInvalidObservationId(query){
+ return idFields.some(key=>query[key]!=null && !uuid.test(query[key]));
+}
+// Keep malformed bookmarks editable. Never issue a broader investigation by dropping an ID.
+export function investigationSearch(search,kind){
+ const result=parseObservationSearch(search),params=new URLSearchParams(search);
+ for(const key of kind==='logs'?idFields:['api','policy']){
+   if(params.has(key))result[key]=params.get(key);
+ }
+ return result;
+}
 export function parseObservationSearch(search){
  const p=new URLSearchParams(search);const state={range:ranges.includes(p.get('range'))?p.get('range'):'1h',group:groups.includes(p.get('group'))?p.get('group'):'Api',page:Math.max(1,Math.min(1000000,Number(p.get('page'))||1))};
  if(p.has('sort'))state.sort=metricSorts.includes(p.get('sort'))?p.get('sort'):'request_count';if(p.has('trend'))state.trend=trendMetrics.includes(p.get('trend'))?p.get('trend'):'latency_p95_ms';
- for(const key of ['api','app','destination','policy'])if(uuid.test(p.get(key)||''))state[key]=p.get(key);
+ for(const key of idFields)if(uuid.test(p.get(key)||''))state[key]=p.get(key);
  if(/^(?:[1-5]xx|[1-5][0-9]{2}|ClientAborted)$/.test(p.get('status')||''))state.status=p.get('status');
  if(p.get('duration')&&Number.isFinite(Number(p.get('duration')))&&Number(p.get('duration'))>=0)state.duration=Number(p.get('duration'));
  if(p.get('maxDuration')&&Number.isFinite(Number(p.get('maxDuration')))&&Number(p.get('maxDuration'))>=0)state.maxDuration=Number(p.get('maxDuration'));

@@ -6,6 +6,16 @@ const types = ['EntryConnectivity','AuthenticationAuthorization','CriticalBusine
 const faults = ['partialAck','timeout','workerRestart','queuedRevocation','queuedAuthority','policyRevision','sharedApplication','verificationFailure','approvedRollback'];
 
 export function validatePromotionProof(p, files = {}) {
+  return assess(p, files, false);
+}
+
+// A retained fixture still needs an independent visual review and a cleanup receipt.
+// This check is only for assembling a review plan, never for granting acceptance.
+export function checkPromotionExecution(p, files) {
+  return assess(p, files, true).passed;
+}
+
+function assess(p, files, pending) {
   const errors = [];
   const require = (ok, reason) => { if (!ok) errors.push(reason); };
   const digest = name => files[name] === undefined ? null : createHash('sha256').update(files[name]).digest('hex');
@@ -20,7 +30,7 @@ export function validatePromotionProof(p, files = {}) {
   scan(p);
   require([1,2].includes(p?.schemaVersion) && p.classification === 'actual-isolated-cross-environment-promotion', 'Unknown proof format');
   require(/^[a-f0-9]{40}$/.test(p?.sourceRevision) && p?.build?.sourceRevision === p.sourceRevision, 'Source revision mismatch');
-  require(p?.sourceVerified === true && p?.isolatedAcceptance === true && p?.productionAcceptance === false, 'Acceptance classification missing');
+  require(p?.sourceVerified === true && p?.isolatedAcceptance === !pending && p?.productionAcceptance === false, 'Acceptance classification missing');
   require(/^sha256:[a-f0-9]{64}$/.test(p?.build?.imageId) && p.build.imageId === p.build.observedImageId, 'Observed image mismatch');
   const binaries = Object.entries(p?.build?.applications ?? {});
   require(binaries.length >= 2, 'Missing application binary observations');
@@ -56,9 +66,10 @@ export function validatePromotionProof(p, files = {}) {
   const needsEvidence=b?.sourceEvidenceSupported===true;
   const cloneRetentionVerified=p?.schemaVersion===2&&typeof b?.sourceEvidenceSupported==='boolean'&&
     (p.cleanup?.retainedForEvidence===true)===needsEvidence&&p.cleanup?.ownerId===b.sourceOwnerId&&validCloneCleanup(b,{requiresEvidence:needsEvidence});
-  if(p?.schemaVersion===2)require(cloneRetentionVerified, 'Restored clone retention is unverified');
+  if(!pending&&p?.schemaVersion===2)require(cloneRetentionVerified, 'Restored clone retention is unverified');
   const screenshots = p?.screenshots ?? [];
-  for (const width of [1440,1280]) require(screenshots.some(s=>s.width===width && s.visuallyInspected===true && hash.test(s.sha256) && digest(s.path)===s.sha256), 'Inspected screenshot missing: '+width);
+  for (const width of [1440,1280]) require(screenshots.some(s=>s.width===width && (pending||s.visuallyInspected===true) && hash.test(s.sha256) && digest(s.path)===s.sha256), 'Inspected screenshot missing: '+width);
+  if (pending) return {passed:errors.length===0};
   const retained=validRetainedEvidence(p?.cleanup,p?.projectName)&&Number.isSafeInteger(p.cleanup.secretFilesRemaining)&&p.cleanup.secretFilesRemaining>=0;
   require(retained||['containersRemaining','volumesRemaining','secretFilesRemaining'].every(k=>p?.cleanup?.[k]===0), 'Owned cleanup incomplete');
   return {passed:errors.length===0,errors,cloneRetentionVerified};

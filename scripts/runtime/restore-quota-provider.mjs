@@ -213,5 +213,6 @@ export async function configureRestoreStorage({restoreBudget,quotaSocket,dockerS
   return {schemaVersion:1,kind:'enforced-hard-quota',phase,...scope,...proof};
  }
 
- return Object.freeze({restoreBudget:budget,storageVerifier,withDocker:action=>withLocalDockerEndpoint(endpoint,action)});
+ // The read-only probe also identifies the original daemon and backing quota for retained fixtures.
+ return Object.freeze({quotaId:initial.quotaId,restoreBudget:budget,storageVerifier,withDocker:action=>withLocalDockerEndpoint(endpoint,action)});
 }

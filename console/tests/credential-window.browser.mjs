@@ -25,7 +25,7 @@ function credential(n, validFrom, expiresAt, status = 'Active') {
     revision:1, activation:'WorkingConfiguration'};
 }
 
-async function openCredentials(t, credentials, {list = false, usageStatus = 200, readOnly = false, timezoneId, environments = [], usagePage, advanceClock = false} = {}) {
+async function openCredentials(t, credentials, {list = false, usageStatus = 200, readOnly = false, timezoneId, environments = [], usagePage, advanceClock = false, rotation = false} = {}) {
   const page = await browser.newPage({timezoneId});
   t.after(() => page.close());
   page.setDefaultTimeout(5000);
@@ -41,7 +41,7 @@ async function openCredentials(t, credentials, {list = false, usageStatus = 200,
     if (path.startsWith('/assets/')) return route.fulfill({path:join(dist,path.slice(1))});
     if (path === '/applications' || path === detailPath) return route.fulfill({path:join(dist,'index.html')});
     if (path === '/api/v1/auth/me') return reply({id:id(4), username:'fixture-user', displayName:'测试用户',
-      authSource:'local', ...organizationPermissions(org,readOnly ? ['app.read'] : ['app.read','credential.manage']),
+      authSource:'local', ...organizationPermissions(org,readOnly ? ['app.read'] : ['app.read','credential.manage',...(rotation ? ['release.read','release.create'] : [])]),
       scopes:[{scope:{organizationId:org,projectId:project}, accessMode:readOnly ? 'read_only' : 'read_write'}]});
     if (path === '/api/v1/scope-tree') return reply({organizations:[{id:org,name:'测试组织',status:'Active'}],
       projects:[{id:project,organizationId:org,name:'测试项目',status:'Active'}], environments});
@@ -54,6 +54,9 @@ async function openCredentials(t, credentials, {list = false, usageStatus = 200,
         page:{items:credentials.map(row => ({credentialId:row.id,accessKeyLast4:row.accessKey.slice(-4),
           count:null,lastObservedAt:null,visibleLastUsedAt:null,coverage})),total:credentials.length,page:1,pageSize:50}});
     }
+    if (rotation && path.endsWith('/releases')) return reply({items:[], total:0, page:1, pageSize:50});
+    if (rotation && path.endsWith('/credential-rollout')) return reply({detail:'No deployment'},409);
+    if (rotation && path.endsWith('/formal-rotation-eligibility')) return reply({credentialIds:[], governedEnvironmentIds:[]});
     throw new Error('Unexpected fixture request: ' + route.request().method() + ' ' + path);
   });
   await page.goto('http://127.0.0.1' + (list ? '/applications' : detailPath));
@@ -305,4 +308,86 @@ test('an edited minute may start a window ending one tick later but cannot end a
   assert.deepEqual(writes.map(write => write.body),[
     {validFrom:'2026-11-22T04:02:00.000Z',expiresAt:end,status:'Active'}
   ]);
+});
+
+async function rotationFixture(t, options = {}) {
+  const environments = ['QA','PROD'].map((name,i) => ({id:id(301+i),projectId:project,name,status:'Active'}));
+  const old = credential(4001,past,future);
+  const global = credential(4002,past,future);
+  const bound = {...credential(4003,past,future), bindingMode:'EnvironmentBound', environmentId:environments[0].id};
+  const keys = [old,global,bound,credential(4004,'2026-11-15T00:00:00Z',now.toISOString()),
+    credential(4005,future,'2026-11-30T00:00:00Z'),credential(4006,past,future,'Revoked'),
+    credential(4007,past,'2026-11-22T04:00:02Z')];
+  const {page,row,errors} = await openCredentials(t,keys,{environments,rotation:true,...options});
+  t.after(() => assert.deepEqual(errors,[]));
+  await row(old).getByRole('button',{name:'轮换',exact:true}).click();
+  const panel = page.getByRole('region',{name:'凭证轮换向导'});
+  const target = panel.getByLabel('轮换目标环境');
+  await target.selectOption(environments[0].id);
+  return {page,target,old,global,bound,env:environments[1].id,
+    next:panel.getByLabel('轮换新凭证'),publish:panel.getByRole('button',{name:'在所选环境打开发布流程'})};
+}
+
+test('ordinary rotation excludes expired, non-overlapping and revoked replacements', async t => {
+  const {next} = await rotationFixture(t);
+  assert.deepEqual(await next.locator('option').evaluateAll(all => all.map(x => x.value)),
+    ['',id(4002),id(4003),id(4007)]);
+});
+
+test('changing rotation environment drops only incompatible keys and clears URL and release state', async t => {
+  const {page,target,next,publish,env,bound,global} = await rotationFixture(t);
+  await next.selectOption(bound.id);
+  assert.ok(await publish.isEnabled());
+  await target.selectOption(env);
+  assert.equal(await next.inputValue(),'');
+  assert.ok(await publish.isDisabled());
+  assert.equal(await next.locator('option[value="'+bound.id+'"]').count(),0);
+  assert.equal(new URL(page.url()).searchParams.has('rotationNew'),false);
+  await next.selectOption(global.id);
+  await target.selectOption(bound.environmentId);
+  assert.equal(await next.inputValue(),global.id);
+  assert.ok(await publish.isEnabled());
+});
+
+test('a stale rotation bookmark never requests rollout evidence for a different environment', async t => {
+  const {page,next,publish,old,env,bound} = await rotationFixture(t);
+  const proofs=[];
+  page.on('request',req=>{if(new URL(req.url()).pathname.endsWith('/credential-rollout'))proofs.push(req.url());});
+  const q = new URLSearchParams({rotationOld:old.id,rotationNew:bound.id,rotationEnvironment:env,
+    rotationFirst:id(11),rotationSecond:id(12)});
+  await page.goto('http://127.0.0.1'+detailPath+'?'+q);
+  await next.waitFor();
+  await page.waitForLoadState('networkidle');
+  assert.ok(await publish.isDisabled());
+  assert.deepEqual(proofs,[]);
+  assert.deepEqual([...new URL(page.url()).searchParams.keys()].sort(),['rotationEnvironment','rotationOld']);
+});
+
+test('ordinary rotation invalidates a selected replacement at the exact expiration boundary', async t => {
+  const {page,next,publish} = await rotationFixture(t,{advanceClock:true});
+  await next.selectOption(id(4007));
+  await page.clock.fastForward(1999);
+  assert.ok(await publish.isEnabled());
+  await page.clock.fastForward(1);
+  assert.equal(await next.inputValue(),'');
+  assert.ok(await publish.isDisabled());
+});
+
+test('resuming an ordinary rotation retains the historically overlapping key after the old one expired',async t=>{
+  const old=credential(5011,'2026-11-01T00:00:00Z',past,'Revoked');
+  const current=credential(5012,'2026-11-20T00:00:00Z',future);
+  const startsAtEnd=credential(5013,past,future);
+  const env={id:id(201),projectId:project,name:'QA',status:'Active'};
+  const {page}=await openCredentials(t,[old,current,startsAtEnd],{environments:[env],rotation:true});
+  const q=new URLSearchParams({rotationOld:old.id,rotationNew:current.id,rotationEnvironment:env.id,rotationFirst:id(42)});
+  const [proof]=await Promise.all([
+    page.waitForRequest(req=>new URL(req.url()).pathname.endsWith('/credential-rollout')),
+    page.goto('http://127.0.0.1'+detailPath+'?'+q)
+  ]);
+  const params=new URL(proof.url()).searchParams;
+  assert.equal(params.get('newCredentialId'),current.id);
+  assert.equal(params.get('stage'),'Overlap');
+  const next=page.getByLabel('轮换新凭证');
+  assert.equal(await next.inputValue(),current.id);
+  assert.equal(await next.locator('option[value="'+startsAtEnd.id+'"]').count(),0);
 });

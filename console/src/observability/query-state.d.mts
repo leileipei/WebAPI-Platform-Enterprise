@@ -7,3 +7,6 @@ export function createObservationGate():{begin(scope:string,cursor?:string):Obse
 export function metricDisplay(metric:{value:number|null;unit:string;state?:string}):string;
 export function chartSegments(points:{time:string;value:number|null}[]):{time:string;value:number}[][];
 export function resetObservationScopeSearch(search:string,kind:string):string;
+export const observationIdPattern:string;
+export function hasInvalidObservationId(query:ObservationSearch):boolean;
+export function investigationSearch(search:string,kind:'logs'|'traces'):ObservationSearch;

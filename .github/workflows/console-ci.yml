@@ -58,6 +58,10 @@ jobs:
           tests/contracts/legacy-entry.test.mjs
           tests/network-policies/protection-window.test.mjs
           tests/observability/tempo-search.test.mjs
+          tests/delivery/promotion-evidence.test.mjs
+          tests/delivery/pipeline-evidence.test.mjs
+          tests/delivery/reviewed-cleanup.test.mjs
+          tests/delivery/reviewed-cleanup-execution.test.mjs
           tests/runtime/restore-storage-budget.test.mjs
           tests/runtime/restore-acceptance-entrypoints.test.mjs
           tests/runtime/restore-quota-provider.test.mjs
