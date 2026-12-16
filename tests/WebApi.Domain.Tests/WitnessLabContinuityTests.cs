@@ -76,6 +76,55 @@ public sealed class WitnessLabContinuityTests
     }
 
     [Fact]
+    public async Task FreshInstanceCanAppearAfterOneObserverInterval()
+    {
+        var challenge = IssuanceChallenge();
+        var start = TimeProvider.System.GetTimestamp();
+        var reads = 0;
+        var result = await IngressConvergence.WaitForRegistrationAsync(challenge, () =>
+        {
+            reads++;
+            return TimeProvider.System.GetElapsedTime(start) < TimeSpan.FromMilliseconds(1250) ? null : "observed";
+        }, CancellationToken.None);
+
+        Assert.Equal("observed", result);
+        Assert.InRange(reads, 2, 20);
+    }
+
+    [Fact]
+    public async Task OnlyValidIssuanceChallengesCanWaitForRegistration()
+    {
+        var q = IssuanceChallenge();
+        foreach (var invalid in new[]
+        {
+            q with { Purpose = "gateway-admission" }, q with { Purpose = "other" },
+            q with { EnvironmentId = Guid.Empty }, q with { NodeId = Guid.Empty },
+            q with { InstanceId = Guid.Empty }, q with { SecurityGeneration = Guid.Empty },
+            q with { Epoch = -1 }, q with { HeadHash = "invalid" }, q with { Nonce = "invalid" }
+        })
+            Assert.Null(await IngressConvergence.WaitForRegistrationAsync<string>(invalid,
+                () => throw new InvalidOperationException(), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task RegistrationPreviewStopsOnKnownInstanceFailureOrCancellation()
+    {
+        var q = IssuanceChallenge();
+        var reads = 0;
+        Assert.Equal("known", await IngressConvergence.WaitForRegistrationAsync(q,
+            () => { reads++; return "known"; }, CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidDataException>(() => IngressConvergence.WaitForRegistrationAsync<string>(q,
+            () => { reads++; throw new InvalidDataException(); }, CancellationToken.None));
+        using var cancelled = new CancellationTokenSource();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => IngressConvergence.WaitForRegistrationAsync<string>(q,
+            () => { reads++; cancelled.Cancel(); return null; }, cancelled.Token));
+        Assert.Equal(3, reads);
+    }
+
+    private EvidenceChallenge IssuanceChallenge() => new("control-plane-issuance", scope.EnvironmentId,
+        scope.NodeId, scope.InstanceId, scope.SecurityGeneration, scope.Epoch, scope.HeadHash, new string('f', 64));
+
+    [Fact]
     public async Task OnlyExplicitNonReadinessIsRetried()
     {
         var calls = 0;
