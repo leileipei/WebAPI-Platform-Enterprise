@@ -38,7 +38,7 @@
 
 配置 `WEBAPI_NODE` 和 `WEBAPI_PNPM` 为本机已安装运行时；浏览器验收还需 `WEBAPI_NODE_RUNTIME`、`WEBAPI_CHROMIUM_EXECUTABLE`。`scripts/check-promotion.sh domain|integration|gateway|console` 执行各回归。默认 Docker 网络池已满时，先核对空闲网段，再明确指定工具允许的私有 `WEBAPI_CONTRACT_TEST_SUBNET=10.251.x.0/24`（x 为 0–255 的整数），工具保留原默认且由 Docker 拒绝重叠，不清理他人的网络。
 
-`scripts/check-promotion.sh e2e|faults|browser <完整固定SHA> <恢复参数>` 三个模式运行同一个双环境场景，覆盖浏览器、故障与受控报告冷备恢复。四项预算、独立验证服务 socket 和专用 Docker socket 均须显式提供。场景结束会保留源夹具及恢复副本供复核，业务执行通过单独记为 `executionPassed`。固定源码构建与摘要、人工逐张 1440/1280 截图检查仍是资格要求。审查前 `isolatedAcceptance=false`，阶段为 `awaiting-retained-fixture-review`。`verify <证据目录>` 独立读取已有材料，核对摘要、节点、请求、身份、恢复及资源保留记录。历史已封存的结果保留原版本身份。[命令与硬配额接入条件](restore-quota-verifier.md)
+`scripts/check-promotion.sh e2e|faults|browser <完整固定SHA> <恢复参数>` 三个模式运行同一个双环境场景，覆盖浏览器、故障与受控报告冷备恢复。四项预算、独立验证服务 socket 和专用 Docker socket 均须显式提供。场景结束会保留源夹具及恢复副本供复核，业务执行通过单独记为 `executionPassed`。固定源码构建与摘要、人工逐张 1440/1280 截图检查仍是资格要求。审查前 `isolatedAcceptance=false`，阶段为 `awaiting-retained-fixture-review`。`verify <证据目录>` 独立读取已有材料，核对摘要、节点、请求、身份、恢复及资源保留记录。历史已封存的结果保留原版本身份。[命令与硬配额接入条件](restore-quota-verifier.md)。业务执行成功后按[保留夹具受控清理](reviewed-cleanup.md)复核，审批和清理回执另存，不改写原始验收结果。
 
 隔离项目使用合成业务、验收账号和人工证据登记；本机 TLS 使用单独证书和代理。这能验证软件行为，不能替代企业 DNS/TLS/LB、企业上游、生产容量或 HA 验收。`sourceVerified`、`isolatedAcceptance`、`localInstalled`、`productionAcceptance` 分别记录，原4192实际升级并复验后才标本机已安装。
 
