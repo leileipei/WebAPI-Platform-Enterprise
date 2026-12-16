@@ -113,6 +113,45 @@ public sealed class TraceProtocolHandler:HttpMessageHandler
 }
 public sealed class TraceProjectionBoundaryTests
 {
+    private sealed class TraceSearchClientFactory(HttpClient client) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => client;
+    }
+
+    [Theory]
+    [InlineData("1234567890abcdef1234567890abcdef")]
+    [InlineData("0123456789abcdef1234567890abcdef")]
+    [InlineData("00000000000000001234567890abcdef")]
+    [InlineData("00000000000000000000000000000001")]
+    public async Task SearchRestoresLeadingZeroesOnlyForTempoResults(string canonical)
+    {
+        using var handler = new TraceProtocolHandler { TraceId = canonical.TrimStart('0') };
+        using var client = new HttpClient(handler);
+        var endpoint = new Uri("http://tempo.invalid");
+        var settings = new ObservationSourceSettings(true, endpoint, endpoint, endpoint, null, null, 0.1);
+        var source = new TempoTraceSource(new ObservationSourceClient(new TraceSearchClientFactory(client), settings), settings);
+        var scope = new TrustedObservationScope(Guid.NewGuid(), Guid.NewGuid(), [Guid.NewGuid()], [],
+            new Dictionary<Guid, string>(), new Dictionary<Guid, ObservationApplication>(),
+            new Dictionary<Guid, ObservationDestination>());
+        var range = new TimeRange(handler.Start, handler.End);
+        var result = await source.SearchAsync(scope, range, new TraceFilter(), CancellationToken.None);
+        Assert.False(result.Truncated);
+        Assert.Equal(canonical, Assert.Single(result.TraceIds));
+        if (canonical.StartsWith('0'))
+            Assert.Throws<WebApi.Contracts.Common.ApiException>(() => TempoTraceSource.TraceId(handler.TraceId));
+
+        handler.TraceId = Convert.ToBase64String(Convert.FromHexString(canonical));
+        var encoded = await source.SearchAsync(scope, range, new TraceFilter(), CancellationToken.None);
+        Assert.Equal(canonical, Assert.Single(encoded.TraceIds));
+        foreach (var malformed in new[] { "0", "00", new string('0', 32), "abc-", "g", new string('a', 33) })
+        {
+            handler.TraceId = malformed;
+            var rejected = await source.SearchAsync(scope, range, new TraceFilter(), CancellationToken.None);
+            Assert.Empty(rejected.TraceIds);
+            Assert.True(rejected.Truncated);
+        }
+    }
+
     [Fact]
     public void PublishedAndRolledBackSpansKeepTheConfigVersionAndTheirOwnDeploymentSequence()
     {

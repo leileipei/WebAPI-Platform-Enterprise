@@ -8,6 +8,14 @@ public sealed class TempoTraceSource(ObservationSourceClient client,ObservationS
     public static string TraceId(string value){var id=Identifier(value,16,false);return id??throw new ApiException(422,"invalid_trace_id","TraceId须为32位非全零十六进制W3C标识。");}
     internal static string? Identifier(string? value,int bytes,bool allowBase64=true)
     {if(value is null)return null;if(value.Length==bytes*2&&value.All(Uri.IsHexDigit)&&value.Any(c=>c!='0'))return value.ToLowerInvariant();if(!allowBase64)return null;try{var data=Convert.FromBase64String(value);return data.Length==bytes&&data.Any(x=>x!=0)?Convert.ToHexStringLower(data):null;}catch(FormatException){return null;}}
+    // Tempo strips leading zeroes in search hits. Public filters and span payloads
+    // still use their respective fixed-width and binary identifier contracts.
+    private static string? SearchTraceId(string? value)
+    {
+        if (value is { Length: > 0 and < 32 } && value.All(Uri.IsHexDigit))
+            value = value.PadLeft(32, '0');
+        return Identifier(value, 16);
+    }
     public async Task<TraceCandidateBatch> SearchAsync(TrustedObservationScope scope,TimeRange range,TraceFilter filter,CancellationToken ct)
     {
         if(filter.TraceId is not null)return new([TraceId(filter.TraceId)],false);
@@ -20,7 +28,7 @@ public sealed class TempoTraceSource(ObservationSourceClient client,ObservationS
         var parameters=Range(range);parameters["q"]=query;parameters["limit"]=(MaximumCandidates+1).ToString(CultureInfo.InvariantCulture);
         using var doc=await client.GetAsync(settings.TempoUrl,"api/search",parameters,ct);
         try{var rows=doc.RootElement.GetProperty("traces");if(rows.ValueKind!=JsonValueKind.Array||rows.GetArrayLength()>10000)throw ObservationSourceSettings.Unavailable("traces");var ids=new List<string>();var rejected=false;
-            foreach(var row in rows.EnumerateArray()){var id=Identifier(row.GetProperty("traceID").GetString(),16);if(id is null){rejected=true;continue;}if(!ids.Contains(id))ids.Add(id);}
+            foreach(var row in rows.EnumerateArray()){var id=SearchTraceId(row.GetProperty("traceID").GetString());if(id is null){rejected=true;continue;}if(!ids.Contains(id))ids.Add(id);}
             return new(ids.Take(MaximumCandidates).ToArray(),rejected||rows.GetArrayLength()>MaximumCandidates);
         }catch(Exception e)when(e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException){throw ObservationSourceSettings.Unavailable("traces");}
     }
