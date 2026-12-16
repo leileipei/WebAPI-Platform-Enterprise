@@ -8,7 +8,19 @@
  app.Use(audit.InvokeAsync);
  app.Use(async (context, next) =>
  {
-@@ -126,7 +127,8 @@
+@@ -79,5 +80,4 @@
+ {
+     var request=await ReadAsync<EvidenceChallenge>(context, IndependentEvidenceSession.MaxWireBytes);
+-    await witness.WaitForObservationAsync(request,"time",context.RequestAborted);
+     return Wire(witness.Time(request));
+ });
+@@ -85,5 +85,4 @@
+ {
+     var request=await ReadAsync<EvidenceChallenge>(context, IndependentEvidenceSession.MaxWireBytes);
+-    await witness.WaitForObservationAsync(request,"history",context.RequestAborted);
+     return Wire(witness.History(request));
+ });
+@@ -126,7 +125,8 @@
          "observe" when client is "control" or "worker" =>
              Wire(witness.ObserveProofs(LabWire.Read<GovernanceEvidenceExchangeRequest<FormalRotationProofObservation>>(bytes, canonical: true))),
          "submit" when client is "gatewayA" or "gatewayB" =>
@@ -53,7 +65,51 @@
                  context.Request.Method, context.Request.Path.Value!, context.Response.StatusCode, complete,
 --- a/WitnessService.cs
 +++ b/WitnessService.cs
-@@ -149,23 +149,17 @@
+@@ -17,43 +17,4 @@
+
+     private sealed record IngressObservation(CredentialRunningIngressScope Scope, DateTimeOffset ObservedAt, DateTimeOffset ValidUntil);
+-
+-    // Isolated comparison only. This read barrier cannot enroll an instance from
+-    // a challenge. The original Time/History calls revalidate the full scope
+-    // under the same lock after the barrier, including after a timeout.
+-    internal async Task WaitForObservationAsync(EvidenceChallenge q, string endpoint, CancellationToken ct)
+-    {
+-        if(q.Purpose!="control-plane-issuance" || q.EnvironmentId==Guid.Empty || q.NodeId==Guid.Empty ||
+-           q.InstanceId==Guid.Empty || q.SecurityGeneration==Guid.Empty ||
+-           !SecuritySignedEncoding.HexHash(q.HeadHash)|| !SecuritySignedEncoding.HexHash(q.Nonce))return;
+-        long tick=System.Diagnostics.Stopwatch.GetTimestamp();
+-        var started=DateTimeOffset.UtcNow;var waited=false;
+-        int reads=0;
+-        for(;;)
+-        {
+-            ct.ThrowIfCancellationRequested();
+-            lock(gate)
+-            {
+-                var current=registry.Current(Now());var state=store.State;
+-                var checkpoint=state.Checkpoint;
+-                if(current.EnvironmentId!=q.EnvironmentId || state.Pending!=null ||
+-                   checkpoint.SecurityGeneration!=q.SecurityGeneration || checkpoint.Epoch!=q.Epoch ||
+-                   checkpoint.HeadHash!=q.HeadHash || !current.Gateways.Any(g=>g.NodeId==q.NodeId))return;
+-                reads++;
+-                bool active=current.Gateways.Any(g=>g.NodeId==q.NodeId && g.InstanceId==q.InstanceId);
+-                bool retired=!active && state.SeenGateways.Any(g=>g.InstanceId==q.InstanceId);
+-                var elapsed=System.Diagnostics.Stopwatch.GetElapsedTime(tick);
+-                if(active&&!waited)return;
+-                if(active||retired||elapsed.TotalMilliseconds>=575 || reads>=30)
+-                {
+-                    var row=new{started,at=DateTimeOffset.UtcNow,endpoint,q.NodeId,q.InstanceId,active,retired,reads,elapsedMs=elapsed.TotalMilliseconds};
+-                    File.AppendAllText("/authority-state/registration-observation.jsonl",
+-                        System.Text.Json.JsonSerializer.Serialize(row,new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))+"\n");
+-                    return;
+-                }
+-            }
+-            waited=true;
+-            await Task.Delay(20,ct);
+-        }
+-    }
+
+     internal SignedTimeEvidence Time(EvidenceChallenge request)
+@@ -149,23 +110,17 @@
          {
              var now = Now();
              var current = registry.Current(now);
@@ -81,7 +137,7 @@
              var runningHash = GovernanceDeploymentEvidenceProtocol.ScopeHash(GovernanceDeploymentEvidenceProtocol.RunningIngress, candidate);
              var runningProofHash = LabWire.Hash("webapi.lab-witness.probed-ingress.v1", new
              {
-@@ -189,6 +183,14 @@
+@@ -189,6 +144,14 @@
              var allClaims = archives.Select(archive => archive with { ValidUntil = Earlier(archive.ValidUntil, validUntil) }).Prepend(claim).ToArray();
              var payload = new GovernanceDeploymentEvidencePayload(requestHash, signer.Pin.SourceId, signer.Pin.KeyId, now,
                  validUntil, allClaims, [horizon]);

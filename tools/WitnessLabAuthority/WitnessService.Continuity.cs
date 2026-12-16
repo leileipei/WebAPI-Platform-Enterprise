@@ -55,6 +55,10 @@ internal sealed partial class WitnessService
     internal async Task BeforeAuditAsync(HttpContext context, RequestDelegate next)
     {
         var token = context.RequestAborted;
+        var path = context.Request.Path;
+        if (HttpMethods.IsPost(context.Request.Method) && (path == "/time" || path == "/history"))
+            await PreviewRegistrationAsync(context.Request, path == "/time" ? "time" : "history", token);
+
         var deployment = context.Request.Path == "/deploy";
         var rotation = context.Request.Path == "/rotation" &&
             identity.ClientId(await context.Connection.GetClientCertificateAsync(token)) is "gatewayA" or "gatewayB";
