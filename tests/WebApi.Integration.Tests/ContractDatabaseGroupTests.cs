@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Npgsql;
 using WebApi.Integration.Tests.Support;
 using Xunit;
@@ -18,17 +19,60 @@ public sealed class ContractDatabaseGroupTests
             [ContractDatabaseGroup.CredentialImpact] = "postgres-credential",
             [ContractDatabaseGroup.ImportSession] = "postgres-import"
         };
-        var identities = new HashSet<string>(StringComparer.Ordinal);
+        var endpoints = new Dictionary<ContractDatabaseGroup, string>();
         foreach (var (group, host) in groups)
         {
-            var database = new PostgresDatabase(group);
-            var settings = new NpgsqlConnectionStringBuilder(database.AdministrativeConnectionString) { Pooling = false };
+            var settings = AdminSettings(group);
             Assert.Equal(grouped ? host : sharedHost, settings.Host);
-            await using var connection = new NpgsqlConnection(settings.ConnectionString);
-            await connection.OpenAsync();
-            await using var identity = new NpgsqlCommand("SELECT system_identifier::text FROM pg_catalog.pg_control_system()", connection);
-            identities.Add(Assert.IsType<string>(await identity.ExecuteScalarAsync()));
+            foreach (var (other, endpoint) in endpoints)
+            {
+                var isolated = await AreIsolatedAsync(endpoint, settings.ConnectionString);
+                Assert.True(isolated == grouped,
+                    $"PostgreSQL groups {other} and {group} should {(grouped ? "use separate instances" : "share one instance")}.");
+            }
+            endpoints.Add(group, settings.ConnectionString);
         }
-        Assert.Equal(grouped ? groups.Count : 1, identities.Count);
+    }
+
+    [Fact]
+    public async Task DifferentSessionsOnOneInstanceCompeteForTheSameLock()
+    {
+        var settings = AdminSettings(ContractDatabaseGroup.Shared);
+        var first = settings.ConnectionString;
+        settings.ApplicationName = "contract-group-contender";
+        Assert.False(await AreIsolatedAsync(first, settings.ConnectionString));
+    }
+
+    private static NpgsqlConnectionStringBuilder AdminSettings(ContractDatabaseGroup group)
+    {
+        var database = new PostgresDatabase(group);
+        var settings = new NpgsqlConnectionStringBuilder(database.AdministrativeConnectionString) { Pooling = false };
+        // Advisory locks are scoped to a database. Always compare the same database on both sides.
+        Assert.Equal("postgres", settings.Database);
+        return settings;
+    }
+
+    private static async Task<bool> AreIsolatedAsync(string first, string second)
+    {
+        // Independent servers can have identical initdb system identifiers. Probe their live lock managers instead.
+        await using var holder = new NpgsqlConnection(first);
+        await using var contender = new NpgsqlConnection(second);
+        await holder.OpenAsync();
+        await contender.OpenAsync();
+        var key = BitConverter.ToInt64(RandomNumberGenerator.GetBytes(sizeof(long)));
+        await using var transaction = await holder.BeginTransactionAsync();
+        Assert.True(await TryLockAsync(holder, key, transaction));
+        var isolated = await TryLockAsync(contender, key);
+        await transaction.RollbackAsync();
+        // Each contender command runs in its own implicit transaction.
+        Assert.True(await TryLockAsync(contender, key));
+        return isolated;
+    }
+
+    private static async Task<bool> TryLockAsync(NpgsqlConnection connection, long key, NpgsqlTransaction? transaction = null)
+    {
+        await using var command = new NpgsqlCommand("SELECT pg_catalog.pg_try_advisory_xact_lock(@key)", connection, transaction);
+        command.Parameters.AddWithValue("key", key);
+        return Assert.IsType<bool>(await command.ExecuteScalarAsync());
     }
 }
