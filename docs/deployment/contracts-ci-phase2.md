@@ -11,6 +11,19 @@ WEBAPI_CONTRACT_SPLIT_POSTGRES=1 WEBAPI_CONTRACT_INTEGRATION_PART=a-n bash scrip
 WEBAPI_CONTRACT_SPLIT_POSTGRES=1 WEBAPI_CONTRACT_INTEGRATION_PART=other bash scripts/check-contracts.sh integration
 ```
 
+### 单独复核 PostgreSQL 分组隔离
+
+在未设置 `WEBAPI_CONTRACT_INTEGRATION_PART` 的终端分别运行单实例和分组测试。
+
+```bash
+WEBAPI_CONTRACT_SPLIT_POSTGRES=0 bash scripts/check-contracts.sh integration --filter 'FullyQualifiedName~WebApi.Integration.Tests.ContractDatabaseGroupTests.'
+WEBAPI_CONTRACT_SPLIT_POSTGRES=1 bash scripts/check-contracts.sh integration --filter 'FullyQualifiedName~WebApi.Integration.Tests.ContractDatabaseGroupTests.'
+```
+
+四个逻辑组共六对。测试先核对主机名和管理库 `postgres`，再为每对连接生成随机键，尝试获取同一把[事务级咨询锁](https://www.postgresql.org/docs/17/functions-admin.html#FUNCTIONS-ADVISORY-LOCKS)。单实例模式下第二个会话应在第一个事务回滚后才能取锁，分组模式下两个会话应能同时取锁。若结果不符，按失败消息中的两个组名核对服务解析和数据卷映射。
+
+`system_identifier` 在[初始化时生成](https://github.com/postgres/postgres/blob/REL_17_11/src/backend/access/transam/xlog.c#L4675-L4688)，从同一份冷副本启动的独立实例可以保留相同值。分组测试只验证运行中的连接是否隔离，迁移回执的来源判断保持原样。
+
 ## 最初接入记录
 
 日期：2026-11-10。配置阶段输入提交 `536efe17ffa3db4229d152783096cdc58fe79747`，继承首批 `console` 检查。配置阶段遵循用户“先保留本地提交”的选择；后续取得明确授权后已发布并合入 PR #5，修正候选及 main 的实际检查均通过。主干保护未修改。以下本地验证记录保留原阶段范围，后续结果见文末。
