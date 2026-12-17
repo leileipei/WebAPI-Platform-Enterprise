@@ -25,7 +25,7 @@ function credential(n, validFrom, expiresAt, status = 'Active') {
     revision:1, activation:'WorkingConfiguration'};
 }
 
-async function openCredentials(t, credentials, {list = false, usageStatus = 200, readOnly = false, timezoneId, environments = [], usagePage, advanceClock = false, rotation = false} = {}) {
+async function openCredentials(t, credentials, {list = false, usageStatus = 200, readOnly = false, timezoneId, environments = [], usagePage, advanceClock = false, rotation = false, auditPage, auditRead = !!auditPage} = {}) {
   const page = await browser.newPage({timezoneId});
   t.after(() => page.close());
   page.setDefaultTimeout(5000);
@@ -41,12 +41,15 @@ async function openCredentials(t, credentials, {list = false, usageStatus = 200,
     if (path.startsWith('/assets/')) return route.fulfill({path:join(dist,path.slice(1))});
     if (path === '/applications' || path === detailPath) return route.fulfill({path:join(dist,'index.html')});
     if (path === '/api/v1/auth/me') return reply({id:id(4), username:'fixture-user', displayName:'测试用户',
-      authSource:'local', ...organizationPermissions(org,readOnly ? ['app.read'] : ['app.read','credential.manage',...(rotation ? ['release.read','release.create'] : [])]),
+      authSource:'local', ...organizationPermissions(org,['app.read',...(readOnly ? [] : ['credential.manage']),
+        ...(rotation ? ['release.read','release.create'] : []),...((typeof auditRead==='function'?auditRead():auditRead) ? ['audit.read'] : [])]),
       scopes:[{scope:{organizationId:org,projectId:project}, accessMode:readOnly ? 'read_only' : 'read_write'}]});
     if (path === '/api/v1/scope-tree') return reply({organizations:[{id:org,name:'测试组织',status:'Active'}],
       projects:[{id:project,organizationId:org,name:'测试项目',status:'Active'}], environments});
     if (path === '/api/v1/applications') return reply({items:[application],total:1,page:1,pageSize:50});
     if (path === '/api/v1' + detailPath) return reply({application,credentials,permissions:[],runningConfigVersions:{}});
+    if (auditPage && path === '/api/v1' + detailPath + '/audit')
+      return auditPage(new URL(route.request().url()).searchParams,reply);
     if (path === '/api/v1' + detailPath + '/credential-usage') {
       if (usageStatus !== 200) return reply({detail:'统计暂不可用'},usageStatus);
       if (usagePage) return reply(usagePage(new URL(route.request().url()).searchParams));
@@ -69,6 +72,90 @@ async function openCredentials(t, credentials, {list = false, usageStatus = 200,
   const status = key => row(key).getByRole('cell').nth(1);
   return {page,row,status,errors};
 }
+
+function auditEvent(key,userId,revoke=false,app=applicationId) {
+  const snapshot=Status=>JSON.stringify([{Type:'ApplicationCredential',Fields:{Id:key.id,ApplicationId:app,Status}}]);
+  return {action:revoke?'credential.update':'credential.create',userId,beforeJson:revoke?snapshot('Active'):null,
+    afterJson:snapshot(revoke?'Revoked':'Active')};
+}
+
+test('credential actors are resolved across audit pages for all visible keys and stop when complete',async t=>{
+  const old=credential(31,past,future,'Revoked'),current=credential(32,past,future);
+  const requests=[];
+  const {row,errors}=await openCredentials(t,[old,current],{readOnly:true,auditPage(params,reply){
+    const page=Number(params.get('page'));
+    requests.push([page,Number(params.get('pageSize'))]);
+    const items=Array.from({length:100},()=>({action:'app.update'}));
+    if(page===1){
+      items[0]=auditEvent(old,'revoker1',true);
+      items[1]=auditEvent(old,'outsider',false,id(999));
+      items[2]=auditEvent(current,'creator2');
+    }
+    if(page===2)items[0]=auditEvent(old,'creator1');
+    return reply({page,pageSize:100,total:300,items});
+  }});
+  await row(old).getByText('创建：creator1',{exact:true}).waitFor();
+  assert.match(await row(old).innerText(),/撤销：revoker1/);
+  assert.match(await row(current).innerText(),/创建：creator2/);
+  assert.deepEqual(requests,[[1,100],[2,100]]);
+  assert.deepEqual(errors,[]);
+});
+
+test('credential actors distinguish unavailable audit from a genuinely absent event',async t=>{
+  const key=credential(34,past,future);
+  let failing=true;
+  const {row,page}=await openCredentials(t,[key],{auditPage(params,reply){
+    const index=Number(params.get('page'));
+    if(index===2&&failing)return reply({detail:'audit unavailable'},503);
+    return reply({page:index,total:101,pageSize:100,items:Array(index===1?100:1).fill({action:'app.update'})});
+  }});
+  await row(key).getByText('创建：审计读取失败',{exact:true}).waitFor();
+  failing=false;
+  await page.locator('.filter-bar').getByRole('button',{name:'刷新',exact:true}).click();
+  await row(key).getByText('创建：未找到可见记录',{exact:true}).waitFor();
+});
+
+test('credential actors do not fetch audit without audit permission',async t=>{
+  const key=credential(35,past,future);
+  let calls=0;
+  const {row}=await openCredentials(t,[key],{auditRead:false,auditPage(params,reply){
+    calls++;
+    return reply({items:[auditEvent(key,'outsider')],total:1,page:1,pageSize:100});
+  }});
+  assert.match(await row(key).innerText(),/无审计读取权限/);
+  assert.equal(calls,0);
+});
+
+test('credential actors discard a pending audit page when read access is removed',{timeout:15000},async t=>{
+  const key=credential(36,past,future,'Revoked');
+  const calls=[];
+  let granted=true,started,release,finished;
+  const pending=new Promise(resolve=>{started=resolve;});
+  const held=new Promise(resolve=>{release=resolve;});
+  const done=new Promise(resolve=>{finished=resolve;});
+  const {row,page,errors}=await openCredentials(t,[key],{auditRead:()=>granted,async auditPage(params,reply){
+    const page=Number(params.get('page'));
+    calls.push(page);
+    if(page===1)return reply({page,total:101,pageSize:100,
+      items:[auditEvent(key,'revoker1',true),...Array(99).fill({action:'app.update'})]});
+    started();
+    await held;
+    try{await reply({page,total:101,pageSize:100,items:[auditEvent(key,'creator1')]});}
+    finally{finished();}
+  }});
+  try {
+    await pending;
+    granted=false;
+    await page.evaluate(()=>window.dispatchEvent(new Event('permission-refresh')));
+    await row(key).getByText('创建：无审计读取权限',{exact:true}).waitFor();
+  } finally {release();}
+  await done;
+  await page.locator('.filter-bar').getByRole('button',{name:'刷新',exact:true}).click();
+  await row(key).getByText('撤销：无审计读取权限',{exact:true}).waitFor();
+  assert.doesNotMatch(await row(key).innerText(),/creator1|revoker1/);
+  assert.deepEqual(calls,[1,2]);
+  assert.deepEqual(errors,[]);
+});
 
 test('ordinary rotation reads the selected pair beyond 100 and refreshes their usage when the key or environment changes', async t => {
   const credentials = Array.from({length:105}, (_, i) => credential(1000+i,past,future));

@@ -1,5 +1,10 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {newRuleState,ruleEditorReducer,validateRule,notificationLabel,ruleTestLabel,parseAlertSearch,serializeAlertSearch,observationFreshLabel} from '../src/observability/alert-state.mjs';
+test('alert deep links only send positive integer pages within the service limit',()=>{
+ for (const invalid of ['2.3','1e2','0','-1','Infinity','1000001','abc'])
+  assert.equal(parseAlertSearch('?page='+invalid).page,1);
+ assert.equal(parseAlertSearch('?page=1000000').page,1000000);
+});
 const definition={organizationId:'org',projectId:'project',environmentId:'env',name:'Latency',metric:'latency_p95_ms',expression:'latency_p95_ms > 800',severity:'Warning',enabled:true,forSeconds:300,windowSeconds:60,targetType:'Environment',targetId:null,notification:{inConsole:true,requestedChannels:[]}};
 test('412 retains input; explicit latest revision adoption retains duration and values',()=>{let state=newRuleState(definition,{revision:1,logicRevision:1});state=ruleEditorReducer(state,{type:'change',patch:{name:'Mine'}});state=ruleEditorReducer(state,{type:'conflict'});assert.equal(state.definition.name,'Mine');assert.equal(state.definition.forSeconds,300);state=ruleEditorReducer(state,{type:'latest',rule:{definition:{...definition,name:'Theirs'},revision:3,logicRevision:2}});assert.equal(state.definition.name,'Mine');assert.equal(state.latestRevision,3);assert.equal(state.latestLogicRevision,2);state=ruleEditorReducer(state,{type:'adoptRevision'});assert.equal(state.revision,3);assert.equal(state.definition.name,'Mine');assert.equal(state.dirty,true);});
 test('readonly Unknown test preserves null and never marks draft saved',()=>{let state=newRuleState(definition);state=ruleEditorReducer(state,{type:'change',patch:{name:'draft'}});state=ruleEditorReducer(state,{type:'tested',result:{evaluationState:'Unknown',condition:null,matches:[]}});assert.equal(state.testResult.condition,null);assert.equal(state.dirty,true);assert.match(ruleTestLabel(state.testResult),/无法判定/);state=ruleEditorReducer(state,{type:'change',patch:{forSeconds:600}});assert.equal(state.testResult,undefined);});

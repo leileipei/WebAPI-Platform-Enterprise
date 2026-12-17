@@ -22,7 +22,7 @@ let browser;
 before(async()=>{browser=await chromium.launch({executablePath:process.env.WEBAPI_CHROMIUM_EXECUTABLE});});
 after(async()=>{await browser?.close();});
 
-async function fixture(t) {
+async function fixture(t,alerts) {
   const page=await browser.newPage(),errors=[],writes=[],reads=[],pending=new Map();
   const rules=new Map([[first,rule(first,'规则甲','latency_p95_ms > 100')],[second,rule(second,'规则乙','latency_p95_ms > 900')]]);
   const releases=[];
@@ -49,7 +49,7 @@ async function fixture(t) {
       environments:[{id:'dev',projectId:'project',name:'开发'},{id:'qa',projectId:'project',name:'验收'}]});
     if(path==='/auth/csrf')return respond('csrf',reply,{token:'test-csrf'});
     if(path==='/notification-limits')return reply({maxRecipients:10,emailConfigured:false,emailEnabled:false,webhookConfigured:false,webhookEnabled:false});
-    if(path==='/observability/alerts')return reply(list([]));
+    if(path==='/observability/alerts')return reply(alerts?alerts(new URL(req.url()).searchParams):list([]));
     if(path===base && method==='GET')return reply(list([...rules.values()]));
     const id=path.slice(base.length+1).toLowerCase();
     if(path.startsWith(base+'/') && method==='GET' && rules.has(id)) {
@@ -89,6 +89,67 @@ async function fixture(t) {
   };
   return {page,rules,reads,writes,hold,dialog,create,visit,openSecond,save};
 }
+
+async function inbox(t,search,total=220) {
+  const requests=[];
+  const {page}=await fixture(t,params=>{
+    const index=Number(params.get('page'));
+    requests.push(Object.fromEntries(params));
+    const event={id:first,ruleSummary:'事件页 '+index,status:'Open',severity:'Warning',
+      scope:{organizationId:'org',projectId:'project',environmentId:'dev'}};
+    return {page:index,total,pageSize:50,items:index*50-50<total?[event]:[]};
+  });
+  await page.goto('http://127.0.0.1/observability/alerts?'+search);
+  const current=()=>new URL(page.url()).searchParams;
+  async function expectPage(n) {
+    await button(page,'事件页 '+n).waitFor();
+    assert.equal(await page.locator('.pagination div span').innerText(),String(n));
+    assert.equal(requests.at(-1).page,String(n));
+    assert.equal(current().get('page'),String(n));
+  }
+  return {page,requests,current,expectPage};
+}
+
+test('alert inbox restores a bookmarked page across navigation, refresh and history',async t=>{
+  const {page,requests,current,expectPage}=await inbox(t,'page=3&all=true&status=Open&severity=Warning');
+  await page.locator('.alert-rule-link').waitFor();
+  assert.equal(requests[0].page,'3');
+  await expectPage(3);
+  await button(page,'下一页').click();
+  await expectPage(4);
+  await page.reload();
+  await expectPage(4);
+  await page.goBack();
+  await expectPage(3);
+  await button(page,'上一页').click();
+  await expectPage(2);
+  for (const req of requests) {
+    assert.equal(req.severity,'Warning');
+    assert.equal(req.status,'Open');
+    assert.equal(req.allAccessibleEnvironments,'true');
+    assert.equal(req.source,'Metrics');
+  }
+  await page.getByLabel('告警级别').selectOption('Critical');
+  await expectPage(1);
+  assert.equal(current().get('severity'),'Critical');
+  assert.equal(requests.at(-1).severity,'Critical');
+  assert.ok(!requests.some(r=>r.severity==='Critical'&&r.page!=='1'));
+});
+
+test('alert inbox replaces an out-of-range page without losing its filters',async t=>{
+  const {page,requests,current,expectPage}=await inbox(t,'page=9&status=Open',51);
+  await page.locator('.alert-rule-link').waitFor();
+  assert.equal(requests[0].page,'9');
+  await expectPage(1);
+  assert.equal(current().get('status'),'Open');
+  assert.equal(requests.at(-1).status,'Open');
+});
+
+test('alert inbox corrects a malformed page in both address and request',async t=>{
+  const {requests,expectPage}=await inbox(t,'page=Infinity&status=Open');
+  await expectPage(1);
+  assert.equal(requests[0].page,'1');
+});
 
 for(const entry of ['list','bookmark']) {
   test('the latest editor keeps its own write target, draft and revision after a slow '+entry+' read',async t=>{
