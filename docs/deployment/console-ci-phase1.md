@@ -6,6 +6,7 @@
 
 | 回归内容 | 运行环境与入口 |
 | --- | --- |
+| 独立控制台回退 | `node --test tests/delivery/console-rollback.test.mjs` 使用临时 Git 仓库验证预检、执行与锁内复查。实际镜像切换需要另行在隔离站演练。 |
 | 控制台页面及权限交互 | 已安装的 Node、Playwright、Chromium 和生产构建。用 `WEBAPI_PLAYWRIGHT_PACKAGE` 指向包的 package.json。可选的 `WEBAPI_CHROMIUM_EXECUTABLE` 指定本机浏览器，`WEBAPI_BROWSER_RESULTS` 保存逐套件输出。浏览器使用受控 API 响应。 |
 | 服务端契约与数据库 | Contracts CI 分别运行 `bash scripts/check-contracts.sh domain`、`integration`、`gateway`。集成环境使用 Docker、PostgreSQL 和 Redis。 |
 | 本地运行工具 | `bash scripts/check-local-runtime.sh unit` 发现全部顶层运行工具用例和前端单测。Docker 生命周期、卷和回环监听在隔离宿主用 `bash scripts/check-local-runtime.sh integration` 串行执行。 |
@@ -14,6 +15,14 @@
 核心 Compose 会把本次运行的 owner 和实际源码提交传给 SDK 容器。带有 `Observability`、`Sso`、`Settings`、`Policies`、`NetworkPolicies` 标记的用例需要各自的运行环境与输入。对应入口为 `bash scripts/check-observability-loop.sh e2e`、`bash scripts/check-sso.sh e2e`、`bash scripts/check-settings.sh e2e`、`bash scripts/check-policies.sh e2e` 及[网络策略验收手册](network-policies-runbook.md)。专用运行器负责生成本轮回执，再交由对应的 SDK 用例核对。
 
 日期：2026-11-10。配置阶段输入：主干 `7626115c769ae0926d38109ace46b2f5017bfcc3`。用户选择 A 路径，首批仅前端，三个后端套件为第二批。**后续状态：工作流已通过 PR #5 合入，修正候选和 main 的实际检查均通过；2026-11-11 只读确认四项主干必需检查已启用。**下文保留首批本地验证的原范围与结果，后续结果见文末。
+
+## 回退前的核对
+
+独立切换控制台时，站点交接入口应为预检和执行调用同一个 [回退模块](../../scripts/delivery/console-rollback.mjs)。入口先验证交接文件摘要，分别提供部署时记录的镜像、代理绑定、归档和回归回执，以及从运行环境独立读取当前值的 `probe`。归档按目标版、在用版的顺序绑定两个镜像及源码版本。不要用当前运行值重新生成期望值。
+
+本地 `main` 与已同步的 `origin/main` 必须一致。模块只读取本地引用。主线前移时保留部署回执，另行复核后续提交、Git 树、分支与拉取请求及主线的测试结果和完整变更路径。只有逐项复核过的普通 Markdown 文档与 C# 测试内容修改可沿用旧部署记录。运行代码、文件模式、镜像或代理发生变化时，停止并重新核实部署。
+
+`check` 只报告当次核对结果。`execute` 必须自行通过预检，在站点操作锁内再次核对，随后才能调用切换操作。任何前置条件失败都应保留现场，禁止在预检异常处理里触发兜底切换。维护窗口、站点授权、登录、双网关业务和切换后的恢复验证由站点入口负责。站点回执与凭证留在本机。
 
 ## 本批配置
 
