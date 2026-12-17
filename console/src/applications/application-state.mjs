@@ -39,8 +39,14 @@ export function credentialWindowState(credential, nowMs) {
   return {state:pending ? 'Pending' : 'Active',nextChangeAt};
 }
 
-// Authorship is a recorded action by a known actor, never application ownership or a guess.
-export function collectCredentialActors(applicationId,actors,audits){
+// Only these actions append a revocation against a credential. Rotation decisions
+// also emit a separate credential-rotation audit entry with the same action.
+const revocationActions=new Set([
+ 'credential.revoke','credential.formal-rotation.complete',
+ 'credential.formal-rotation.abort','credential.formal-rotation.deadline-revoke'
+]);
+
+export function collectCredentialActors(applicationId,actors,audits,revokedAtById){
  const fields=text=>{
   try{
    const items=JSON.parse(text);
@@ -49,8 +55,15 @@ export function collectCredentialActors(applicationId,actors,audits){
   }catch{return [];}
  };
  for(const event of Array.isArray(audits)?audits:[]){
-  if(typeof event?.userId!=='string'||!event.userId)continue;
-  if(event.action==='credential.create'){
+  if(typeof event?.userId!=='string'||!event.userId.trim())continue;
+  if(event.resourceType==='credential'&&revocationActions.has(event.action)){
+   // The application audit endpoint scopes these entries by credential ID.
+   // A later operation can target an already revoked key without changing RevokedAt.
+   const actor=actors.get(event.resourceId);
+   if(!actor||actor.revokedBy)continue;
+   const revokedAt=credentialInstantTicks(revokedAtById?.get(event.resourceId));
+   if(revokedAt!==null&&credentialInstantTicks(event.createdAt)===revokedAt)actor.revokedBy=event.userId;
+  }else if(event.action==='credential.create'){
    for(const after of fields(event.afterJson))actors.get(after.Id).createdBy??=event.userId;
   }else if(event.action==='credential.update'){
    const before=fields(event.beforeJson);
@@ -62,8 +75,8 @@ export function collectCredentialActors(applicationId,actors,audits){
  }
 }
 
-export function credentialActors(applicationId,credentialId,audits){
+export function credentialActors(applicationId,credentialId,audits,revokedAt){
  const result={createdBy:null,revokedBy:null};
- collectCredentialActors(applicationId,new Map([[credentialId,result]]),audits);
+ collectCredentialActors(applicationId,new Map([[credentialId,result]]),audits,new Map([[credentialId,revokedAt]]));
  return result;
 }
