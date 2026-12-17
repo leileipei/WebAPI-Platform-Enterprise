@@ -58,7 +58,8 @@ async function fixture(t, {entry='detail', permissions=allPermissions, mode='rea
       projects:[{id:'project',organizationId:'org',name:'订单项目'}],environments:[]}));
     if (workspaces && resource.endsWith('/api-groups')) return reply([]);
     if (workspaces && resource.startsWith('/projects/') && resource.endsWith('/apis')) {
-      const items=resource==='/projects/project/apis'?[state.api]:[];
+      const items=resource==='/projects/project/apis'?[state.api]:resource==='/projects/shipping/apis'?
+        [{...api,id:'shipments',projectId:'shipping',code:'SHIPPING',name:'物流 API'}]:[];
       return reply({items,total:items.length,page:1,pageSize:50});
     }
     if (resource.toLowerCase()==='/apis/'+state.api.id.toLowerCase() && method==='GET') {
@@ -305,17 +306,22 @@ for (const edit of ['parameters','schemas','version','new-version']) {
     state.canWriteVersions=false;
     let release;
     state.detailWait=new Promise(resolve=>{release=resolve;});
+    let refresh;
     try {
-      const pending=page.waitForRequest(r=>new URL(r.url()).pathname==='/api/v1'+path,{timeout:1800});
+      const pending=page.waitForRequest(r=>new URL(r.url()).pathname==='/api/v1'+path);
       await page.evaluate(()=>window.dispatchEvent(new Event('permission-refresh')));
-      await pending;
+      refresh=await pending;
       await page.waitForFunction(()=>![...document.querySelectorAll('[role=dialog] button')].some(b=>
         ['保存','保存工作定义'].includes(b.textContent)&&!b.disabled));
       if (definition) assert.equal(await dialog.getByRole('button',{name:'验证示例',disabled:false}).count(),0);
     } finally { release(); }
-    await page.waitForLoadState('networkidle');
-    assert.equal(await save.isVisible()&&await save.isEnabled(),false);
-    if (!definition && await dialog.count()) await dialog.evaluate(form=>form.requestSubmit());
+    const response=await refresh.response();
+    assert.equal(response?.status(),200);
+    await response.finished();
+    await page.getByText('正在读取服务端数据…',{exact:true}).first().waitFor({state:'hidden'});
+    // The editor may be removed as soon as the refreshed permissions arrive.
+    assert.equal(await save.evaluateAll(buttons=>buttons.some(b=>!b.disabled)),false);
+    if (!definition) await dialog.evaluateAll(forms=>forms.forEach(form=>form.requestSubmit()));
     assert.deepEqual(writes(),[]);
   });
 }
@@ -399,21 +405,19 @@ for (const entry of ['detail','wizard']) {
     const create=button(page,'＋ 新建版本');
     await create.click();
     await dialog.waitFor();
+    const catalog=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/projects/shipping/apis');
     await project.selectOption('shipping',{force:true});
     await dialog.waitFor({state:'hidden'});
-    await page.waitForLoadState('networkidle');
+    assert.equal((await catalog).status(),200);
+    await page.getByRole('cell',{name:'物流 API',exact:true}).waitFor();
     assert.equal(await project.inputValue(),'shipping');
-    if (await create.isVisible() && await create.isEnabled()) {
-      await create.click();
-      await dialog.getByLabel('版本号').fill('2.0');
-      await button(dialog,'保存').click();
-      await dialog.waitFor({state:'hidden'});
-    }
+    assert.equal(await create.count(),0);
     assert.deepEqual(writes().map(r=>[r.method,r.resource]),[]);
     assert.equal(new URL(page.url()).pathname,'/apis');
     assert.ok(requests.some(r=>r.resource==='/projects/shipping/apis'));
 
     await project.selectOption('project');
+    await page.getByRole('cell',{name:api.name,exact:true}).waitFor();
     await page.getByRole('link',{name:'查看详情',exact:true}).click();
     await create.click();
     await dialog.getByLabel('版本号').fill('2.0');

@@ -3,4 +3,6 @@ export function visibleCredentialLastUsed(row:{visibleLastUsedAt?:string|null;la
 export function credentialInstantTicks(value:unknown):bigint|null;
 export function credentialWindowState(credential:{status?:string;validFrom?:string|null;expiresAt?:string|null},nowMs:number):
   {state:'Pending'|'Active'|'Expired'|'Revoked'|'Unknown';nextChangeAt:number|null};
-export function credentialActors(applicationId:string,credentialId:string,audits:unknown):{createdBy:string|null;revokedBy:string|null};
+export type CredentialActors={createdBy:string|null;revokedBy:string|null};
+export function collectCredentialActors(applicationId:string,actors:Map<string,CredentialActors>,audits:unknown):void;
+export function credentialActors(applicationId:string,credentialId:string,audits:unknown):CredentialActors;

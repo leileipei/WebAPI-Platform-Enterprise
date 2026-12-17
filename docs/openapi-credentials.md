@@ -28,6 +28,12 @@
 
 凭证 Secret 仅创建时返回，数据库保存摘要及末尾标识，不能再次读取完整 Secret。创建响应不缓存；管理详情及普通审计不返回 Secret 或凭证摘要。撤销后的凭证不能重新激活，有效期及授权窗口由网关按运行快照检查。
 
-使用统计、普通轮换、影响预览和当前/历史部署证明已有实现，见[账号与凭证操作](deployment/account-credential-operations.md)。SSO 已有独立治理与登录入口；安全检查点/租约签发和网关安全准入仍关闭，不能据此宣称即时紧急撤销已启用，见[安全操作说明](deployment/credential-security-operations.md)。
+使用统计、普通轮换、影响预览和当前及历史部署证明见[账号与凭证操作](deployment/account-credential-operations.md)。普通轮换需要审批发布，撤销旧凭证后还要逐网关验证新配置已生效。SSO 有独立的治理与登录入口。
+
+### 凭证治理与网关准入
+
+标准宿主默认关闭凭证治理。控制面、Worker 和目标网关须显式配置 `CredentialGovernance:Enabled=true`，配置同一部署的信任关系并完成账本登记。控制面核验独立日志、时间与恢复历史见证后，才可签发环境安全检查点和绑定节点实例的安全租约。未启用或证据不足时，签发可返回 `503 security_evidence_unavailable`。
+
+启用治理的网关逐实例验证签名、检查点和租约，持久化并上报当前证明。检查部署状态时应核对每个目标实例的有效证明。紧急撤销另需核对操作回执、入口覆盖和目标实例的安全 ACK，只有 `FullyApplied` 表示已确认全部生效。`Partial` 和 `Unconfirmed` 均需继续核查。配置步骤与现场验收条件见[凭证安全操作手册](deployment/credential-security-operations.md)。
 
 依据：[ApplicationService](../src/WebApi.Infrastructure/Applications/ApplicationService.cs)、[ApiKeyMiddleware](../src/WebApi.Gateway/Security/ApiKeyMiddleware.cs)。

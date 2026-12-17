@@ -40,14 +40,30 @@ export function credentialWindowState(credential, nowMs) {
 }
 
 // Authorship is a recorded action by a known actor, never application ownership or a guess.
-export function credentialActors(applicationId,credentialId,audits){
- const result={createdBy:null,revokedBy:null};
- const fields=(text)=>{try{const items=JSON.parse(text??'[]');return Array.isArray(items)?items.find(x=>x?.Type==='ApplicationCredential'&&x.Fields?.Id===credentialId&&x.Fields?.ApplicationId===applicationId)?.Fields:undefined;}catch{return undefined;}};
+export function collectCredentialActors(applicationId,actors,audits){
+ const fields=text=>{
+  try{
+   const items=JSON.parse(text);
+   return Array.isArray(items)?items.filter(x=>x?.Type==='ApplicationCredential'&&
+    x.Fields?.ApplicationId===applicationId&&actors.has(x.Fields.Id)).map(x=>x.Fields):[];
+  }catch{return [];}
+ };
  for(const event of Array.isArray(audits)?audits:[]){
   if(typeof event?.userId!=='string'||!event.userId)continue;
-  const after=fields(event.afterJson),before=fields(event.beforeJson);
-  if(!result.createdBy&&event.action==='credential.create'&&after)result.createdBy=event.userId;
-  if(!result.revokedBy&&event.action==='credential.update'&&after?.Status==='Revoked'&&before?.Status!=='Revoked'&&before)result.revokedBy=event.userId;
+  if(event.action==='credential.create'){
+   for(const after of fields(event.afterJson))actors.get(after.Id).createdBy??=event.userId;
+  }else if(event.action==='credential.update'){
+   const before=fields(event.beforeJson);
+   for(const after of fields(event.afterJson)){
+    if(after.Status==='Revoked'&&before.some(row=>row.Id===after.Id&&row.Status!=='Revoked'))
+     actors.get(after.Id).revokedBy??=event.userId;
+   }
+  }
  }
+}
+
+export function credentialActors(applicationId,credentialId,audits){
+ const result={createdBy:null,revokedBy:null};
+ collectCredentialActors(applicationId,new Map([[credentialId,result]]),audits);
  return result;
 }
