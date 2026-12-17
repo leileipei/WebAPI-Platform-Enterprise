@@ -79,6 +79,66 @@ function auditEvent(key,userId,revoke=false,app=applicationId) {
     afterJson:snapshot(revoke?'Revoked':'Active')};
 }
 
+function revocationEvent(key,action,userId) {
+  return {action,userId,resourceType:'credential',resourceId:key.id,createdAt:key.revokedAt,
+    afterJson:JSON.stringify({OperationId:id(800),Epoch:2,EventHash:'fixture'})};
+}
+
+test('formal rotation shows the completion and abort actors only on the credentials they revoked',async t=>{
+  const old=credential(41,past,future,'Revoked'),replacement=credential(42,past,future,'Revoked');
+  const complete=revocationEvent(old,'credential.formal-rotation.complete','operator-complete');
+  const abort=revocationEvent(replacement,'credential.formal-rotation.abort','rollback-operator');
+  const items=[{...complete,resourceType:'credential-rotation',resourceId:id(811),userId:'schedule'},
+    {...abort,action:'credential.formal-rotation.abort-confirm',userId:'confirmer'},abort,complete,
+    auditEvent(old,'creator1'),auditEvent(replacement,'creator2')];
+  const {row,errors}=await openCredentials(t,[old,replacement],{readOnly:true,auditPage:(_,reply)=>
+    reply({page:1,pageSize:100,total:items.length,items})});
+  await row(old).getByText('创建：creator1',{exact:true}).waitFor();
+  assert.match(await row(old).innerText(),/撤销：operator/);
+  assert.match(await row(replacement).innerText(),/撤销：rollback/);
+  assert.deepEqual(errors,[]);
+});
+
+test('emergency revocation resolves across pages and ignores subsequent inheritance and another credential',async t=>{
+  const key=credential(43,past,future,'Revoked'),other=credential(44,past,future);
+  const event=revocationEvent(key,'credential.revoke','security-operator');
+  const requests=[];
+  const {row,errors}=await openCredentials(t,[key,other],{readOnly:true,auditPage(params,reply){
+    const page=Number(params.get('page'));
+    requests.push(page);
+    const items=Array(100).fill({action:'app.update'});
+    if(page===1){
+      items[0]={...event,action:'credential.revoke.inherit',userId:'archiver'};
+      items[1]={...event,resourceId:other.id};
+      items[2]={...event,createdAt:'2026-11-21T04:00:00.000001Z',userId:'lateuser'};
+    }
+    if(page===2){
+      items[0]=event;
+      items[1]={...event,environmentId:id(801)};
+      items[2]=auditEvent(key,'creator1');
+      items[3]=auditEvent(other,'creator2');
+    }
+    return reply({page,pageSize:100,total:300,items});
+  }});
+  await row(key).getByText('创建：creator1',{exact:true}).waitFor();
+  assert.match(await row(key).innerText(),/撤销：security/);
+  assert.match(await row(other).innerText(),/撤销：未找到可见记录/);
+  assert.deepEqual(requests,[1,2]);
+  assert.deepEqual(errors,[]);
+});
+
+test('formal rotation deadline uses its recorded actor and leaves invisible revocations unknown',async t=>{
+  const key=credential(45,past,future,'Revoked'),hidden=credential(46,past,future,'Revoked');
+  const items=[revocationEvent(key,'credential.formal-rotation.deadline-revoke','deadline-actor'),
+    revocationEvent(hidden,'credential.revoke',null),auditEvent(key,'creator1'),auditEvent(hidden,'creator2')];
+  const {row,errors}=await openCredentials(t,[key,hidden],{readOnly:true,auditPage:(_,reply)=>
+    reply({page:1,pageSize:100,total:items.length,items})});
+  await row(key).getByText('创建：creator1',{exact:true}).waitFor();
+  assert.match(await row(key).innerText(),/撤销：deadline/);
+  assert.match(await row(hidden).innerText(),/撤销：未找到可见记录/);
+  assert.deepEqual(errors,[]);
+});
+
 test('credential actors are resolved across audit pages for all visible keys and stop when complete',async t=>{
   const old=credential(31,past,future,'Revoked'),current=credential(32,past,future);
   const requests=[];
@@ -116,13 +176,25 @@ test('credential actors distinguish unavailable audit from a genuinely absent ev
 });
 
 test('credential actors do not fetch audit without audit permission',async t=>{
-  const key=credential(35,past,future);
+  const key=credential(35,past,future,'Revoked');
   let calls=0;
   const {row}=await openCredentials(t,[key],{auditRead:false,auditPage(params,reply){
     calls++;
-    return reply({items:[auditEvent(key,'outsider')],total:1,page:1,pageSize:100});
+    return reply({items:[revocationEvent(key,'credential.revoke','outsider')],total:1,page:1,pageSize:100});
   }});
-  assert.match(await row(key).innerText(),/无审计读取权限/);
+  assert.match(await row(key).innerText(),/创建：无审计读取权限/);
+  assert.match(await row(key).innerText(),/撤销：无审计读取权限/);
+  assert.equal(calls,0);
+});
+
+test('credential actors never use a credential from a different application as an audit target',async t=>{
+  const foreign={...credential(47,past,future,'Revoked'),applicationId:id(999)};
+  let calls=0;
+  const {row}=await openCredentials(t,[foreign],{readOnly:true,auditPage(_,reply){
+    calls++;
+    return reply({items:[revocationEvent(foreign,'credential.revoke','outsider')],total:1,page:1,pageSize:100});
+  }});
+  await row(foreign).getByText('撤销：未找到可见记录',{exact:true}).waitFor();
   assert.equal(calls,0);
 });
 
