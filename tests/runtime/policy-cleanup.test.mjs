@@ -129,6 +129,14 @@ if (args[0] === 'image' && args[1] === 'inspect') {
     || !args.includes('com.webapi.policies.owner=' + owner)) process.exit(45);
 } else if (args[0] === 'compose' && args.includes('port')) {
   console.log('127.0.0.1:12345');
+} else if (args[0] === 'compose' && args.includes('WEBAPI_E2E_COMPLETION=1')) {
+  if (!args.includes('Scenario=Policies') || !args.includes('scripts/contracts/run-with-completion.sh')) process.exit(47);
+  const receipt = args.find(value => value.endsWith(':/contract-completion.json'));
+  const runOwner = args.find(value => value.startsWith('WEBAPI_CONTRACT_TEST_OWNER=')).split('=')[1];
+  if (!process.env.FIXTURE_NO_COMPLETION) fs.writeFileSync(receipt.split(':')[0], JSON.stringify({
+    owner: runOwner, completed: true, passed: 1, executed: 1, failed: 0, skipped: 0,
+    passedTests: ['WebApi.EndToEnd.Tests.TrafficPolicyLoopTests.RealDoubleGatewayAndThreeSources'],
+  }));
 } else if (args[0] === 'compose' && args.includes('down')) {
   fs.appendFileSync(down, 'attempt\\n');
   if (process.env.FIXTURE_REVIEW_SIGNAL) process.kill(process.ppid, process.env.FIXTURE_REVIEW_SIGNAL);
@@ -170,6 +178,18 @@ test('policy E2E records measured cleanup and keeps unrelated evidence', t => {
   const result = readJson(path.join(f.evidence, 'verification.json'));
   assert.equal(result.complete, true);
   assert.deepEqual(result.cleanup, {containersRemaining: 0, volumesRemaining: 0, secretsRemaining: 0});
+});
+
+test('policy E2E rejects a successful SDK exit without completion and still cleans up', t => {
+  const f = fixture(t);
+  const run = f.run('e2e', {FIXTURE_NO_COMPLETION: '1'});
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr, /Missing or invalid VSTest completion/);
+  const [dir] = f.runs();
+  assert.deepEqual(remaining(dir), []);
+  assert.equal(fs.existsSync(path.join(dir, 'completion.json')), false);
+  assert.equal(fs.existsSync(path.join(f.evidence, 'verification.json')), false);
+  assert.equal(readJson(path.join(f.evidence, 'last-failure.json')).cleanup.secretsRemaining, 0);
 });
 
 for (const stage of ['bootstrap', 'build']) {
