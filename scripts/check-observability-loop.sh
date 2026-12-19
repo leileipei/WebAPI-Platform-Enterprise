@@ -22,7 +22,8 @@ WEBAPI_SOURCE_REVISION=$(git rev-parse --verify HEAD)
 umask 077
 mkdir -p "$PWD/.runtime/e2e"
 mkdir -m 700 "$WEBAPI_E2E_DIRECTORY"
-compose(){ docker compose -f deploy/compose.e2e.yml -f deploy/compose.observability.yml -f deploy/compose.observability-e2e.yml "$@"; }
+compose_args=(-f deploy/compose.e2e.yml -f deploy/compose.observability.yml -f deploy/compose.observability-e2e.yml)
+compose(){ docker compose "${compose_args[@]}" "$@"; }
 cleanup(){
  local result=$?; trap - EXIT
  # No container logs: framework logs may include database connection diagnostics.
@@ -98,11 +99,11 @@ if [ "$kind" = browser ]; then
  "$WEBAPI_OBS_NODE" scripts/observability-e2e.mjs browser
  while [ -f "$WEBAPI_E2E_DIRECTORY/browser.wait" ]; do sleep 2; done
 else
- compose run --rm -e WEBAPI_OBS_EXPECT_EMPTY -e WEBAPI_SOURCE_REVISION sdk dotnet test tests/WebApi.EndToEnd.Tests/WebApi.EndToEnd.Tests.csproj -c Release --filter FullyQualifiedName~ObservabilityLoopTests
+ "$WEBAPI_OBS_NODE" scripts/contracts/check-e2e.mjs loop "${compose_args[@]}"
  if [ "${WEBAPI_OBS_ONLY_BOUNDARIES:-false}" != true ]; then "$WEBAPI_OBS_NODE" scripts/observability-rule-loop.mjs; fi
  "$WEBAPI_OBS_NODE" scripts/observability-boundaries.mjs
  if [ "$kind" = faults ]; then
   "$WEBAPI_OBS_NODE" scripts/observability-faults.mjs
-  compose run --rm -e WEBAPI_SOURCE_REVISION sdk dotnet test tests/WebApi.EndToEnd.Tests/WebApi.EndToEnd.Tests.csproj -c Release --filter FullyQualifiedName~ObservabilityFaultTests
+  "$WEBAPI_OBS_NODE" scripts/contracts/check-e2e.mjs faults "${compose_args[@]}"
  fi
 fi

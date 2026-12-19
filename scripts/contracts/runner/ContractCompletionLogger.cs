@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel.Client;
@@ -13,6 +14,17 @@ public sealed class ContractCompletionLogger : ITestLogger
         var owner = Environment.GetEnvironmentVariable("WEBAPI_CONTRACT_TEST_OWNER");
         var path = Environment.GetEnvironmentVariable("WEBAPI_CONTRACT_RESULT")
             ?? throw new InvalidOperationException("Missing contract result path.");
+        // Only the small E2E suites need case identity. Never collect output or display names.
+        ConcurrentQueue<string>? passedTests = null;
+        if (Environment.GetEnvironmentVariable("WEBAPI_E2E_COMPLETION") == "1")
+        {
+            passedTests = new();
+            events.TestResult += (_, result) =>
+            {
+                if (result.Result.Outcome == TestOutcome.Passed)
+                    passedTests.Enqueue(result.Result.TestCase.FullyQualifiedName);
+            };
+        }
         if (Environment.GetEnvironmentVariable("WEBAPI_CONTRACT_SPLIT_POSTGRES") == "1")
         {
             var elapsed = System.Diagnostics.Stopwatch.StartNew();
@@ -33,6 +45,7 @@ public sealed class ContractCompletionLogger : ITestLogger
             JsonSerializer.Serialize(file, new
             {
                 owner,
+                passedTests,
                 completed = !run.IsAborted && !run.IsCanceled && run.Error is null,
                 executed = statistics?.ExecutedTests,
                 passed = statistics?[TestOutcome.Passed],

@@ -4,6 +4,8 @@
 
 GitHub 工作流将集成测试分到两个独立的 Linux 作业，每组保留 90 分钟上限和分组数据库。第一组匹配完整测试名中包含 `WebApi.Integration.Tests.A` 到 `WebApi.Integration.Tests.N` 之一的用例，第二组使用相同条件的逻辑补集，涵盖后来新增的其他命名空间。每完成 100 个结果打印一次累计进度与耗时。每组都须有用例、完成回执且无失败或跳过。两组全部成功，原有的 `contracts-integration` 检查才会通过。保留两组的耗时记录，便于发现单组耗时偏长的问题。
 
+Domain、Gateway、Integration 及其分组均要核对本次 VSTest 完成回执。筛选后至少须有一项通过，且执行数与通过数相等。任何失败、跳过、中断、缺失回执或运行标识不符都会阻止通过。旧版 `scripts/check.sh` 的后端入口沿用相同规则。
+
 本地默认 `bash scripts/check-contracts.sh integration` 仍跑全部用例。复核分组时分别运行下面两条命令，不能叠加其他用例过滤条件。
 
 ```bash

@@ -4,6 +4,10 @@
 
 每次向 main 提交或发起拉取请求时，Console CI 会从锁文件安装依赖并构建生产控制台，随后安装固定版本的 Playwright 和 Chromium，执行 `node scripts/check-console-browser.mjs`。该命令自动发现 `console/tests/*.browser.mjs`，并在回环地址提供本次构建的页面。单个流程失败、全部跳过或套件缺失都会使检查失败。工作流超时为 30 分钟。
 
+CI 的 Node 测试和本地运行工具使用 `scripts/check-node-tests.mjs` 核对每个指定文件的测试结果和总数。文件没有注册用例、缺少完成事件、跳过、待办、取消或失败都会阻止通过。Python 专项使用 `python3 -IB scripts/check-python-tests.py <目录>`。发现数必须大于零，实际执行数须匹配，不能有跳过或失败。
+
+核心、可观测性闭环与故障、系统设置、流量策略各自核对本轮 VSTest 回执。每次调用使用新标识，按 `scripts/contracts/e2e.mjs` 中的完整用例名核对必测场景。新增的无标签核心测试仍会运行。变更必测用例名称时同步更新清单。手工浏览模式仅供检查页面。
+
 | 回归内容 | 运行环境与入口 |
 | --- | --- |
 | 独立控制台回退 | `node --test tests/delivery/console-rollback.test.mjs` 使用临时 Git 仓库验证预检、执行与锁内复查。实际镜像切换需要另行在隔离站演练。 |
