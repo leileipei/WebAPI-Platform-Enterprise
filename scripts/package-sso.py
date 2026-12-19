@@ -41,7 +41,7 @@ def public_files():
     # Keep the reviewed tool layout and add its runnable closure beside that source.
     backend_tools = (
         'check-sso.sh', 'sso/backend-tests.mjs', 'sso/owned-run.mjs', 'sso/evidence.mjs',
-        'acceptance-credentials.mjs', 'runtime/exec-file.mjs', 'runtime/state.mjs',
+        'acceptance-credentials.mjs', 'runtime/exec-file.mjs', 'runtime/state.mjs', 'runtime/console-release.mjs',
         'runtime/restore-intent.mjs', 'runtime/restore-target-lock.mjs', 'runtime/restore-manifest.mjs',
         'contracts/test-completion.mjs', 'contracts/run-with-completion.sh',
         'contracts/runner/WebApi.Contracts.TestLogger.csproj', 'contracts/runner/ContractCompletionLogger.cs',
