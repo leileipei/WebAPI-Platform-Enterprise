@@ -1,3 +1,4 @@
+import {assertRunningConsole} from './console-release.mjs';
 import {assertLoginProtectionSecret,loginProtectionReceiptName} from '../security/runtime-secrets.mjs';
 import {verifyConsoleProxyTrust,consoleProxyReceiptName} from '../security/proxy-trust.mjs';
 import {loadNotificationRuntime} from '../notifications/runtime-secrets.mjs';
@@ -19,6 +20,13 @@ export function deriveRuntimeStatus(state,{services,sources,nodes,storage=[],env
 export async function getRuntimeStatus(state,{directory,inspect=inspectResources,run=docker}={}){
  state=deploymentState(state);const resources=await inspect(state,run);assertOwnership(state,resources);const containers=resources.filter(r=>r.Kind==='container'&&r.Config?.Labels?.['com.docker.compose.oneoff']!=='True');const get=name=>containers.find(r=>r.Config?.Labels?.['com.docker.compose.service']===name);
  const notification=directory?await loadNotificationRuntime(directory,state):null;const services=runtimeServices(state,notification).map(name=>{const r=get(name);return{name,state:r?.State?.Running?'Running':r?.State?.Status??'Missing',health:r?.State?.Health?.Status??null};});const console=get('console'),pg=get('postgres');const errors=[];
+ if(state.consoleRelease && console?.State?.Running){
+  try{assertRunningConsole(state,resources);}
+  catch(error){
+   errors.push(error.message);
+   services.find(service=>service.name==='console').health='unhealthy';
+  }
+ }
  const sources=await Promise.all([['collector','http://collector:13133'],['prometheus','http://prometheus:9090/-/ready'],['loki','http://loki:3100/ready'],['tempo','http://tempo:3200/ready']].map(async([name,url])=>{if(!console?.State?.Running)return{name,state:'Unknown',checkedAt:new Date().toISOString(),reason:'Console diagnostic process unavailable'};try{const result=await run(['exec',console.Id,'dotnet','/app/runtime-tool/WebApi.RuntimeTool.dll','probe',url],{allowFailure:true});return{name,state:result.exitCode===0?'Available':'Unavailable',checkedAt:new Date().toISOString()};}catch{return{name,state:'Unknown',checkedAt:new Date().toISOString(),reason:'Diagnostic request failed'};}}));
  let nodes=[],environmentStatus=null;
  if(state.binding&&pg?.State?.Running){if(!validGuid(state.binding.environmentId))throw new RuntimeError('Invalid bound environment.');const id=state.binding.environmentId;
