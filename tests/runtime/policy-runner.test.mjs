@@ -4,6 +4,55 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
+import {verifyPolicyCapabilityGate} from '../../scripts/policies/scenario.mjs';
+
+function capabilityProbe() {
+  const calls = [];
+  const options = {
+    compose: async (command, service) => { calls.push(command + ' ' + service); },
+    nodeCall: async (uri, body) => {
+      calls.push(uri);
+      assert.deepEqual(body, {instanceId:'current', configVersion:5, deploymentSequence:7,
+        status:'Ready', supportedSnapshotSchemas:['2.0']});
+      return {status:204};
+    },
+    instanceId:'current', release:{targetConfigVersion:5, deploymentSequence:7},
+    environment:async () => ({desiredConfigVersion:5, deploymentSequence:7}),
+    publish:async () => {
+      calls.push('publish');
+      throw Object.assign(Error('unsupported'), {status:409, code:'gateway_schema_unsupported'});
+    },
+  };
+  return {calls, options};
+}
+
+test('policy gate reports limited capabilities while the current instance is paused and still registered', async () => {
+  const {calls, options} = capabilityProbe();
+  await verifyPolicyCapabilityGate(options);
+  assert.deepEqual(calls, ['pause gateway-b', '/heartbeat', 'publish', 'unpause gateway-b']);
+});
+
+test('a retired heartbeat or unrelated conflict cannot satisfy the policy gate', async () => {
+  const {calls, options} = capabilityProbe();
+  await assert.rejects(verifyPolicyCapabilityGate({...options, nodeCall:async () => ({status:409})}), assert.AssertionError);
+  assert.deepEqual(calls, ['pause gateway-b', 'unpause gateway-b']);
+  const conflict = Object.assign(Error('other conflict'), {status:409, code:'baseline_changed'});
+  await assert.rejects(verifyPolicyCapabilityGate({...options, publish:async () => {throw conflict;}}), assert.AssertionError);
+  assert.equal(calls.at(-1), 'unpause gateway-b');
+});
+
+test('a blocked policy publish must preserve both pointers and release the paused gateway', async () => {
+  for (const key of ['desiredConfigVersion', 'deploymentSequence']) {
+    const {calls, options} = capabilityProbe();
+    let reads = 0;
+    await assert.rejects(verifyPolicyCapabilityGate({...options, environment:async () => {
+      const current = await options.environment();
+      if (reads++) current[key]++;
+      return current;
+    }}), assert.AssertionError);
+    assert.equal(calls.at(-1), 'unpause gateway-b');
+  }
+});
 
 test('the completion CLI rejects a missing result through a symlinked checkout',t=>{
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'linked-vstest-cli-'));

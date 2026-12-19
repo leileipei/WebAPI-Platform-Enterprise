@@ -1,6 +1,26 @@
 import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {randomUUID,randomBytes} from 'node:crypto';import {LocalClient} from '../local-client.mjs';import {sha,assertNoSecrets} from './evidence.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 
+// A graceful stop retires the instance. Pause only its automatic heartbeats while
+// reporting the lower schema support, then resume before testing replacement.
+export async function verifyPolicyCapabilityGate({compose, nodeCall, instanceId, release, environment, publish}) {
+  const before = await environment();
+  await compose('pause', 'gateway-b');
+  try {
+    const heartbeat = await nodeCall('/heartbeat', {
+      instanceId, configVersion:release.targetConfigVersion, deploymentSequence:release.deploymentSequence,
+      status:'Ready', supportedSnapshotSchemas:['2.0'],
+    });
+    assert.equal(heartbeat.status, 204, 'Current instance must accept the test heartbeat');
+    await assert.rejects(publish, {status:409, code:'gateway_schema_unsupported'});
+    const after = await environment();
+    assert.equal(after.desiredConfigVersion, before.desiredConfigVersion);
+    assert.equal(after.deploymentSequence, before.deploymentSequence);
+  } finally {
+    await compose('unpause', 'gateway-b');
+  }
+}
+
 export async function runTrafficPolicyScenario(c){
  const {signal} = c;
  const sleep = ms => delay(ms, undefined, {signal});
@@ -35,8 +55,32 @@ export async function runTrafficPolicyScenario(c){
  const rateConfig={algorithm:'TokenBucket',keyBy:'ApplicationRoute',refillTokens:1,windowMs:600000,burst:3,redisFailureMode:'Reject'},circuitConfig={samplingWindowMs:30000,minimumRequests:2,failureRatio:0.5,openDurationMs:1500,halfOpenMaxRequests:1,halfOpenSuccesses:2,failureStatusCodes:[503],countTimeouts:true,countConnectionFailures:true};
  const version=await write('/apis/'+s.apiId+'/versions',{version:'1.0.0'}),route=await write(`/environments/${s.environmentId}/routes`,{apiVersionId:version.id,routeName:'Orders',path:'/orders/{*rest}',methods:['GET'],clusterId:s.clusterId,priority:100,enabled:true,requireApiKey:true,timeoutMs:30000});
  const plain=await release([version.id]);assert.equal((await request()).status,200);const p=await policy('订单共享额度','rate_limit',rateConfig);await bind(route.id,[p]);assert.equal((await request(1)).status,200);const advanced=await release([version.id]);
- let all=await nodes();const nodeB=all.find(n=>n.nodeName==='gateway-b');assert(nodeB);await compose('stop','gateway-b');const secretB=await fs.readFile(directory+'/node-b','utf8');const nodeCall=async(path,body)=>fetch(e.control_plane+'/internal/v1/nodes/'+nodeB.id+path,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+secretB},body:JSON.stringify(body)});
- assert((await nodeCall('/heartbeat',{instanceId:nodeB.instanceId,configVersion:advanced.targetConfigVersion,deploymentSequence:advanced.deploymentSequence,status:'Ready',supportedSnapshotSchemas:['2.0']})).ok);const before=await env(),preview=await write(`/environments/${s.environmentId}/releases/preview`,{baseConfigVersion:before.desiredConfigVersion,versionIds:[version.id]}),gated=await write(`/environments/${s.environmentId}/releases`,{baseConfigVersion:before.desiredConfigVersion,versionIds:[version.id],resourceRevisions:preview.resourceRevisions});await approve(gated.id);await assert.rejects(write(`/releases/${gated.id}/publish`),x=>x.status===409);const after=await env();assert.equal(after.desiredConfigVersion,before.desiredConfigVersion);assert.equal(after.deploymentSequence,before.deploymentSequence);await compose('start','gateway-b');e.gateway_b='http://'+await compose('port','gateway-b','8080');await wait(nodes,x=>x.find(n=>n.id===nodeB.id)?.supportedSnapshotSchemas?.includes('2.1'));await write(`/releases/${gated.id}/publish`);const gateDone=await done(gated.id);const replaced=(await nodes()).find(n=>n.id===nodeB.id);assert.notEqual(replaced.instanceId,nodeB.instanceId);const stale=await nodeCall('/ack',{instanceId:nodeB.instanceId,releaseId:gateDone.id,configVersion:gateDone.targetConfigVersion,deploymentSequence:gateDone.deploymentSequence,payloadHash:'0'.repeat(64),appliedAt:new Date().toISOString(),success:true,errorCode:null});assert.equal(stale.status,409);check('CurrentInstanceCapabilityGate',{desiredUnchanged:true,sequenceUnchanged:true,oldInstance:nodeB.instanceId,currentInstance:replaced.instanceId,staleAckStatus:stale.status});
+ const nodeB = (await nodes()).find(n => n.nodeName === 'gateway-b');
+ assert(nodeB?.instanceId);
+ const secretB = await fs.readFile(directory + '/node-b', 'utf8');
+ const nodeCall = (path, body) => fetch(e.control_plane + '/internal/v1/nodes/' + nodeB.id + path, {
+   method:'POST', headers:{'Content-Type':'application/json', Authorization:'Bearer ' + secretB}, body:JSON.stringify(body),
+ });
+ const candidate = {baseConfigVersion:advanced.targetConfigVersion, versionIds:[version.id]};
+ const preview = await write(`/environments/${s.environmentId}/releases/preview`, candidate);
+ const gated = await write(`/environments/${s.environmentId}/releases`, {...candidate, resourceRevisions:preview.resourceRevisions});
+ await approve(gated.id);
+ const publish = () => write(`/releases/${gated.id}/publish`);
+ await verifyPolicyCapabilityGate({compose, nodeCall, instanceId:nodeB.instanceId, release:advanced, environment:env, publish});
+ await compose('restart', 'gateway-b');
+ e.gateway_b = 'http://' + await compose('port', 'gateway-b', '8080');
+ const cohort = await wait(nodes, items => items.some(n => n.id === nodeB.id && n.instanceId &&
+   n.instanceId !== nodeB.instanceId && n.supportedSnapshotSchemas?.includes('2.1')));
+ const replaced = cohort.find(n => n.id === nodeB.id);
+ await publish();
+ const gateDone = await done(gated.id);
+ const stale = await nodeCall('/ack', {instanceId:nodeB.instanceId, releaseId:gateDone.id,
+   configVersion:gateDone.targetConfigVersion, deploymentSequence:gateDone.deploymentSequence,
+   payloadHash:'0'.repeat(64), appliedAt:new Date().toISOString(), success:true, errorCode:null});
+ assert.equal(stale.status, 409);
+ assert.equal((await stale.json()).code, 'node_instance_changed');
+ check('CurrentInstanceCapabilityGate', {desiredUnchanged:true, sequenceUnchanged:true, oldInstance:nodeB.instanceId,
+   currentInstance:replaced.instanceId, staleAckStatus:stale.status});
  const start=performance.now(),responses=await Promise.all(Array.from({length:20},(_,i)=>request(i%2))),elapsedMs=performance.now()-start,accepted=responses.filter(r=>r.status===200).length,rejected=responses.filter(r=>r.status===429).length;assert.equal(accepted+rejected,20);assert(accepted<=rateConfig.burst+Math.floor(elapsedMs/rateConfig.windowMs));assert.equal(accepted,3);assert(responses.filter(r=>r.status===429).every(r=>Number(r.retryAfter)>=1));check('SharedRateLimit',{policyId:p.id,routeId:route.id,accepted,rejected,elapsedMs,burst:3,refillTokens:1,windowMs:600000,nodes:2});
  let generous=await save(p,{...rateConfig,refillTokens:1000,windowMs:1000,burst:1500});const cb=await policy('订单后端熔断','circuit_breaker',circuitConfig);await bind(route.id,[generous,cb]);let both=await release([version.id]);const failures=[await request(0,'/orders/__test/5xx'),await request(0,'/orders/__test/5xx')];assert(failures.every(r=>r.status===503));const open=await request(0);assert.equal(open.status,503);assert.equal(open.body.code,'circuit_open');assert.equal((await request(1)).status,200);await sleep(1700);assert.equal((await request(0)).status,200);assert.equal((await request(0)).status,200);assert.equal((await request(0)).status,200);check('ActualCircuitRecovery',{policyId:cb.id,failedCalls:2,openedNode:'gateway-a',otherNodeStatus:200,recoveredStatus:200,traceId:open.traceId});
  const api2=await write(`/projects/${s.projectId}/apis`,{code:'OTHER_ORDERS',name:'第二路由验收'}),v2=await write(`/apis/${api2.id}/versions`,{version:'1.0.0'}),r2=await write(`/environments/${s.environmentId}/routes`,{apiVersionId:v2.id,routeName:'OtherOrders',path:'/other',methods:['GET'],clusterId:s.clusterId,priority:100,enabled:true,timeoutMs:30000,requireApiKey:true});await write(`/applications/${s.applicationId}/permissions`,{apiId:api2.id,environmentId:s.environmentId,validFrom:new Date(Date.now()-60000).toISOString()});await bind(r2.id,[generous]);both=await release([version.id,v2.id]);const originalVersion=both.targetConfigVersion;
