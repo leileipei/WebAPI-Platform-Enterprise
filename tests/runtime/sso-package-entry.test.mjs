@@ -2,7 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';import fs f
 const exec=promisify(execFile),root=path.resolve(import.meta.dirname,'../..'),hash=x=>crypto.createHash('sha256').update(x).digest('hex');
 const backendTools=[
  'scripts/check-sso.sh','scripts/acceptance-credentials.mjs','scripts/sso/backend-tests.mjs','scripts/sso/owned-run.mjs',
- 'scripts/sso/evidence.mjs','scripts/runtime/exec-file.mjs','scripts/runtime/state.mjs','scripts/runtime/restore-intent.mjs',
+ 'scripts/sso/evidence.mjs','scripts/runtime/exec-file.mjs','scripts/runtime/state.mjs', 'scripts/runtime/console-release.mjs','scripts/runtime/restore-intent.mjs',
  'scripts/runtime/restore-target-lock.mjs','scripts/runtime/restore-manifest.mjs','scripts/contracts/test-completion.mjs',
  'scripts/contracts/run-with-completion.sh','scripts/contracts/runner/WebApi.Contracts.TestLogger.csproj',
  'scripts/contracts/runner/ContractCompletionLogger.cs','scripts/contracts/runner/packages.lock.json',

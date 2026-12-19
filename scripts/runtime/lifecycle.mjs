@@ -6,6 +6,7 @@ import {migrationEvidenceMayBeCreated,prepareMigrationEvidenceVolume,markMigrati
 import fs from'node:fs/promises';import path from'node:path';import net from'node:net';import{randomBytes}from'node:crypto';
 import {constants} from 'node:fs';
 import {RestoreTargetLockHeldError} from './restore-target-lock.mjs';
+import {assertRunningConsole} from './console-release.mjs';
 import{RuntimeError,initializeState,loadState,saveState,withRuntimeLock,safeFile,writePrivate,ownedDirectory,validateState,deploymentState}from'./state.mjs';import{inspectResources,assertOwnership,docker}from'./docker.mjs';import{prepareContext}from'./context.mjs';
 const secretNames=['postgres-password','node-a','node-b','ip-hmac','cursor-signing'];
 const pendingMigration='migration-attempt-pending.json';
@@ -96,6 +97,7 @@ export async function waitForRuntime(ctx, {now=()=>performance.now(), pause=ms=>
   }
   if(pending.size && !expired())await pause(Math.min(1000,end-now()));
  }
+ if(ctx.state.consoleRelease)assertRunningConsole(ctx.state,await inspectResources(ctx.state));
 }
 export async function initializeRuntime(options,deps={}){
  const directory=path.resolve(options.directory);

@@ -1,3 +1,4 @@
+import {consoleImageFor} from './console-release.mjs';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createHash} from 'node:crypto';
@@ -21,6 +22,9 @@ export function verifyRestoreRevisionIdentity(manifest,release,runtime){
  if(release?.schemaVersion!==1||release.configVersion!==1||!/^sha256:[a-f0-9]{64}$/.test(release.imageId??'')||
     !/^[a-f0-9]{40}$/.test(release.sourceRevision??'')||manifest?.sourceRevision!==release.sourceRevision||
     runtime?.releaseId!=null&&runtime.releaseId!==release.sourceRevision)throw new Error('Restore source revision identity is inconsistent');
+ const image=consoleImageFor(runtime??{},release);
+ if((runtime?.consoleRelease||Object.hasOwn(manifest,'consoleImageId'))&&manifest.consoleImageId!==image)
+  throw new Error('Restore Console image binding is inconsistent');
  return release.sourceRevision;
 }
 

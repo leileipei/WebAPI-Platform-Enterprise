@@ -1,3 +1,4 @@
+import {validateConsoleRelease} from './console-release.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -11,12 +12,13 @@ const blockedWebPorts=new Set([1,7,9,11,13,15,17,19,20,21,22,23,25,37,42,43,53,6
 export const validGuid=value=>typeof value==='string'&&uuid.test(value)&&value!=='00000000-0000-0000-0000-000000000000';
 function fields(value,allowed){if(!value||Array.isArray(value)||typeof value!=='object'||Object.keys(value).some(k=>!allowed.includes(k)))throw new RuntimeError('Invalid runtime schema field.');}
 export function validateState(s){
- fields(s,['schemaVersion','projectName','ownerId','ports','bootstrapUsername','binding','demoEnabled','releaseId','initialized','bindingPhase','pendingConfiguration']);
+ fields(s,['schemaVersion','projectName','ownerId','ports','bootstrapUsername','binding','demoEnabled','releaseId','consoleRelease','initialized','bindingPhase','pendingConfiguration']);
  if(s.schemaVersion!==1||!validGuid(s.ownerId)||!(s.projectName===persistentProject||/^webapi-enterprise-local-test-[a-f0-9-]{36}$/.test(s.projectName)))throw new RuntimeError('Invalid runtime identity.');
  fields(s.ports,['console','gatewayA','gatewayB']);const ports=Object.values(s.ports);if(ports.length!==3||ports.some(p=>!Number.isInteger(p)||p<1||p>65535)||new Set(ports).size!==3)throw new RuntimeError('Invalid runtime ports.');
  if(ports.some(p=>blockedWebPorts.has(p)))throw new RuntimeError('Runtime HTTP port is blocked by browser Fetch; choose a supported port.');
  if(typeof s.bootstrapUsername!=='string'||!s.bootstrapUsername.trim()||s.bootstrapUsername.length>128||/[\r\n\0]/.test(s.bootstrapUsername))throw new RuntimeError('Explicit administrator username required.');
  if(typeof s.demoEnabled!=='boolean'||typeof s.initialized!=='boolean'||!(s.releaseId===null||typeof s.releaseId==='string')||![null,'Validated','Applied'].includes(s.bindingPhase))throw new RuntimeError('Invalid runtime schema value.');
+ if(Object.hasOwn(s,'consoleRelease'))validateConsoleRelease(s.consoleRelease);
  validateBinding(s.binding);
  if(s.pendingConfiguration!=null){fields(s.pendingConfiguration,['binding','demoEnabled']);validateBinding(s.pendingConfiguration.binding);if(!s.pendingConfiguration.binding||typeof s.pendingConfiguration.demoEnabled!=='boolean'||s.bindingPhase!=='Validated'||(s.binding&&s.pendingConfiguration.binding.environmentId!==s.binding.environmentId))throw new RuntimeError('Invalid pending configuration.');}
  return s;

@@ -1,3 +1,4 @@
+import {consoleImageFor} from './console-release.mjs';
 import {assertRestoreComplete} from '../account-credential/clone-restore.mjs';
 import {needsAccountDeploymentGuard,guardAccountDeployment} from '../account-credential/deployment-guard.mjs';
 import {addFixtureNetwork} from './fixture-network.mjs';
@@ -11,13 +12,16 @@ const exec=promisify(execFile);
 export function needsRuntimeSecretValidation(args){const operation=args.find(a=>['up','run','create','start','restart','exec','stop','down','ps','logs','config'].includes(a));return !['stop','down','ps','logs','config'].includes(operation);}
 export async function prepareContext(directory,state,release){
  state=deploymentState(state);directory=await ownedDirectory(directory);if(!/^[a-f0-9]{40}$/.test(release.sourceRevision)||!/^sha256:[a-f0-9]{64}$/.test(release.imageId))throw new RuntimeError('Invalid immutable runtime release.',6);
+ const consoleImage=consoleImageFor(state,release);
  const snapshot=path.join(directory,'artifacts',release.sourceRevision);try{await fs.access(path.join(snapshot,'deploy/compose.runtime.yml'));}catch{await fs.mkdir(snapshot,{recursive:true});const archive=path.join(directory,'deployment.tar');const gitRoot=(await exec('git',['rev-parse','--show-toplevel'],{cwd:repository})).stdout.trim();await exec('git',['archive','--output',archive,release.sourceRevision,'deploy'],{cwd:gitRoot});await exec('tar',['-xf',archive,'-C',snapshot]);await fs.unlink(archive);}
  const deployDefinition=JSON.parse(await fs.readFile(path.join(snapshot,'deploy/compose.runtime.yml'),'utf8')),reportsSupported=!!deployDefinition.volumes?.['verification-reports'],cacheSupported=!!deployDefinition.volumes?.['secrets-cache'],migrationEvidenceSupported=!!deployDefinition.volumes?.['migration-evidence'],cache=cacheSupported?await ensureCacheSecret(directory,state):null;
  const securitySupported=deployDefinition.services?.['control-plane']?.environment?.Authentication__LoginProtection__HmacSecretFile==='/run/secrets/login-protection-hmac';
  const loginProtection=securitySupported?await prepareLoginProtectionSecret(directory,state,{allowCreate:!state.initialized}):null;
  const env={...process.env,WEBAPI_RUNTIME_PROJECT:state.projectName,WEBAPI_RUNTIME_OWNER:state.ownerId,WEBAPI_RUNTIME_IMAGE:release.imageId,WEBAPI_RUNTIME_SECRET_DIRECTORY:path.join(directory,'secrets'),WEBAPI_RUNTIME_CONSOLE_PORT:String(state.ports.console),WEBAPI_RUNTIME_GATEWAY_A_PORT:String(state.ports.gatewayA),WEBAPI_RUNTIME_GATEWAY_B_PORT:String(state.ports.gatewayB),...(state.binding?{WEBAPI_RUNTIME_ENVIRONMENT_ID:state.binding.environmentId}:{})};
  const nc=await notificationContext(directory,state,release);Object.assign(env,nc.env??{});
- const services={};for(const name of ['control-plane','worker',...(state.binding?['gateway-a','gateway-b']:[])]){const environment={};for(const [i,origin]of(state.binding?.allowedOrigins??[]).entries())environment['Upstream__AllowedOrigins__'+i]=origin;services[name]={environment};}
+ const services={};
+ if(state.consoleRelease)services.console={image:consoleImage,pull_policy:'never'};
+ for(const name of ['control-plane','worker',...(state.binding?['gateway-a','gateway-b']:[])]){const environment={};for(const [i,origin]of(state.binding?.allowedOrigins??[]).entries())environment['Upstream__AllowedOrigins__'+i]=origin;services[name]={environment};}
  services['control-plane'].environment.Authentication__CookieName='WebApi.Local.'+state.ownerId+'.Session';services['control-plane'].environment.Antiforgery__CookieName='WebApi.Local.'+state.ownerId+'.Csrf';
  if(securitySupported){services['control-plane'].environment.Authentication__LoginProtection__RedisPrefix='webapi:login:'+state.ownerId;try{const proxy=JSON.parse(await fs.readFile(path.join(directory,consoleProxyReceiptName),'utf8'));if(proxy.ownerId===state.ownerId&&proxy.projectName===state.projectName&&await verifyConsoleProxyTrust(state,proxy))services['control-plane'].environment.HttpSecurity__TrustedProxyIps__0=proxy.ipAddress;}catch(e){if(e.code!=='ENOENT')throw e;}}
  const sso=await loadSsoDeployment(directory,state),overlay=ssoOverlay(sso);if(sso?.enabled){const base=JSON.parse(await fs.readFile(path.join(snapshot,'deploy/compose.runtime.yml'),'utf8'));if(base.services?.['control-plane']?.environment?.ASPNETCORE_ENVIRONMENT!=='Development')throw new RuntimeError('Local SSO HTTP requires Development.');Object.assign(services['control-plane'].environment,overlay.environment);services['control-plane'].volumes=overlay.volumes;}

@@ -1,3 +1,4 @@
+import {backupConsoleState,checkConsoleImage,consoleImageFor,ownedConsole} from './console-release.mjs';
 import {assertRestoreComplete,inspectUsageRebindCapability,rebindRestoredUsage} from '../account-credential/clone-restore.mjs';
 import {writeUsageBackupInventory,verifyUsageBackupInventory,requireSafeUsageCloneRestore,usageRestoreVolumeNames} from '../account-credential/journal-backup.mjs';
 import {copyLoginProtectionBackup,restoreLoginProtectionBackup,loginProtectionReceiptName} from '../security/runtime-secrets.mjs';
@@ -206,6 +207,12 @@ export function validateRestoreInitializerConfiguration(ctx,manifest,notificatio
  if(manifest.pipeline)for(const group of ctx.pipeline.stageGroups.filter(g=>g.kind==='Middle'))expectedMounts[`init-pipeline-stage-${group.order}-storage`]=group.volumes.map((name,i)=>volume(name,['/out','/lkg-a','/lkg-b'][i]));
  const storageCommand=['bash','-c','set -e; chown -R 10001:10001 /out /lkg-a /lkg-b; chmod 700 /out /lkg-a /lkg-b'];
  if(config?.name!==projectName||!config.services||!config.volumes)throw Error('Restore initializer configuration identity is invalid');
+ if(ctx.state.consoleRelease || Object.hasOwn(manifest,'consoleImageId')){
+  const image=consoleImageFor(ctx.state,ctx.release);
+  if(manifest.consoleImageId!==image || config.services.console?.image!==image ||
+     (ctx.state.consoleRelease && config.services.console.pull_policy!=='never'))
+   throw Error('Restore Compose Console image mismatch');
+ }
  for(const name of services){
   const service=config.services[name];
   if(!service||service.read_only!==true||service.network_mode!=='none'||Number(service.mem_limit)!==268435456||
@@ -344,14 +351,18 @@ export async function dumpPostgres(state, target, {inspect=inspectResources, run
  } finally {await handle.close();}
 }
 async function writeBackup(ctx,target){
- const volumes=backupVolumeNames(ctx);const resources=await inspectResources(ctx.state);assertOwnership(ctx.state,resources);for(const name of volumes)if(!resources.some(r=>r.Kind==='volume'&&r.Name===ctx.state.projectName+'_'+name))throw Error('Backup requires every owned data volume to exist');await fs.mkdir(target,{mode:0o700});return withBackupServicesPaused(ctx,async()=>{await ctx.compose('up','-d','--wait','--no-recreate','postgres');
+ const volumes=backupVolumeNames(ctx);const resources=await inspectResources(ctx.state);assertOwnership(ctx.state,resources);for(const name of volumes)if(!resources.some(r=>r.Kind==='volume'&&r.Name===ctx.state.projectName+'_'+name))throw Error('Backup requires every owned data volume to exist');
+ const backupState=await backupConsoleState(ctx.state,ctx.release,resources,docker);
+ const consoleId=ownedConsole(ctx.state,resources).Id;
+ const consoleImageId=consoleImageFor(backupState,ctx.release);
+ await fs.mkdir(target,{mode:0o700});return withBackupServicesPaused(ctx,async()=>{await ctx.compose('up','-d','--wait','--no-recreate','postgres');
  await dumpPostgres(ctx.state,target);
  await ctx.compose('stop','postgres','redis');
  const args=['run','--rm','--user','0:0','--mount',`type=bind,src=${target},dst=/backup`];for(const name of volumes)args.push('--mount',`type=volume,src=${ctx.state.projectName}_${name},dst=/volumes/${name},readonly`);if(ctx.migrationEvidenceSupported)args.push('--mount',`type=bind,src=${path.join(ctx.directory,'artifacts',ctx.release.sourceRevision,'deploy/runtime/archive-migration-evidence.sh')},dst=/archive-evidence,readonly`);args.push(ctx.release.dependencyImages.sdk,'bash','-c','set -e; umask 077; for name in '+volumes.join(' ')+'; do if [ "$name" = migration-evidence ]; then bash /archive-evidence /volumes/$name /backup/$name.tar; else tar --numeric-owner -cf /backup/$name.tar -C /volumes/$name .; fi; done');await docker(args);
  const evidenceInspection=ctx.migrationEvidenceSupported?await inspectMigrationEvidenceArchive(path.join(target,'migration-evidence.tar'),ctx.release.imageId):null;
  await fs.cp(path.join(ctx.directory,'secrets'),path.join(target,'secrets'),{recursive:true});
  await fs.copyFile(path.join(ctx.directory,'release.json'),path.join(target,'release.json'));
- await writePrivate(path.join(target,'runtime.json'),ctx.state);
+ await writePrivate(path.join(target,'runtime.json'),backupState);
  await copySsoBackup(ctx.directory,target,ctx.state);
  await copyCacheBackup(ctx.directory,target,ctx.state);
  await copyLoginProtectionBackup(ctx.directory,target,ctx.state);
@@ -377,7 +388,10 @@ async function writeBackup(ctx,target){
   try{hashes[name]=await hashBackupFile(path.join(target,name));}
   catch(error){if(error.code!=='ENOENT')throw error;}
  }
- await writePrivate(path.join(target,'backup-manifest.json'),{schemaVersion:1,sourceRevision:ctx.release.sourceRevision,files:hashes,usageJournal,...(evidenceInspection?{migrationEvidence:evidenceInspection}:{}),...(ctx.delivery?{delivery:ctx.delivery}:{}),...(ctx.pipeline?{pipeline:ctx.pipeline}:{})});
+ // The proxy stays online during capture. Never seal a backup across a Console switch.
+ const observed=ownedConsole(ctx.state,await inspectResources(ctx.state));
+ if(observed.Id!==consoleId||observed.Image!==consoleImageId)throw Error('Console changed during backup');
+ await writePrivate(path.join(target,'backup-manifest.json'),{schemaVersion:1,sourceRevision:ctx.release.sourceRevision,consoleImageId,files:hashes,usageJournal,...(evidenceInspection?{migrationEvidence:evidenceInspection}:{}),...(ctx.delivery?{delivery:ctx.delivery}:{}),...(ctx.pipeline?{pipeline:ctx.pipeline}:{})});
  return hashes;
  });
 }
@@ -389,7 +403,8 @@ export async function restoreColdBackup({target,projectName,directory,ports,noti
  const optionalArchives=[...notificationVolumes,...deliveryVolumeNames,...Array.from({length:8},(_,i)=>['secrets','lkg-a','lkg-b'].map(name=>`pipeline-stage-${i+1}-${name}`)).flat()].map(name=>name+'.tar');
  await requireRestoreSourceCoverage(target,manifest,{directories:['secrets','notification-secrets','demo'],optionalFiles:[ssoConfigName,cacheReceiptName,loginProtectionReceiptName,notificationStateName,'pipeline-runtime.json','delivery-runtime.json','usage-journal-inventory.json','verification-reports.tar','secrets-cache.tar','migration-evidence.tar',...optionalArchives]});
  let releasePreflight,previousPreflight;
- try{releasePreflight=JSON.parse((await readVerifiedRestoreInput(target,'release.json',manifest)).toString('utf8'));previousPreflight=JSON.parse((await readVerifiedRestoreInput(target,'runtime.json',manifest)).toString('utf8'));}
+ const metadata=async name=>parseRestoreManifest(new TextDecoder('utf-8',{fatal:true}).decode(await readVerifiedRestoreInput(target,name,manifest)));
+ try{releasePreflight=await metadata('release.json');previousPreflight=await metadata('runtime.json');}
  catch{throw Error('Restore release or runtime metadata is invalid');}
  validateState(previousPreflight);verifyRestoreRevisionIdentity(manifest,releasePreflight,previousPreflight);
  const auxiliary={};for(const [key,name] of [['pipeline','pipeline-runtime.json'],['delivery','delivery-runtime.json']])if(manifest[key]){
@@ -398,6 +413,7 @@ export async function restoreColdBackup({target,projectName,directory,ports,noti
  }
  validateRestoreAuxiliaryMetadata(manifest,previousPreflight,auxiliary);
  const capabilities=await capabilityResolver(releasePreflight);validateRestoreManifestScope(manifest,capabilities);
+ if(previousPreflight.consoleRelease)await checkConsoleImage(previousPreflight.consoleRelease,releasePreflight,docker);
  const budget=validateRestoreStorageBudget(restoreBudget),expectedVolumes=restoreManifestVolumeNames(manifest),writableVolumes=restoreWritableVolumeNames(manifest,capabilities);
  const storageProof=await requireRestoreStorageProof({provider:storageVerifier,budget,phase:'preflight',projectName,directory:resolvedDirectory,volumeNames:writableVolumes});
  const snapshotParent=path.dirname(resolvedDirectory);await ensureDirectoryDurable(snapshotParent);
@@ -409,7 +425,10 @@ export async function restoreColdBackup({target,projectName,directory,ports,noti
  try{
  await persistRestoreStorageProof(restoreInputs.directory,storageProof);
  const usageInventory=await verifyUsageBackupInventory(target,usageRestoreVolumeNames(manifest,[...dataVolumes,...validateDeliveryContext({delivery:manifest.delivery}),...validatePipelineContext({pipeline:manifest.pipeline})]),manifest.usageJournal);const restoreRelease=await loadRelease(path.join(target,'release.json'));const evidenceInspection=Object.hasOwn(manifest.files,'migration-evidence.tar')?await inspectMigrationEvidenceArchive(path.join(target,'migration-evidence.tar'),restoreRelease.imageId,{expectedHash:manifest.files['migration-evidence.tar']}):null;const usageCapability=Object.values(usageInventory.volumes).some(v=>v.status==='present')?await inspectUsageRebindCapability(restoreRelease):null;requireSafeUsageCloneRestore(usageInventory,usageCapability?{release:restoreRelease,...usageCapability}:undefined);
- const previous=JSON.parse(await fs.readFile(path.join(target,'runtime.json'),'utf8'));let state=await initializeState(directory,{projectName,ports,bootstrapUsername:previous.bootstrapUsername,requireFresh:true,restorePendingSourceOwnerId:previous.ownerId,restoreIntent,targetLock});await writeRestoreReference(directory,state,restoreIntent,restoreInputs.directory);state={...previous,ownerId:state.ownerId,projectName,ports};await saveState(directory,state);await fs.cp(path.join(target,'secrets'),path.join(directory,'secrets'),{recursive:true});await restoreInputSecretModes(directory,restoreInputs);await fs.copyFile(path.join(target,'release.json'),path.join(directory,'release.json'));const release=JSON.parse(await fs.readFile(path.join(directory,'release.json'),'utf8'));await restoreSsoBackup(target,directory,state);await restoreCacheBackup(target,directory,state);await restoreLoginProtectionBackup(target,directory,state);const notification=await restoreNotificationBackup(target,directory,state,notificationPorts);if(notification)await restoreInputSecretModes(directory,restoreInputs,'notification-secrets/');if(manifest.pipeline){if(!Object.hasOwn(manifest.files,'verification-reports.tar'))throw Error('Pipeline restore requires protected reports');if(manifest.pipeline.ownerId!==previous.ownerId)throw Error('Backup pipeline owner mismatch');validatePipelineContext({pipeline:manifest.pipeline});await fs.copyFile(path.join(target,'pipeline-runtime.json'),path.join(directory,'pipeline-runtime.json'));}if(manifest.delivery)await fs.copyFile(path.join(target,'delivery-runtime.json'),path.join(directory,'delivery-runtime.json'));const ctx=await contextFactory(directory,state,release);
+ const previous=await metadata('runtime.json');
+ verifyRestoreRevisionIdentity(manifest,restoreRelease,previous);
+ let state=await initializeState(directory,{projectName,ports,bootstrapUsername:previous.bootstrapUsername,requireFresh:true,restorePendingSourceOwnerId:previous.ownerId,restoreIntent,targetLock});await writeRestoreReference(directory,state,restoreIntent,restoreInputs.directory);state={...previous,ownerId:state.ownerId,projectName,ports};await saveState(directory,state);await fs.cp(path.join(target,'secrets'),path.join(directory,'secrets'),{recursive:true});await restoreInputSecretModes(directory,restoreInputs);await fs.copyFile(path.join(target,'release.json'),path.join(directory,'release.json'));const release=JSON.parse(await fs.readFile(path.join(directory,'release.json'),'utf8'));await restoreSsoBackup(target,directory,state);await restoreCacheBackup(target,directory,state);await restoreLoginProtectionBackup(target,directory,state);const notification=await restoreNotificationBackup(target,directory,state,notificationPorts);if(notification)await restoreInputSecretModes(directory,restoreInputs,'notification-secrets/');if(manifest.pipeline){if(!Object.hasOwn(manifest.files,'verification-reports.tar'))throw Error('Pipeline restore requires protected reports');if(manifest.pipeline.ownerId!==previous.ownerId)throw Error('Backup pipeline owner mismatch');validatePipelineContext({pipeline:manifest.pipeline});await fs.copyFile(path.join(target,'pipeline-runtime.json'),path.join(directory,'pipeline-runtime.json'));}if(manifest.delivery)await fs.copyFile(path.join(target,'delivery-runtime.json'),path.join(directory,'delivery-runtime.json'));const ctx=await contextFactory(directory,state,release);
+ verifyRestoreRevisionIdentity(manifest,release,state);
  if(Boolean(ctx.migrationEvidenceSupported)!==capabilities.evidence||Boolean(ctx.reportsSupported)!==capabilities.reports||
     Boolean(ctx.cacheSupported)!==capabilities.cache||Boolean(ctx.securitySupported)!==capabilities.loginProtection)throw Error('Restore context differs from verified source release capabilities');
  if(ctx.reportsSupported&&!Object.hasOwn(manifest.files,'verification-reports.tar'))throw Error('Missing required verification report archive');

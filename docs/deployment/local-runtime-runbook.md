@@ -67,6 +67,14 @@
 
 [SSO 备份辅助实现](../../scripts/runtime/sso-deployment.mjs)会在存在时复制三份已知演示凭据：`local-demo-api-approver.password`、`local-demo-security-reviewer.password`、`consumer-api-key`。这不等于任意 `demo/` 内容都会自动备份；逐项以清单为准，不能沿用“demo 完全不会复制”的旧结论。
 
+### 单独升级过控制台的安装
+
+通用冷备份会核对本项目唯一的控制台容器，在清单中记录实际的 `consoleImageId`。若前端镜像不同于平台镜像，备份内的 `runtime.json` 还会保存 `consoleRelease`，包含平台镜像 ID、控制台镜像 ID、源码提交和静态文件摘要。控制台宿主程序要与平台版本一致。采集期间如发现控制台容器或镜像被替换，应在切换完成后用新目录重新备份。
+
+恢复前应另行保管并在目标主机载入两份原镜像。通用备份记录镜像身份，未包含镜像层。预检会核对独立控制台镜像与构建清单，镜像缺失、绑定冲突或展开的 Compose 配置不一致时停止恢复。后续启动和重建继续使用该前端，控制面、任务进程和网关沿用平台镜像。恢复后应复核管理页静态资源和业务请求。
+
+没有上述字段的历史备份仍按原平台单镜像处理。若历史安装曾单独切换控制台，须根据切换记录和另存的镜像核对前端，旧备份本身无法还原未记录的版本。
+
 ## 恢复目前的阻断条件
 
 `restoreColdBackup` 是模块 API，不是 `local-runtime.sh` 子命令。当前入口要求显式 `restoreBudget` 和可信 `storageVerifier`，其四个预算字段为：
