@@ -75,6 +75,7 @@ jobs:
           tests/delivery/reviewed-cleanup.test.mjs
           tests/delivery/reviewed-cleanup-execution.test.mjs
           tests/runtime/console-release.test.mjs
+          tests/runtime/status.test.mjs
           tests/runtime/restore-storage-budget.test.mjs
           tests/runtime/restore-acceptance-entrypoints.test.mjs
           tests/runtime/restore-quota-provider.test.mjs
