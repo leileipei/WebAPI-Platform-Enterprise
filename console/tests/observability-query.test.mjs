@@ -39,3 +39,29 @@ test('scope switch removes URL cursor and resets page while preserving time cuto
  const result=parseObservationSearch(resetObservationScopeSearch('?range=24h&cursor=old&page=4&end=2026-10-04T04:00:00Z&destination=caec1d01-a1cc-44ef-b495-19b8a6f5a9ba','environment'));
  assert.equal(result.cursor,undefined);assert.equal(result.page,1);assert.equal(result.destination,undefined);assert.equal(result.range,'24h');assert.equal(result.end,'2026-10-04T04:00:00.000Z');
 });
+test('changing scope cannot turn a broken bookmark into an unfiltered query',async()=>{
+ const {resetObservationScopeSearch}=await import('../src/observability/query-state.mjs');
+ for(const [kind,search] of [['logs','status=50x'],['traces','trace=1234'],['metrics','app=bad']]){
+   const result=resetObservationScopeSearch('?'+search+'&ip=10.0.0.1','environment',kind);
+   assert.ok(result.includes(search));
+   assert.ok(!result.includes('10.0.0.1'));
+ }
+});
+test('only nonzero W3C trace identifiers and finite, nonnegative decimal durations are accepted',()=>{
+ assert.equal(parseObservationSearch('?trace='+'0'.repeat(32)).trace,undefined);
+ assert.equal(parseObservationSearch('?trace='+'F'.repeat(32)).trace,'F'.repeat(32));
+ for (const value of ['-1','NaN','Infinity','%20','0x20'])
+   assert.equal(parseObservationSearch('?duration='+value).duration,undefined);
+ assert.equal(parseObservationSearch('?duration=0').duration,0);
+ assert.equal(parseObservationSearch('?duration=1.5').duration,1.5);
+});
+test('an explicitly empty resource ID remains blocked and duplicate all cannot select every environment',async()=>{
+ const {readObservationLink}=await import('../src/observability/query-state.mjs');
+ for(const page of ['metrics','logs','traces']){
+   assert.equal(readObservationLink('',page).invalid,false);
+   assert.equal(readObservationLink('?api=',page).invalid,true);
+   const link=readObservationLink('?all=true&all=false',page);
+   assert.ok(link.invalid&&link.resetRequired);
+   assert.ok(!link.query.all);
+ }
+});

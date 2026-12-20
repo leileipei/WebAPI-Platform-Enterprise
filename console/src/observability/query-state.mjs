@@ -3,28 +3,52 @@ const metricSorts=['request_count','request_rps','latency_p50_ms','latency_p95_m
 export const observationIdPattern='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
 const uuid=new RegExp('^'+observationIdPattern+'$');
 const idFields=['api','app','destination','policy'];
-export function hasInvalidObservationId(query){
- return idFields.some(key=>query[key]!=null && !uuid.test(query[key]));
+const decisions=['Allowed','Exceeded','StoreRejected','Bypass','HalfOpenProbe','OpenRejected','Rejected','Preflight','Applied','Hit','Miss','Stored','Retried','Exhausted'];
+const textFilters={
+ ...Object.fromEntries(idFields.map(key=>[key,value=>uuid.test(value)])),
+ status:value=>/^(?:[1-5]xx|[1-5][0-9]{2}|ClientAborted)$/.test(value),
+ trace:value=>/^[0-9a-f]{32}$/i.test(value)&&!/^0{32}$/.test(value),
+ keyword:value=>value.length<=256&&!/[\x00-\x1f\x7f-\x9f]/.test(value),
+ decision:value=>decisions.includes(value),
+ outcome:value=>['Success','Error'].includes(value)
+};
+const filtersByPage={
+ logs:[...idFields,'trace','status','keyword','decision','duration','maxDuration','cursor'],
+ traces:['api','policy','trace','decision','outcome','duration','cursor'],
+ metrics:['api','app','destination']
+};
+function validDuration(value){
+ return /^(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value)&&Number.isFinite(Number(value));
 }
-// Keep malformed bookmarks editable. Never issue a broader investigation by dropping an ID.
-export function investigationSearch(search,kind){
- const result=parseObservationSearch(search),params=new URLSearchParams(search);
- for(const key of kind==='logs'?idFields:['api','policy']){
-   if(params.has(key))result[key]=params.get(key);
+export function hasInvalidObservationFilter(query){
+ return Object.entries(textFilters).some(([key,valid])=>query[key]!=null&&!valid(query[key]))||
+   ['duration','maxDuration'].some(key=>query[key]!=null&&!validDuration(query[key]))||
+   (query.duration!=null&&query.maxDuration!=null&&query.duration>query.maxDuration);
+}
+// Validate the original link before adding a cutoff or serializing defaults. An
+// ambiguous or unrepresentable constraint needs an explicit reset.
+export function readObservationLink(search,kind){
+ const params=new URLSearchParams(search),query=parseObservationSearch(params);
+ let resetRequired=false;
+ for(const key of ['range','end','all',...filtersByPage[kind]]){
+   const values=params.getAll(key),value=values[0];
+   if(values.length>1){
+     resetRequired=true;
+     if(key==='all')delete query.all;
+   }
+   if(value===undefined||(value===''&&!idFields.includes(key)))continue;
+   if(key in textFilters)query[key]=value; // keep malformed text editable
+   else if(key==='all'){
+     if(value!=='true'&&value!=='false')resetRequired=true;
+   }else if(query[key]==null||(key==='range'&&query.range!==value))resetRequired=true;
  }
- return result;
+ return {query,resetRequired,invalid:resetRequired||hasInvalidObservationFilter(query)};
 }
 export function parseObservationSearch(search){
  const p=new URLSearchParams(search);const state={range:ranges.includes(p.get('range'))?p.get('range'):'1h',group:groups.includes(p.get('group'))?p.get('group'):'Api',page:Math.max(1,Math.min(1000000,Number(p.get('page'))||1))};
  if(p.has('sort'))state.sort=metricSorts.includes(p.get('sort'))?p.get('sort'):'request_count';if(p.has('trend'))state.trend=trendMetrics.includes(p.get('trend'))?p.get('trend'):'latency_p95_ms';
- for(const key of idFields)if(uuid.test(p.get(key)||''))state[key]=p.get(key);
- if(/^(?:[1-5]xx|[1-5][0-9]{2}|ClientAborted)$/.test(p.get('status')||''))state.status=p.get('status');
- if(p.get('duration')&&Number.isFinite(Number(p.get('duration')))&&Number(p.get('duration'))>=0)state.duration=Number(p.get('duration'));
- if(p.get('maxDuration')&&Number.isFinite(Number(p.get('maxDuration')))&&Number(p.get('maxDuration'))>=0)state.maxDuration=Number(p.get('maxDuration'));
- if(p.get('keyword')&&p.get('keyword').length<=256&&!/[\x00-\x1f]/.test(p.get('keyword')))state.keyword=p.get('keyword');
- if(['Allowed','Exceeded','StoreRejected','Bypass','HalfOpenProbe','OpenRejected','Rejected','Preflight','Applied','Hit','Miss','Stored','Retried','Exhausted'].includes(p.get('decision')))state.decision=p.get('decision');
- if(['Success','Error'].includes(p.get('outcome')))state.outcome=p.get('outcome');
- if(/^[0-9a-f]{32}$/i.test(p.get('trace')||''))state.trace=p.get('trace');
+ for(const [key,valid] of Object.entries(textFilters))if(p.get(key)&&valid(p.get(key)))state[key]=p.get(key);
+ for(const key of ['duration','maxDuration'])if(validDuration(p.get(key)))state[key]=Number(p.get(key));
  if((p.get('cursor')||'').length<=4096&&p.get('cursor'))state.cursor=p.get('cursor');
  if(p.get('end')&&Number.isFinite(Date.parse(p.get('end'))))state.end=new Date(p.get('end')).toISOString();
  if(p.get('all')==='true')state.all=true;return state;
@@ -48,7 +72,13 @@ export function metricDisplay(metric){
  return new Intl.NumberFormat('zh-CN',{maximumFractionDigits:metric.unit==='requests'?0:2}).format(metric.value)+(metric.unit==='ms'?' ms':metric.unit==='requests/s'?' /s':'');
 }
 export function chartSegments(points){const segments=[];let row=[];for(const p of points.slice(0,600)){if(p.value===null||!Number.isFinite(p.value)||!Number.isFinite(Date.parse(p.time))){if(row.length)segments.push(row);row=[];}else row.push(p);}if(row.length)segments.push(row);return segments;}
-export function resetObservationScopeSearch(search,kind){
+export function resetObservationScopeSearch(search,kind,page){
+ if(page&&readObservationLink(search,page).invalid){
+   const kept=new URLSearchParams();
+   for(const [key,value] of new URLSearchParams(search))
+     if(['range','end','all',...filtersByPage[page]].includes(key))kept.append(key,value);
+   return '?'+kept.toString();
+ }
  const state=parseObservationSearch(search);delete state.cursor;state.page=1;delete state.destination;delete state.policy;delete state.decision;
  if(kind!=='environment'){delete state.api;delete state.app;}return serializeObservationSearch(state);
 }

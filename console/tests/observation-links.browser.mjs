@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {join} from 'node:path';
+import {after, before, test} from 'node:test';
+
+const {chromium} = createRequire(process.env.WEBAPI_PLAYWRIGHT_PACKAGE)('playwright');
+const dist = process.env.WEBAPI_CONSOLE_DIST;
+const origin = 'http://127.0.0.1/observability/';
+const api = 'caec1d01-a1cc-44ef-b495-19b8a6f5a9ba';
+const end = '2026-11-01T02:00:00.000Z';
+const trace = '1234567890abcdef1234567890abcdef';
+const button = (page, name) => page.getByRole('button', {name, exact:true});
+const params = page => new URL(page.url()).searchParams;
+let browser;
+before(async () => { browser = await chromium.launch({executablePath:process.env.WEBAPI_CHROMIUM_EXECUTABLE}); });
+after(async () => { await browser?.close(); });
+
+async function fixture(t) {
+  const page = await browser.newPage();
+  const requests = [], errors = [];
+  t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
+  page.setDefaultTimeout(6000);
+  page.on('pageerror', error => errors.push(error.message));
+  await page.clock.install();
+  await page.route('**/*', route => {
+    const {pathname, searchParams:q} = new URL(route.request().url());
+    const reply = json => route.fulfill({json});
+    if (!pathname.startsWith('/api/v1/')) return route.fulfill({path:join(dist, pathname.startsWith('/assets/') ? pathname.slice(1) : 'index.html')});
+    if (pathname === '/api/v1/auth/me') return reply({id:'reader', username:'reader', displayName:'读者',
+      permissions:['metrics.read','log.read','trace.read'], scopes:[{scope:{organizationId:'org'}, accessMode:'read_only'}]});
+    if (pathname === '/api/v1/scope-tree') return reply({organizations:[{id:'org', name:'组织'}],
+      projects:[{id:'proj', organizationId:'org', name:'项目'}], environments:[{id:'dev', projectId:'proj', name:'测试'}]});
+    if (!pathname.startsWith('/api/v1/observability/')) return route.fulfill({status:404});
+    const path = pathname.slice('/api/v1/observability/'.length);
+    requests.push({path, q});
+    if (path === 'logs/export') return route.fulfill({body:'time\r\n', headers:{'Content-Type':'text/csv',
+      'X-WebApi-Export-Rows':'0', 'X-WebApi-Export-Truncated':'false', 'X-WebApi-Source-State':'NoData'}});
+    if (path.startsWith('traces/')) return route.fulfill({status:404, json:{detail:'NoTrace'}});
+    const range = {start:q.get('start'), end:q.get('end')};
+    const data = path.endsWith('metrics') ? {kpis:[], trends:{}, groups:[], totalGroups:0, page:1, pageSize:50, nodeHealth:[]}
+      : {items:[], nextCursor:q.has('cursor') ? null : 'next', truncated:false};
+    return reply({data, range, observedAt:range.end, coverage:{complete:true, missingNodes:[], truncated:false}, sourceState:'Available', sampling:null});
+  });
+  async function expectRequest(path, action) {
+    const waiting = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/observability/' + path);
+    const [response] = await Promise.all([waiting, action()]);
+    assert.equal(response.status(), 200);
+    return new URL(response.url()).searchParams;
+  }
+  return {page, requests, expectRequest};
+}
+
+for (const [path, key, bad, label, good, field] of [
+  ['logs','trace','1234','筛选 TraceId',trace,'traceId'],
+  ['traces','trace','1234','筛选 TraceId',trace,'traceId'],
+  ['logs','status','50x','筛选 HTTP 状态','5xx','status']
+]) test(path + ' blocks malformed ' + key + ' across reload and history until explicitly corrected', async t => {
+  const {page, requests, expectRequest} = await fixture(t);
+  const input = page.getByLabel(label);
+  const invalid = async () => {
+    await page.locator('main h1').waitFor();
+    await page.locator('main [role=alert]').waitFor();
+    await page.clock.fastForward(31_000);
+    await page.waitForLoadState('networkidle');
+    assert.deepEqual(requests.map(r => r.path), []);
+    assert.equal(params(page).get(key), bad);
+    assert.equal(await input.inputValue(), bad);
+    if (path === 'logs') assert.ok(await button(page, '导出当前查询').isDisabled());
+  };
+  await page.goto(origin + path + '?api=' + api + '&' + key + '=' + bad);
+  await invalid();
+  await page.reload();
+  await invalid();
+  await input.fill(good);
+  if (path === 'logs') assert.ok(await button(page, '导出当前查询').isDisabled());
+  const q = await expectRequest(path, () => button(page, path === 'logs' ? '查询日志' : '查询链路').click());
+  assert.equal(q.get(field), good);
+  assert.equal(q.get('apiId'), api);
+  if (path === 'logs') {
+    const exported = await expectRequest('logs/export', () => button(page, '导出当前查询').click());
+    assert.equal(exported.get(field), good);
+    assert.equal(exported.get('apiId'), api);
+  } else {
+    // A corrected trace automatically opens its detail after the list response.
+    await page.getByText(/NoTrace · 未找到/).first().waitFor();
+    assert.deepEqual(requests.map(r => r.path), ['traces', 'traces/' + trace]);
+  }
+  requests.length = 0;
+  await page.goBack();
+  await invalid();
+  const forward = await expectRequest(path, () => page.goForward());
+  assert.equal(forward.get(field), good);
+});
+
+for (const key of ['api', 'app', 'destination']) test('metrics blocks bad ' + key + ' until reset', async t => {
+  const {page, requests, expectRequest} = await fixture(t);
+  await page.goto(origin + 'metrics?range=6h&end=' + end + '&' + key + '=bad');
+  await page.locator('main h1').waitFor();
+  await page.clock.fastForward(31_000);
+  await page.waitForLoadState('networkidle');
+  assert.equal(requests.length, 0);
+  assert.equal(params(page).get(key), 'bad');
+  await page.locator('main [role=alert]').waitFor();
+  const q = await expectRequest('metrics', () => button(page, '重置筛选').click());
+  assert.equal(q.get('end'), end);
+  assert.equal(params(page).has(key), false);
+});
+
+test('metrics keeps valid application and destination constraints on refresh', async t => {
+  const {page, expectRequest} = await fixture(t);
+  const destination = '4faffe6d-41bf-49f0-8577-451aa22d24be';
+  const initial = await expectRequest('metrics', () => page.goto(origin + 'metrics?app=' + api + '&destination=' + destination));
+  const refreshed = await expectRequest('metrics', () => button(page, '刷新窗口').click());
+  for (const q of [initial, refreshed]) {
+    assert.equal(q.get('applicationId'), api);
+    assert.equal(q.get('destinationId'), destination);
+  }
+});
+
+test('reset is required before querying with an unknown decision', async t => {
+  const {page, requests, expectRequest} = await fixture(t);
+  await page.goto(origin + 'logs?decision=Unlisted&end=' + end);
+  await page.locator('main h1').waitFor();
+  await page.waitForLoadState('networkidle');
+  assert.equal(requests.length, 0);
+  assert.ok(await button(page, '导出当前查询').isDisabled());
+  await page.locator('main [role=alert]').waitFor();
+  const q = await expectRequest('logs', () => button(page, '重置筛选').click());
+  assert.equal(q.has('policyDecision'), false);
+  assert.equal(params(page).has('decision'), false);
+  assert.equal(q.get('end'), end);
+});
+
+for (const [path, search] of [
+  ['logs','trace=' + '0'.repeat(32)], ['logs','duration=200&maxDuration=100'],
+  ['traces','outcome=Failed'], ['logs','duration=oops'], ['metrics','end=invalid'],
+  ['logs','status=200&status=50x'], ['logs','keyword=' + 'x'.repeat(257)]
+]) test(path + ' requires correction or reset for ' + search.slice(0, 32), async t => {
+  const {page, requests, expectRequest} = await fixture(t);
+  await page.goto(origin + path + '?' + search);
+  await page.locator('main h1').waitFor();
+  await page.waitForLoadState('networkidle');
+  assert.equal(requests.length, 0);
+  if (path === 'logs') assert.ok(await button(page, '导出当前查询').isDisabled());
+  await page.locator('main [role=alert]').waitFor();
+  const q = await expectRequest(path, () => button(page, '重置筛选').click());
+  assert.ok(q.get('end'));
+  for (const key of ['status','traceId','outcome','minDurationMs','maxDurationMs','keyword']) assert.ok(!q.has(key));
+});
+
+test('an invalid edit cannot export the previously applied query', async t => {
+  const {page, expectRequest} = await fixture(t);
+  await expectRequest('logs', () => page.goto(origin + 'logs?status=5xx&end=' + end));
+  await page.waitForLoadState('networkidle');
+  const exportButton = button(page, '导出当前查询');
+  assert.ok(await exportButton.isEnabled());
+  await page.getByLabel('筛选 HTTP 状态').fill('50x');
+  assert.ok(await exportButton.isDisabled());
+  await page.locator('main form [role=alert]').waitFor();
+  await page.getByLabel('筛选 HTTP 状态').fill('503');
+  await page.locator('main form [role=alert]').waitFor({state:'detached'});
+});
