@@ -15,8 +15,11 @@ export function Shell({children,path}:{children:ReactNode;path:string}){const{us
   if(/^\/clusters\/[^/]+/.test(path))navigate('/clusters',true);
   else if(kind==='organization'&&/^\/applications\/[^/]+/.test(path))navigate('/applications',true);
   else if(kind!=='environment'&&path.startsWith('/apis/')&&['detail','wizard'].includes(apiRoute(path).kind))navigate('/apis',true);
-  else if(kind!=='environment'&&path.startsWith('/observability/apis/'))navigate('/observability/metrics'+resetObservationScopeSearch(location.search,kind),true);
-  else if(path.startsWith('/observability/'))navigate(path+(path==='/observability/alerts'?resetAlertScopeSearch(location.search):resetObservationScopeSearch(location.search,kind)),true);
+  else if(kind!=='environment'&&path.startsWith('/observability/apis/'))navigate('/observability/metrics'+resetObservationScopeSearch(location.search,kind,'metrics'),true);
+  else if(path.startsWith('/observability/')){
+    const page=path==='/observability/logs'?'logs':path==='/observability/traces'?'traces':'metrics';
+    navigate(path+(path==='/observability/alerts'?resetAlertScopeSearch(location.search):resetObservationScopeSearch(location.search,kind,page)),true);
+  }
  };
  function selectScope(scope:Scope,url?:string){
   const available=tree.organizations.some(o=>o.id===scope.organizationId)

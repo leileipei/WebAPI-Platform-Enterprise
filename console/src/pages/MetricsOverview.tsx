@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react';import {IconChartLine,IconActivity,IconClock,IconAlertTriangle,IconArrowUpRight,IconRefresh} from '@tabler/icons-react';
 import {useWorkspace,Link,navigate} from '../Shell';import {useSession} from '../auth/SessionProvider';import {ApiError} from '../api/client';import {loadMetrics,type MetricsDto,type ObservationEnvelope,type MetricValue} from '../api/observability';
-import {parseObservationSearch,serializeObservationSearch,observationRange,createObservationGate,metricDisplay,type ObservationSearch} from '../observability/query-state.mjs';import {TrendChart} from '../observability/TrendChart';import {SourceNotice,sourceNames} from '../observability/SourceNotice';
+import {readObservationLink,serializeObservationSearch,observationRange,createObservationGate,metricDisplay,type ObservationSearch} from '../observability/query-state.mjs';import {TrendChart} from '../observability/TrendChart';import {SourceNotice,sourceNames} from '../observability/SourceNotice';
 import {ClusterHealthTable} from '../observability/ClusterHealthTable';
 import {observationErrorLabel} from '../observability/investigation-state.mjs';
 const metricNames:Record<string,string>={request_count:'请求总数',request_rps:'平均吞吐 RPS',success_ratio:'请求成功率',error_4xx_count:'4xx 请求',error_4xx_ratio:'4xx 占比',error_5xx_count:'5xx 请求',error_5xx_ratio:'5xx 占比',latency_p50_ms:'P50 延迟',latency_p95_ms:'P95 延迟',latency_p99_ms:'P99 延迟',unhealthy_destinations:'异常后端目标',cancelled_count:'客户端取消',circuit_rejected_count:'熔断拒绝请求',rate_limit_store_unavailable_count:'限流存储故障请求',rate_limited_count:'限流拒绝请求数'};
@@ -10,22 +10,27 @@ const primary=['request_count','request_rps','success_ratio','latency_p95_ms','e
 const policyMetrics=['circuit_rejected_count','rate_limit_store_unavailable_count'];
 const policyStates={...sourceNames,NoData:'暂无策略样本'};
 export function MetricsOverview({apiId,search}:{apiId?:string;search:string}){
- const ws=useWorkspace(),session=useSession(),query=parseObservationSearch(search),gate=useRef(createObservationGate());
+ const ws=useWorkspace(),session=useSession(),{query,invalid}=readObservationLink(search,'metrics'),gate=useRef(createObservationGate());
  const selectedApi=apiId||query.api;
  const scope={organizationId:ws.organizationId,projectId:ws.projectId,environmentId:query.all?null:ws.environmentId,allAccessibleEnvironments:!!query.all};
  const allowed=!!ws.projectId&&!session.error&&(query.all?session.user?.permissions.includes('metrics.read'):session.can('metrics.read',ws.scope));
- const authority=JSON.stringify([session.user?.id,session.user?.permissions,session.user?.scopes,session.error]);const identity=JSON.stringify([scope,query,apiId,authority]);
+ const authority=JSON.stringify([session.user?.id,session.user?.permissions,session.user?.scopes,session.error]);const identity=JSON.stringify([scope,query,invalid,apiId,authority]);
  const[result,setResult]=useState<{identity:string;data?:ObservationEnvelope<MetricsDto>;error:string;errorStatus?:number;loading:boolean}>({identity:'',error:'',loading:false}),[tick,setTick]=useState(0);
  const path=apiId?`/observability/apis/${apiId}`:'/observability/metrics';
  function update(patch:Partial<ObservationSearch>){navigate(path+serializeObservationSearch({...query,...patch,end:patch.end??query.end??new Date().toISOString(),cursor:undefined,page:patch.page??1}));}
- useEffect(()=>{if(!query.end)navigate(path+serializeObservationSearch({...query,end:new Date().toISOString()}),true);},[search,path]);
+ useEffect(()=>{if(!invalid&&!query.end)navigate(path+serializeObservationSearch({...query,end:new Date().toISOString()}),true);},[search,path]);
  useEffect(()=>{const timer=setInterval(()=>setTick(t=>t+1),30_000);return()=>clearInterval(timer);},[]);
  useEffect(()=>{
-  const request=gate.current.begin(JSON.stringify([scope,authority]),query.cursor);setResult({identity,error:'',loading:!!allowed&&!!query.end});
-  if(!allowed||!query.end)return()=>request.controller.abort();
+  const request=gate.current.begin(JSON.stringify([scope,authority]),query.cursor);setResult({identity,error:'',loading:!!allowed&&!invalid&&!!query.end});
+  if(!allowed||invalid||!query.end)return()=>request.controller.abort();
   const range=observationRange(query);void loadMetrics(scope,range,{apiId:selectedApi,applicationId:query.app,destinationId:query.destination,groupBy:query.group,sortBy:query.sort,page:query.page,pageSize:50},request.signal).then(data=>{if(gate.current.isCurrent(request))setResult({identity,data,error:'',loading:false});}).catch(e=>{if(gate.current.isCurrent(request))setResult({identity,error:e instanceof ApiError&&[401,403,404].includes(e.status)?'数据范围或权限已失效，指标已清除。':(e as Error).message,errorStatus:e instanceof ApiError?e.status:undefined,loading:false});});
   return()=>request.controller.abort();
  },[identity,tick,allowed]);
+ if(invalid)return <>
+  <div className="page-head"><h1>{apiId?'API 监控详情':'监控总览'}</h1></div>
+  <div className="error" role="alert">监控链接中的筛选条件无效或重复，请更正链接或重置筛选。</div>
+  <button className="btn" onClick={()=>update({api:undefined,app:undefined,destination:undefined})}>重置筛选</button>
+ </>;
  const current=result.identity===identity&&allowed?result:undefined,envelope=current?.data,data=envelope?.data;const value=(key:string):MetricValue|undefined=>data?.kpis.find(k=>k.metric===key);
  const projectScope={organizationId:ws.organizationId,projectId:ws.projectId};
  const singleEnvironment=!!ws.environmentId&&!query.all;

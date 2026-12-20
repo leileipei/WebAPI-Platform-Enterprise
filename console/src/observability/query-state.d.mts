@@ -6,7 +6,9 @@ export type ObservationRequest={signal:AbortSignal;cursor?:string;controller:Abo
 export function createObservationGate():{begin(scope:string,cursor?:string):ObservationRequest;isCurrent(request:ObservationRequest):boolean;dispose():void};
 export function metricDisplay(metric:{value:number|null;unit:string;state?:string}):string;
 export function chartSegments(points:{time:string;value:number|null}[]):{time:string;value:number}[][];
-export function resetObservationScopeSearch(search:string,kind:string):string;
+type ObservationPage='logs'|'traces'|'metrics';
+export function resetObservationScopeSearch(search:string,kind:string,page?:ObservationPage):string;
 export const observationIdPattern:string;
-export function hasInvalidObservationId(query:ObservationSearch):boolean;
-export function investigationSearch(search:string,kind:'logs'|'traces'):ObservationSearch;
+export const policyDecisions:readonly string[];
+export function hasInvalidObservationFilter(query:ObservationSearch):boolean;
+export function readObservationLink(search:string,kind:ObservationPage):{query:ObservationSearch;resetRequired:boolean;invalid:boolean};
