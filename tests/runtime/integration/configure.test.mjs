@@ -8,7 +8,7 @@ import {configureRuntime} from '../../../scripts/runtime/configure.mjs';
 import {inspectResources} from '../../../scripts/runtime/docker.mjs';
 import {loadState} from '../../../scripts/runtime/state.mjs';
 import {getRuntimeStatus} from '../../../scripts/runtime/status.mjs';
-import {withInstallationAdmin, withInstalledFixture} from './fixture.mjs';
+import {installedContext, withInstallationAdmin, withInstalledFixture} from './fixture.mjs';
 
 test('real environment binding is repeatable and unknown environment cannot recreate services', async () => {
   const projectName = 'webapi-enterprise-local-test-' + randomUUID();
@@ -26,6 +26,16 @@ test('real environment binding is repeatable and unknown environment cannot recr
       let status = await getRuntimeStatus(state, {directory});
       assert.equal(status.phase, 'Registered');
       assert.equal(status.nodes.length, 2);
+      const ctx = await installedContext(directory, state);
+      await ctx.compose('pause', 'worker');
+      try {
+        const paused = await getRuntimeStatus(state, {directory});
+        assert.equal(paused.phase, 'Degraded');
+        assert.equal(paused.services.find(s => s.name === 'worker').state, 'paused');
+      } finally {
+        await ctx.compose('unpause', 'worker');
+      }
+      assert.equal((await getRuntimeStatus(state, {directory})).phase, 'Registered');
       const containerIds = async () => (await inspectResources(state)).filter(r => r.Kind === 'container').map(r => r.Id).sort();
       const before = await containerIds();
       await configureRuntime(state, options, {directory});

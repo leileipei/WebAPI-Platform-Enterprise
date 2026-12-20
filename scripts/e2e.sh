@@ -12,7 +12,8 @@ export WEBAPI_ENVIRONMENT_ID
 WEBAPI_ENVIRONMENT_ID=$("$NODE" -e 'console.log(crypto.randomUUID())')
 mkdir -p .runtime/e2e
 mkdir -m 700 "$WEBAPI_E2E_DIRECTORY"
-compose(){ docker compose -f deploy/compose.e2e.yml "$@"; }
+compose_args=(-f deploy/compose.e2e.yml)
+compose(){ docker compose "${compose_args[@]}" "$@"; }
 cleanup() {
   local run_status=$? cleanup_status=0
   trap - EXIT
@@ -44,8 +45,5 @@ if [ "${1:-}" = '--browser' ]; then
   touch .runtime/browser-e2e.wait
   while [ -f .runtime/browser-e2e.wait ]; do sleep 2; done
 fi
-# These five scenarios consume receipts from their own stacks (see console-ci-phase1.md).
-# The core stack runs every other test, including untagged tests added to the SDK project.
-core_scenarios='Scenario!=Observability&Scenario!=Sso&Scenario!=Settings&Scenario!=Policies&Scenario!=NetworkPolicies'
-compose run --rm -e WEBAPI_E2E_OWNER -e WEBAPI_SOURCE_REVISION sdk dotnet test tests/WebApi.EndToEnd.Tests/WebApi.EndToEnd.Tests.csproj -c Release --filter "$core_scenarios"
+"$NODE" scripts/contracts/check-e2e.mjs core "${compose_args[@]}"
 "$NODE" scripts/e2e-faults.mjs

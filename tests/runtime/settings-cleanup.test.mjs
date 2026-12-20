@@ -65,6 +65,15 @@ if (a[0] === 'ps' || a[0] === 'volume' && a[1] === 'ls') {
   setTimeout(() => process.exit(0), 2500);
 } else if (a[0] === 'compose' && a.includes('port')) {
   console.log('127.0.0.1:1');
+} else if (a[0] === 'compose' && a.includes('WEBAPI_E2E_COMPLETION=1')) {
+  if (!a.includes('Scenario=Settings') || !a.includes('scripts/contracts/run-with-completion.sh')) process.exit(81);
+  const receipt = a.find(value => value.endsWith(':/contract-completion.json'));
+  const runOwner = a.find(value => value.startsWith('WEBAPI_CONTRACT_TEST_OWNER=')).split('=')[1];
+  fs.writeFileSync(receipt.split(':')[0], JSON.stringify({
+    owner: runOwner, completed: true, passed: 1, executed: 1, failed: 0, skipped: 0,
+    passedTests: [mode === 'wrong-case' ? 'Other.Unrelated'
+      : 'WebApi.EndToEnd.Tests.SystemSettingsLoopTests.SettingsChangeRequiresNormalPublishToReachBothGateways'],
+  }));
 } else if (a[0] === 'image' && a[1] === 'inspect') {
   const hash = crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, 'build/source-manifest.json'))).digest('hex');
   console.log(JSON.stringify([{Id:'synthetic-image',Config:{Labels:{'com.webapi.settings.source-manifest':hash}}}]));
@@ -161,6 +170,20 @@ for (const phase of ['during credential generation', 'before Compose']) {
     assert.ok(failure.cleanup.containersRemaining == null && failure.cleanup.volumesRemaining == null);
   });
 }
+
+test('settings E2E rejects an unrelated passing case and still cleans up', t => {
+  const root = fixture(t);
+  addBuild(root);
+  const r = cli(root, ['scripts/settings/acceptance.mjs'], 'wrong-case');
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /Missing or invalid VSTest completion/);
+  const failure = read(path.join(publicDir(root), 'last-failure.json'));
+  const directory = path.join(root, '.runtime', failure.project);
+  assert.deepEqual(remaining(directory), []);
+  assert.equal(fs.existsSync(path.join(directory, 'completion.json')), false);
+  assert.equal(fs.existsSync(path.join(publicDir(root), 'verification.json')), false);
+  assert.equal(failure.cleanup.secretsRemaining, 0);
+});
 
 for (const phase of ['success','scenario and teardown failure','cleanup failure after scenario success']) {
   test('settings acceptance measures credentials after Compose on ' + phase, t => {

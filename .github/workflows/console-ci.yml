@@ -30,21 +30,13 @@ jobs:
           persist-credentials: false
 
       - name: Test local diagnostic helpers
-        run: python3 -B -m unittest discover -s tests/local_diagnostics -p 'test_*.py' -v
+        run: python3 -IB scripts/check-python-tests.py tests/local_diagnostics
 
       - name: Test witness continuity and legacy observations
-        run: python3 -B -m unittest discover -s tools/WitnessLabAuthority -p 'test_*.py' -v
+        run: python3 -IB scripts/check-python-tests.py tools/WitnessLabAuthority
 
       - name: Test cold backup and recovery handoff
-        run: |
-          python3 -IB - <<'PY'
-          import unittest
-
-          suite = unittest.defaultTestLoader.discover('tools/ColdBackup', pattern='test_*.py')
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if not result.testsRun or result.skipped or not result.wasSuccessful():
-              raise SystemExit('Cold backup tests must run and pass without skips.')
-          PY
+        run: python3 -IB scripts/check-python-tests.py tools/ColdBackup
 
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -64,7 +56,8 @@ jobs:
         env:
           WEBAPI_TEST_RETENTION_ROOT: ${{ runner.temp }}/webapi-lifecycle
         run: >-
-          node --test
+          node scripts/check-node-tests.mjs
+          tests/runtime/test-gates.test.mjs
           tests/contracts/runner.test.mjs
           tests/contracts/legacy-entry.test.mjs
           tests/network-policies/protection-window.test.mjs
@@ -75,6 +68,7 @@ jobs:
           tests/delivery/reviewed-cleanup.test.mjs
           tests/delivery/reviewed-cleanup-execution.test.mjs
           tests/runtime/console-release.test.mjs
+          tests/runtime/status.test.mjs
           tests/runtime/restore-storage-budget.test.mjs
           tests/runtime/restore-acceptance-entrypoints.test.mjs
           tests/runtime/restore-quota-provider.test.mjs
@@ -108,7 +102,7 @@ jobs:
         run: npm install --global pnpm@11.25.0 --ignore-scripts --no-audit --no-fund
 
       - name: Test core package CLI
-        run: python3 -B -m unittest discover -s tests/packaging -v
+        run: python3 -IB scripts/check-python-tests.py tests/packaging
 
       - name: Install locked dependencies
         run: pnpm --dir console install --frozen-lockfile

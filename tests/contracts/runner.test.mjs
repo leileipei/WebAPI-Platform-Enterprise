@@ -143,13 +143,13 @@ async function run(t, {fault = '', exit = 0, mode = 'domain', split = '0', args 
       if (mount && fault !== 'missing') {
         const destination = mount.slice(0, -':/contract-completion.json'.length);
         if (path.dirname(destination) !== dir || (fs.statSync(destination).mode & 0o777) !== 0o600) process.exit(91);
-        let report = {owner, completed: true, executed: 12, passed: 11, skipped: 1, failed: 0};
-        if (fault === 'all-passed') Object.assign(report, {passed: 12, skipped: 0});
+        let report = {owner, completed: true, executed: 12, passed: 12, skipped: 0, failed: 0};
+        if (fault === 'partial-skip') Object.assign(report, {passed: 11, skipped: 1});
         if (fault === 'old') report.owner = '00000000-0000-4000-8000-000000000000';
         if (fault === 'interrupted') report.completed = false;
         if (fault === 'empty') Object.assign(report, {executed: 0, passed: 0, skipped: 0});
         if (fault === 'only-skips') Object.assign(report, {executed: 1, passed: 0, skipped: 1});
-        if (fault === 'failed') Object.assign(report, {failed: 1, passed: 10});
+        if (fault === 'failed') Object.assign(report, {failed: 1, passed: 11});
         if (fault === 'inconsistent') report.executed = 20;
         if (fault === 'missing-field') delete report.failed;
         fs.writeFileSync(destination, fault === 'corrupt' ? '{"owner":' : JSON.stringify(report));
@@ -218,7 +218,7 @@ for (const [fault, status, volumes] of [['held-cache', 3, 1], ['changed-owner', 
   });
 }
 
-for (const fault of ['missing', 'empty', 'old', 'interrupted', 'only-skips', 'failed', 'corrupt', 'missing-field', 'inconsistent']) {
+for (const fault of ['missing', 'empty', 'old', 'interrupted', 'only-skips', 'partial-skip', 'failed', 'corrupt', 'missing-field', 'inconsistent']) {
   test(`a zero SDK exit with ${fault} VSTest results fails the contract check`, async t => {
     const r = await run(t, {fault});
     assert.notEqual(r.status, 0, r.stderr);
@@ -345,7 +345,7 @@ test('database grouping rejects non-integration suites and invalid values before
 test('integration parts select complementary VSTest filters, including tests in new namespaces', async t => {
   const filters = [];
   for (const part of ['a-n', 'other']) {
-    const r = await run(t, {mode: 'integration', split: '1', part, args: [], fault: 'all-passed'});
+    const r = await run(t, {mode: 'integration', split: '1', part, args: []});
     assert.equal(r.status, 0, r.stderr);
     const sdk = r.calls.find(a => a[0] === 'compose' && a.includes('run'));
     assert.equal(sdk.at(-2), '--filter');
@@ -372,7 +372,7 @@ test('integration parts reject invalid selection and extra filters before starti
 });
 
 test('integration parts reject a completion that includes skipped tests and still clean up', async t => {
-  const r = await run(t, {mode: 'integration', part: 'other', args: []});
+  const r = await run(t, {mode: 'integration', part: 'other', args: [], fault: 'partial-skip'});
   assert.equal(r.status, 3);
   assert.deepEqual(r.remaining, []);
 });
