@@ -1,6 +1,23 @@
 import {waitPipelineReadyForEvidence,waitPipelineStageOrder} from './pipeline-stage-wait.mjs';
 import assert from 'node:assert/strict';import {currentStage,recordStageTests,acceptStageTests,prepareStagePromotion,publishStage} from './pipeline-scenario.mjs';import {until} from '../runtime/acceptance-scenario.mjs';
 import {pipelineAttemptTimeoutSql} from './pipeline-fault-clock.mjs';
+import {boundEnvironmentQuery, gatewayPhase} from '../runtime/status.mjs';
+
+async function checkMaintenancePhase(c, group, expected, sequence) {
+  assert.equal(group.kind, 'Middle');
+  assert(c.state.projectName.startsWith('webapi-enterprise-local-test-'));
+  const query = boundEnvironmentQuery(group.environmentId, group.order);
+  const {stdout} = await c.ctx.compose('exec','-T','postgres','psql','-U','webapi','-d','webapi','-At','-v','ON_ERROR_STOP=1','-c',query);
+  const result = JSON.parse(stdout);
+  assert.equal(result.environmentStatus, 'Active');
+  assert.equal(result.nodes.length, 2);
+  assert(result.nodes.every(n=>n.desiredSequence===sequence));
+  if (expected==='Degraded') assert(result.nodes.every(n=>n.confirmationIssue==='NoSuccessfulRelease'));
+  const phase = gatewayPhase(result);
+  assert.equal(phase, expected);
+  return phase;
+}
+
 export async function runPipelineFaults(c,{stopAfterConcurrent=false}={}){
  const results=[],admin=c.s.admin,post=async(url,body)=>{const guarded=/\/(pause|resume|cancel|reopen)$/.test(url),row=guarded?await admin.request(url.slice(0,url.lastIndexOf('/'))):null;return admin.request(url,{method:'POST',body,...(guarded?{headers:{'If-Match':`"${row.revision}"`}}:{})});},start=()=>post('/release-pipeline-runs',{pipelineVersionId:c.version.id,rootArtifactId:c.artifact.id}),cancel=run=>post('/release-pipeline-runs/'+run.id+'/cancel',{comment:'结束受控故障验收'});
  c.pipelineProof.faults=results;
@@ -46,9 +63,15 @@ export async function runPipelineFaults(c,{stopAfterConcurrent=false}={}){
  await post('/release-pipeline-run-stages/'+stage.id+'/reopen',{comment:'排队撤权故障处理后人工开启新尝试'});stage=await currentStage(c,run.id);p=await prepareStagePromotion(c,stage);const group=c.groups.find(g=>g.environmentId===stage.environmentId);await c.ctx.compose('pause',group.services[1]);pausedGateway=group.services[1];
  await post('/releases/'+p.targetReleaseId+'/publish');const partial=await until(()=>admin.request('/releases/'+p.targetReleaseId),r=>r.state==='Publishing'&&r.targets.filter(t=>t.acknowledged).length===1,90);const partialSnapshot=(await admin.request('/environments/'+stage.environmentId+'/snapshots')).items.find(x=>x.configVersion===partial.targetConfigVersion);assert.match(partialSnapshot?.payloadHash??'',/^[a-f0-9]{64}$/);
  await verify('workerRestart',async()=>{await c.ctx.compose('restart','worker');const same=await admin.request('/releases/'+partial.id);assert.equal(same.deploymentSequence,partial.deploymentSequence);return {releaseId:same.id,deploymentSequence:same.deploymentSequence};});
- await verify('stageTimeoutPartialAck',async()=>{stage=await currentStage(c,run.id);await expire(stage);await until(()=>admin.request('/release-pipeline-runs/'+run.id),r=>r.status==='TimedOut');const status=await rejection(post('/release-pipeline-run-stages/'+stage.id+'/reopen',{comment:'Publishing 不可重开'}),409),failed=await until(()=>admin.request('/releases/'+partial.id),r=>r.state==='Failed',180);assert.equal(failed.targets.filter(t=>t.acknowledged).length,1);return {releaseId:failed.id,status,partialAcknowledgments:1};});
- await verify('lateAck',async()=>{await c.ctx.compose('unpause',group.services[1]);pausedGateway=null;const late=await until(()=>admin.request('/releases/'+partial.id),r=>r.state==='Failed'&&r.targets.every(t=>t.acknowledged),90),nodes=(await admin.request('/environments/'+stage.environmentId+'/gateway-nodes')).items;assert(late.targets.every(t=>nodes.find(n=>n.id===t.nodeId)?.instanceId===t.instanceId));return {releaseId:late.id,status:late.state,acknowledgments:2,frozenInstancesPreserved:true};});
- await verify('exactRetry',async()=>{await post('/release-pipeline-run-stages/'+stage.id+'/reopen',{comment:'人工重开相同快照字节的恢复重试'});stage=await waitPipelineReadyForEvidence(()=>currentStage(c,run.id));const retry=await admin.request('/releases/'+stage.actualReleaseId);assert.equal(retry.recoveryOf,partial.id);assert.equal(retry.targetConfigVersion,partial.targetConfigVersion);assert(retry.deploymentSequence>partial.deploymentSequence&&retry.targets.every(t=>t.acknowledged));const hashes=(await admin.request('/environments/'+stage.environmentId+'/snapshots')).items;const snapshot=hashes.find(s=>s.configVersion===retry.targetConfigVersion);assert.equal(snapshot?.payloadHash,partialSnapshot.payloadHash);assert.equal(retry.candidateHash,partial.candidateHash);return {releaseId:retry.id,recoveryOf:partial.id,configVersion:retry.targetConfigVersion,sequence:retry.deploymentSequence,snapshotHash:snapshot.payloadHash,originalSnapshotHash:partialSnapshot.payloadHash,candidateHash:retry.candidateHash};});
+ await verify('stageTimeoutPartialAck',async()=>{stage=await currentStage(c,run.id);await expire(stage);await until(()=>admin.request('/release-pipeline-runs/'+run.id),r=>r.status==='TimedOut');const status=await rejection(post('/release-pipeline-run-stages/'+stage.id+'/reopen',{comment:'Publishing 不可重开'}),409),failed=await until(()=>admin.request('/releases/'+partial.id),r=>r.state==='Failed',180);assert.equal(failed.targets.filter(t=>t.acknowledged).length,1);
+  const maintenancePhase=await checkMaintenancePhase(c,group,'Degraded',partial.deploymentSequence);
+  return {maintenancePhase,releaseId:failed.id,status,partialAcknowledgments:1};});
+ await verify('lateAck',async()=>{await c.ctx.compose('unpause',group.services[1]);pausedGateway=null;const late=await until(()=>admin.request('/releases/'+partial.id),r=>r.state==='Failed'&&r.targets.every(t=>t.acknowledged),90),nodes=(await admin.request('/environments/'+stage.environmentId+'/gateway-nodes')).items;assert(late.targets.every(t=>nodes.find(n=>n.id===t.nodeId)?.instanceId===t.instanceId));
+  const maintenancePhase=await checkMaintenancePhase(c,group,'Degraded',partial.deploymentSequence);
+  return {maintenancePhase,releaseId:late.id,status:late.state,acknowledgments:2,frozenInstancesPreserved:true};});
+ await verify('exactRetry',async()=>{await post('/release-pipeline-run-stages/'+stage.id+'/reopen',{comment:'人工重开相同快照字节的恢复重试'});stage=await waitPipelineReadyForEvidence(()=>currentStage(c,run.id));const retry=await admin.request('/releases/'+stage.actualReleaseId);assert.equal(retry.recoveryOf,partial.id);assert.equal(retry.targetConfigVersion,partial.targetConfigVersion);assert(retry.deploymentSequence>partial.deploymentSequence&&retry.targets.every(t=>t.acknowledged));const hashes=(await admin.request('/environments/'+stage.environmentId+'/snapshots')).items;const snapshot=hashes.find(s=>s.configVersion===retry.targetConfigVersion);assert.equal(snapshot?.payloadHash,partialSnapshot.payloadHash);assert.equal(retry.candidateHash,partial.candidateHash);
+  const maintenancePhase=await checkMaintenancePhase(c,group,'Ready',retry.deploymentSequence);
+  return {maintenancePhase,releaseId:retry.id,recoveryOf:partial.id,configVersion:retry.targetConfigVersion,sequence:retry.deploymentSequence,snapshotHash:snapshot.payloadHash,originalSnapshotHash:partialSnapshot.payloadHash,candidateHash:retry.candidateHash};});
  await post('/release-pipeline-run-stages/'+stage.id+'/materialize-artifact');const old=await admin.request('/release-pipeline-run-stages/'+stage.id+'/verification-context');
  await verify('reopenSucceeded',async()=>{stage=await currentStage(c,run.id);await expire(stage);await until(()=>admin.request('/release-pipeline-runs/'+run.id),r=>r.status==='TimedOut');await post('/release-pipeline-run-stages/'+stage.id+'/reopen',{comment:'相同成功部署重新开启独立证据窗口'});const fresh=await admin.request('/release-pipeline-run-stages/'+stage.id+'/verification-context');assert.notEqual(fresh.contextHash,old.contextHash);assert.equal(fresh.releaseId,old.releaseId);return {stageId:stage.id,previousAttemptId:old.currentAttemptId,currentAttemptId:fresh.currentAttemptId};});
  await verify('staleEditor',async()=>({status:await rejection(post('/release-pipeline-run-stages/'+stage.id+'/verifications',{expectedContextHash:old.contextHash,evidence:{type:'InterfaceFunction',result:'Passed',startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),comment:'旧表单不可复用'}}),409)}));

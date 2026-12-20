@@ -52,6 +52,9 @@ jobs:
           fi
           /usr/bin/getfacl --version
 
+      - name: Test runtime readiness against isolated PostgreSQL
+        run: node scripts/check-node-tests.mjs --serial tests/runtime-integration/status-query.mjs
+
       - name: Test acceptance runners and restore safeguards
         env:
           WEBAPI_TEST_RETENTION_ROOT: ${{ runner.temp }}/webapi-lifecycle
