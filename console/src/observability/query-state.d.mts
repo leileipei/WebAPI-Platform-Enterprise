@@ -9,5 +9,6 @@ export function chartSegments(points:{time:string;value:number|null}[]):{time:st
 type ObservationPage='logs'|'traces'|'metrics';
 export function resetObservationScopeSearch(search:string,kind:string,page?:ObservationPage):string;
 export const observationIdPattern:string;
+export const policyDecisions:readonly string[];
 export function hasInvalidObservationFilter(query:ObservationSearch):boolean;
 export function readObservationLink(search:string,kind:ObservationPage):{query:ObservationSearch;resetRequired:boolean;invalid:boolean};

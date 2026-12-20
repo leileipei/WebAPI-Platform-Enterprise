@@ -65,3 +65,12 @@ test('an explicitly empty resource ID remains blocked and duplicate all cannot s
    assert.ok(!link.query.all);
  }
 });
+test('all fifteen gateway policy decisions survive URL parsing and serialization', () => {
+ const decisions=['Allowed','Exceeded','StoreRejected','Bypass','HalfOpenProbe','OpenRejected','CacheSkipped',
+   'Rejected','Preflight','Applied','Hit','Miss','Stored','Retried','Exhausted'];
+ for (const decision of decisions) {
+   const query=parseObservationSearch('?decision='+decision);
+   assert.equal(query.decision,decision);
+   assert.equal(new URLSearchParams(serializeObservationSearch(query)).get('decision'),decision);
+ }
+});

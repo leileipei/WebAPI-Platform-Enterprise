@@ -3,13 +3,16 @@ const metricSorts=['request_count','request_rps','latency_p50_ms','latency_p95_m
 export const observationIdPattern='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
 const uuid=new RegExp('^'+observationIdPattern+'$');
 const idFields=['api','app','destination','policy'];
-const decisions=['Allowed','Exceeded','StoreRejected','Bypass','HalfOpenProbe','OpenRejected','Rejected','Preflight','Applied','Hit','Miss','Stored','Retried','Exhausted'];
+export const policyDecisions=Object.freeze([
+ 'Allowed','Exceeded','StoreRejected','Bypass','HalfOpenProbe','OpenRejected','CacheSkipped',
+ 'Rejected','Preflight','Applied','Hit','Miss','Stored','Retried','Exhausted'
+]);
 const textFilters={
  ...Object.fromEntries(idFields.map(key=>[key,value=>uuid.test(value)])),
  status:value=>/^(?:[1-5]xx|[1-5][0-9]{2}|ClientAborted)$/.test(value),
  trace:value=>/^[0-9a-f]{32}$/i.test(value)&&!/^0{32}$/.test(value),
  keyword:value=>value.length<=256&&!/[\x00-\x1f\x7f-\x9f]/.test(value),
- decision:value=>decisions.includes(value),
+ decision:value=>policyDecisions.includes(value),
  outcome:value=>['Success','Error'].includes(value)
 };
 const filtersByPage={

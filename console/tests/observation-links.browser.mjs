@@ -160,3 +160,35 @@ test('an invalid edit cannot export the previously applied query', async t => {
   await page.getByLabel('筛选 HTTP 状态').fill('503');
   await page.locator('main form [role=alert]').waitFor({state:'detached'});
 });
+
+for (const path of ['logs','traces']) test(path + ' retains every policy decision on navigation, paging and log export', async t => {
+  const {page, expectRequest} = await fixture(t);
+  const decisions = ['Allowed','Exceeded','StoreRejected','Bypass','HalfOpenProbe','OpenRejected','CacheSkipped',
+    'Rejected','Preflight','Applied','Hit','Miss','Stored','Retried','Exhausted'];
+  await page.goto(origin + path + '?decision=CacheSkipped&end=' + end);
+  const select = page.getByLabel('策略决策');
+  await select.waitFor();
+  const values = await select.locator('option').evaluateAll(options => options.map(o => o.value).filter(Boolean));
+  assert.deepEqual(values.sort(), [...decisions].sort());
+  const first = await expectRequest(path, () => page.reload());
+  assert.equal(first.get('policyDecision'), 'CacheSkipped');
+  assert.equal(await select.inputValue(), 'CacheSkipped');
+  for (const decision of decisions) {
+    await select.selectOption(decision);
+    const initial = await expectRequest(path, () => button(page, path === 'logs' ? '查询日志' : '查询链路').click());
+    assert.equal(initial.get('policyDecision'), decision);
+    assert.equal(params(page).get('decision'), decision);
+    const next = await expectRequest(path, () => button(page, '下一页').click());
+    assert.equal(next.get('policyDecision'), decision);
+    assert.equal(next.get('cursor'), 'next');
+    if (path === 'logs') {
+      const exported = await expectRequest('logs/export', () => button(page, '导出当前查询').click());
+      assert.equal(exported.get('policyDecision'), decision);
+      assert.ok(!exported.has('cursor'));
+    }
+    const previous = await expectRequest(path, () => button(page, '上一页').click());
+    assert.equal(previous.get('policyDecision'), decision);
+    assert.ok(!previous.has('cursor'));
+    assert.equal(await select.inputValue(), decision);
+  }
+});
