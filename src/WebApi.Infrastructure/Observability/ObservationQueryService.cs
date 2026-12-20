@@ -13,6 +13,11 @@ public sealed class ObservationQueryService(ObservationScopeResolver resolver,Pr
         var trusted=await resolver.ResolveAsync(actor,"metrics.read",scope,filter.ApiId,filter.ApplicationId,filter.DestinationId,ct,range.End,
             includeDestinationNames: filter.GroupBy == "Destination" || filter.ApiId is null && filter.ApplicationId is null, destinationWindowStart: range.Start);
         var result=await source.QueryAsync(trusted,range,filter,ct);
+        if (filter.DestinationId is Guid target && trusted.Membership is { } membership &&
+            !membership.AtWindowEnd.Contains(target) && result.Data is { } data)
+        {
+            result = result with { Data = data with { DestinationHistoricalOnly = true } };
+        }
         if (filter.ApplicationId.HasValue && trusted.EnvironmentIds.Count > 0 && result.Data is not null)
         {
             // Only expose an observed event time. A scrape time or a bucket boundary is not a request time.

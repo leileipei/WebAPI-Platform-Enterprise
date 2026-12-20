@@ -10,4 +10,8 @@ public sealed record DestinationHealthDto(Guid ClusterId, Guid DestinationId, st
 public sealed record NodeHealthDto(string NodeName, string Health, IReadOnlyList<DestinationHealthDto> Destinations, Guid? EnvironmentId = null);
 public sealed record MetricsDto(IReadOnlyList<MetricValueDto> Kpis,
     IReadOnlyDictionary<string, IReadOnlyList<MetricPointDto>> Trends, IReadOnlyList<MetricGroupDto> Groups,
-    int TotalGroups, int Page, int PageSize, IReadOnlyList<NodeHealthDto> NodeHealth, DateTimeOffset? LastApplicationRequestAt = null);
+    int TotalGroups, int Page, int PageSize, IReadOnlyList<NodeHealthDto> NodeHealth, DateTimeOffset? LastApplicationRequestAt = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool DestinationHistoricalOnly { get; init; }
+}

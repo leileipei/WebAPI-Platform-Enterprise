@@ -15,7 +15,7 @@ let browser;
 before(async () => { browser = await chromium.launch({executablePath:process.env.WEBAPI_CHROMIUM_EXECUTABLE}); });
 after(async () => { await browser?.close(); });
 
-async function fixture(t) {
+async function fixture(t,{event,metricsStatus=200,metricsRead=true,historical=false}={}) {
   const page = await browser.newPage();
   const requests = [], errors = [];
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
@@ -27,17 +27,23 @@ async function fixture(t) {
     const reply = json => route.fulfill({json});
     if (!pathname.startsWith('/api/v1/')) return route.fulfill({path:join(dist, pathname.startsWith('/assets/') ? pathname.slice(1) : 'index.html')});
     if (pathname === '/api/v1/auth/me') return reply({id:'reader', username:'reader', displayName:'读者',
-      permissions:['metrics.read','log.read','trace.read'], scopes:[{scope:{organizationId:'org'}, accessMode:'read_only'}]});
+      permissions:[...(metricsRead?['metrics.read']:[]),'log.read','trace.read',...(event?['alert.read']:[])], scopes:[{scope:{organizationId:'org'}, accessMode:'read_only'}]});
     if (pathname === '/api/v1/scope-tree') return reply({organizations:[{id:'org', name:'组织'}],
-      projects:[{id:'proj', organizationId:'org', name:'项目'}], environments:[{id:'dev', projectId:'proj', name:'测试'}]});
+      projects:[{id:'proj', organizationId:'org', name:'项目'}], environments:[{id:'dev', projectId:'proj', name:'测试'},
+        ...(event?[{id:'qa',projectId:'proj',name:'验收'}]:[])]});
+    if(event && pathname.endsWith('/notifications'))return reply({items:[],total:0,page:1,pageSize:20});
     if (!pathname.startsWith('/api/v1/observability/')) return route.fulfill({status:404});
     const path = pathname.slice('/api/v1/observability/'.length);
     requests.push({path, q});
+    if(event && path==='alerts')return reply({items:[event],total:1,page:1,pageSize:20});
+    if(event && path==='alerts/'+event.id)return reply(event);
+    if(path==='metrics' && q.has('destinationId') && metricsStatus!==200)
+      return route.fulfill({status:metricsStatus,json:{detail:'该资源不可访问'}});
     if (path === 'logs/export') return route.fulfill({body:'time\r\n', headers:{'Content-Type':'text/csv',
       'X-WebApi-Export-Rows':'0', 'X-WebApi-Export-Truncated':'false', 'X-WebApi-Source-State':'NoData'}});
     if (path.startsWith('traces/')) return route.fulfill({status:404, json:{detail:'NoTrace'}});
     const range = {start:q.get('start'), end:q.get('end')};
-    const data = path.endsWith('metrics') ? {kpis:[], trends:{}, groups:[], totalGroups:0, page:1, pageSize:50, nodeHealth:[]}
+    const data = path.endsWith('metrics') ? {kpis:[], trends:{}, groups:[], totalGroups:0, page:1, pageSize:50, nodeHealth:[], destinationHistoricalOnly:historical && q.has('destinationId')}
       : {items:[], nextCursor:q.has('cursor') ? null : 'next', truncated:false};
     return reply({data, range, observedAt:range.end, coverage:{complete:true, missingNodes:[], truncated:false}, sourceState:'Available', sampling:null});
   });
@@ -222,3 +228,71 @@ for (const [app,destination] of [[true,false],[false,true],[true,true],[false,fa
     for(const key of ['applicationId','destinationId','apiId','cursor'])assert.equal(reset.has(key),false);
   });
 }
+
+function alertEvent(resourceType='Destination') {
+  return {id:'476ead9a-2757-44c1-acec-de3276ff92f4',scope:{organizationId:'org',projectId:'proj',environmentId:'qa'},
+    resourceType,resourceId:resourceType==='Environment'?null:api,status:'Open',severity:'Warning',revision:1,
+    ruleSummary:'慢调用告警',message:'请检查告警对象',startedAt:end,evaluationState:'Known',transitions:[]};
+}
+for (const status of [200,404,403]) test('destination alert keeps the exact target and explicit environment fallback on '+status,async t=>{
+  const {page,requests,expectRequest}=await fixture(t,{event:alertEvent(),metricsStatus:status});
+  await page.goto(origin+'alerts');
+  await button(page,'慢调用告警').click();
+  await page.getByText('请检查告警对象',{exact:true}).waitFor();
+  assert.ok((await page.locator('main').innerText()).includes(api));
+  assert.ok(await page.getByRole('button',{name:/查看关联环境指标/}).isVisible());
+  const wait=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/observability/metrics');
+  await page.getByRole('button',{name:/查看后端指标/}).click();
+  const response=await wait;
+  assert.equal(response.status(),status);
+  const q=new URL(response.url()).searchParams;
+  assert.equal(q.get('environmentId'),'qa');
+  assert.equal(q.get('destinationId'),api);
+  assert.equal(params(page).get('destination'),api);
+  if(status!==200)await page.getByText(/后端.*退役.*可见/).first().waitFor();
+  assert.equal(requests.filter(r=>r.path==='metrics'&&!r.q.has('destinationId')).length,0);
+  const broad=await expectRequest('metrics',()=>button(page,'查看环境指标').click());
+  assert.equal(broad.has('destinationId'),false);
+  assert.equal(broad.get('environmentId'),'qa');
+});
+for(const type of ['Api','Environment'])test('alert navigation keeps the existing '+type+' scope',async t=>{
+  const {page,expectRequest}=await fixture(t,{event:alertEvent(type)});
+  await page.goto(origin+'alerts');
+  await button(page,'慢调用告警').click();
+  const isApi=type==='Api';
+  const q=await expectRequest(isApi?'apis/'+api+'/metrics':'metrics',
+    ()=>page.getByRole('button',{name:/查看关联环境指标/}).click());
+  assert.equal(q.get('environmentId'),'qa');
+  assert.equal(q.has('destinationId'),false);
+  assert.equal(q.get('apiId'),isApi?api:null);
+});
+test('an alert reader without metrics permission cannot navigate to backend metrics',async t=>{
+  const {page,requests}=await fixture(t,{event:alertEvent(),metricsRead:false});
+  await page.goto(origin+'alerts');
+  await button(page,'慢调用告警').click();
+  await page.getByText('请检查告警对象',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:/查看.*指标/}).count(),0);
+  assert.ok(!requests.some(r=>r.path.endsWith('metrics')));
+});
+
+test('retired backend alert labels historical metrics without implying current health',async t=>{
+  const {page,expectRequest}=await fixture(t,{event:alertEvent(),historical:true});
+  await page.goto(origin+'alerts');
+  await button(page,'慢调用告警').click();
+  const q=await expectRequest('metrics',()=>page.getByRole('button',{name:/查看后端指标/}).click());
+  assert.equal(q.get('destinationId'),api);
+  await page.getByText(/后端.*仅.*历史/).first().waitFor();
+  await expectRequest('metrics',()=>button(page,'查看环境指标').click());
+  assert.equal(await page.getByText(/后端.*仅.*历史/).count(),0);
+});
+
+test('a missing destination keeps the environment option without opening a broad query',async t=>{
+  const {page,requests}=await fixture(t,{event:{...alertEvent(),resourceId:null}});
+  await page.goto(origin+'alerts');
+  await button(page,'慢调用告警').click();
+  await page.getByText('请检查告警对象',{exact:true}).waitFor();
+  assert.match(await page.locator('main').innerText(),/后端.*不可见/);
+  assert.equal(await page.getByRole('button',{name:/查看后端指标/}).count(),0);
+  assert.ok(await page.getByRole('button',{name:/查看关联环境指标/}).isVisible());
+  assert.ok(!requests.some(r=>r.path.endsWith('metrics')));
+});

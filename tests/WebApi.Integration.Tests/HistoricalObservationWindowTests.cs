@@ -132,6 +132,18 @@ public sealed class HistoricalObservationWindowTests
             else Assert.DoesNotContain(data.Trends["request_rps"], point => point.Value > 0);
             if (end >= after) Assert.DoesNotContain(data.NodeHealth.SelectMany(n => n.Destinations),
                 d => d.DestinationId == target.Id && d.Health == "Healthy");
+
+            using var filtered = await f.Client.GetAsync(path + "&destinationId=" + target.Id);
+            if (!expected)
+            {
+                Assert.Equal(HttpStatusCode.NotFound, filtered.StatusCode);
+                return;
+            }
+            filtered.EnsureSuccessStatusCode();
+            var selected = (await filtered.Content.ReadFromJsonAsync<JsonObject>())!["data"]!.AsObject();
+            // A window may still contain requests from a target absent at its cutoff.
+            Assert.Equal(end >= after, selected["destinationHistoricalOnly"]?.GetValue<bool>() ?? false);
+
         }
         await Check(start, before, true);
         await Check(start, after, true);
