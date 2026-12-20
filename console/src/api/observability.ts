@@ -15,7 +15,7 @@ export type ForwardAttemptDto={number:number;destinationId:string|null;status:nu
 export type AdvancedTrafficDto={attemptCount?:number|null;cacheDisposition?:string|null;forwardAttempts?:ForwardAttemptDto[]|null};
 export type AccessLogDto=AdvancedTrafficDto&{id:string;time:string;environmentId:string;apiId:string|null;applicationKey:string;method:string;pathTemplate:string;status:number|null;durationMs:number;outcome:string;requestId:string;traceId:string|null;maskedIp:string;nodeName:string;configVersion:number|null;deploymentSequence:number|null;destinationId:string|null;policyDecisions:PolicyDecisionDto[]};
 export type LogFilter={apiId?:string;applicationId?:string;destinationId?:string;status?:string;minDurationMs?:number;maxDurationMs?:number;ip?:string;keyword?:string;policyId?:string;policyDecision?:string;traceId?:string;limit?:number;cursor?:string};
-export type TraceFilter={policyId?:string;policyDecision?:string;traceId?:string;apiId?:string;minDurationMs?:number;outcome?:string;limit?:number;cursor?:string};
+export type TraceFilter={applicationId?:string;destinationId?:string;policyId?:string;policyDecision?:string;traceId?:string;apiId?:string;minDurationMs?:number;outcome?:string;limit?:number;cursor?:string};
 export type TraceSummaryDto={traceId:string;start:string;durationMs:number;outcome:string};
 export type TraceSpanDto=AdvancedTrafficDto&{spanId:string;parentSpanId:string|null;name:string;start:string;durationMs:number;kind:string;status:string;tags:Record<string,string>;policyDecisions:PolicyDecisionDto[]};
 export type TraceDetailDto={traceId:string;partialTrace:boolean;spans:TraceSpanDto[]};
@@ -23,4 +23,7 @@ export function loadLogs(scope:ObservationScopeRequest,range:TimeRange,filter:Lo
 export function loadLogDetail(scope:ObservationScopeRequest,range:TimeRange,id:string,signal:AbortSignal){return apiRequest<ObservationEnvelope<AccessLogDto>>('/observability/logs/'+id+'?'+observationQuery(scope,range,{}),{signal});}
 export function exportLogs(scope:ObservationScopeRequest,range:TimeRange,filter:LogFilter,signal:AbortSignal){return filter.ip?apiRequest<Response>('/observability/logs/export',{method:'POST',body:{scope,range,filter:{...filter,cursor:undefined}},signal,responseType:'response'}):apiRequest<Response>('/observability/logs/export?'+observationQuery(scope,range,{...filter,cursor:undefined}),{signal,responseType:'response'});}
 export function loadTraces(scope:ObservationScopeRequest,range:TimeRange,filter:TraceFilter,signal:AbortSignal){return apiRequest<ObservationEnvelope<CursorPage<TraceSummaryDto>>>('/observability/traces?'+observationQuery(scope,range,filter),{signal});}
-export function loadTraceDetail(scope:ObservationScopeRequest,range:TimeRange,id:string,signal:AbortSignal){return apiRequest<ObservationEnvelope<TraceDetailDto>>('/observability/traces/'+id+'?'+observationQuery(scope,range,{}),{signal});}
+export function loadTraceDetail(scope:ObservationScopeRequest,range:TimeRange,id:string,signal:AbortSignal,
+    resources:Pick<TraceFilter,'apiId'|'applicationId'|'destinationId'>={}){
+  return apiRequest<ObservationEnvelope<TraceDetailDto>>('/observability/traces/'+id+'?'+observationQuery(scope,range,resources),{signal});
+}

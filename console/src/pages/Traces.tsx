@@ -1,6 +1,6 @@
 import {copyTraceId} from '../observability/browser-actions.mjs';import {useEffect,useRef,useState} from 'react';import {IconCopy,IconRefresh,IconHierarchy2} from '@tabler/icons-react';import {Link} from '../Shell';import {ApiError} from '../api/client';import {loadTraces,loadTraceDetail,type CursorPage,type TraceSummaryDto,type TraceDetailDto,type ObservationEnvelope} from '../api/observability';import {serializeObservationSearch} from '../observability/query-state.mjs';import {useInvestigation} from '../observability/useInvestigation';import {InvestigationFilters} from '../observability/InvestigationFilters';import {InvestigationToolbar} from '../observability/InvestigationToolbar';import {SourceNotice} from '../observability/SourceNotice';import {CursorPagination} from '../observability/CursorPagination';import {TraceWaterfall} from '../observability/TraceWaterfall';
 export function Traces({search}:{search:string}){
- const view=useInvestigation<CursorPage<TraceSummaryDto>>({search,path:'/observability/traces',permission:'trace.read',load:(scope,range,q,signal)=>loadTraces(scope,range,{policyId:q.policy,policyDecision:q.decision,traceId:q.trace,apiId:q.api,minDurationMs:q.duration,outcome:q.outcome,cursor:q.cursor,limit:50},signal)});const [detail,setDetail]=useState<{identity:string;id:string;value?:ObservationEnvelope<TraceDetailDto>;error?:string;notFound?:boolean}>(),[copied,setCopied]=useState('');const abort=useRef<AbortController|null>(null);
+ const view=useInvestigation<CursorPage<TraceSummaryDto>>({search,path:'/observability/traces',permission:'trace.read',load:(scope,range,q,signal)=>loadTraces(scope,range,{policyId:q.policy,policyDecision:q.decision,traceId:q.trace,apiId:q.api,applicationId:q.app,destinationId:q.destination,minDurationMs:q.duration,outcome:q.outcome,cursor:q.cursor,limit:50},signal)});const [detail,setDetail]=useState<{identity:string;id:string;value?:ObservationEnvelope<TraceDetailDto>;error?:string;notFound?:boolean}>(),[copied,setCopied]=useState('');const abort=useRef<AbortController|null>(null);
  const linkedTrace = view.query.trace?.toLowerCase();
  const followLinkedTrace = useRef(true);
  useEffect(() => { followLinkedTrace.current = true; }, [linkedTrace]);
@@ -12,7 +12,9 @@ export function Traces({search}:{search:string}){
    abort.current = controller;
    setDetail({identity:view.identity, id});
    try {
-     const value = await loadTraceDetail(view.scope, view.range, id, controller.signal);
+     const value = await loadTraceDetail(view.scope, view.range, id, controller.signal, {
+       apiId:view.query.api, applicationId:view.query.app, destinationId:view.query.destination
+     });
      if (!controller.signal.aborted) setDetail({identity:view.identity, id, value});
    } catch (e) {
      if (!controller.signal.aborted) setDetail({identity:view.identity, id, error:(e as Error).message, notFound:e instanceof ApiError && e.status === 404});

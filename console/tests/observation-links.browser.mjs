@@ -51,6 +51,8 @@ async function fixture(t) {
 }
 
 for (const [path, key, bad, label, good, field] of [
+  ['traces','app','not-a-guid','筛选应用',api,'applicationId'],
+  ['traces','destination','garbage','筛选后端目标',api,'destinationId'],
   ['logs','trace','1234','筛选 TraceId',trace,'traceId'],
   ['traces','trace','1234','筛选 TraceId',trace,'traceId'],
   ['logs','status','50x','筛选 HTTP 状态','5xx','status']
@@ -80,7 +82,7 @@ for (const [path, key, bad, label, good, field] of [
     const exported = await expectRequest('logs/export', () => button(page, '导出当前查询').click());
     assert.equal(exported.get(field), good);
     assert.equal(exported.get('apiId'), api);
-  } else {
+  } else if (key==='trace') {
     // A corrected trace automatically opens its detail after the list response.
     await page.getByText(/NoTrace · 未找到/).first().waitFor();
     assert.deepEqual(requests.map(r => r.path), ['traces', 'traces/' + trace]);
@@ -192,3 +194,31 @@ for (const path of ['logs','traces']) test(path + ' retains every policy decisio
     assert.equal(await select.inputValue(), decision);
   }
 });
+
+for (const [app,destination] of [[true,false],[false,true],[true,true],[false,false]]) {
+  test('Trace from API monitoring preserves the application '+app+' and destination '+destination+' through paging',async t=>{
+    const {page,expectRequest}=await fixture(t);
+    const appId='4faffe6d-41bf-49f0-8577-451aa22d24be', destId='1c0d0599-3b86-44dd-b354-95d35ddc9aac';
+    const link=new URL(origin+'apis/'+api+'?range=6h&end='+end);
+    if(app)link.searchParams.set('app',appId);
+    if(destination)link.searchParams.set('destination',destId);
+    const metrics=await expectRequest('apis/'+api+'/metrics',()=>page.goto(link.href));
+    const list=await expectRequest('traces',()=>page.getByRole('link',{name:/查找调用链/}).click());
+    for(const [name,id] of [['applicationId',app?appId:null],['destinationId',destination?destId:null]]) {
+      assert.equal(metrics.get(name),id);
+      assert.equal(list.get(name),id);
+    }
+    assert.equal(list.get('apiId'),api);
+    assert.equal(list.get('environmentId'),'dev');
+    assert.equal(list.get('end'),end);
+    assert.equal(list.get('start'),metrics.get('start'));
+    assert.equal(await page.getByLabel('筛选应用').inputValue(),app?appId:'');
+    assert.equal(await page.getByLabel('筛选后端目标').inputValue(),destination?destId:'');
+    const next=await expectRequest('traces',()=>button(page,'下一页').click());
+    for(const key of ['applicationId','destinationId','apiId','environmentId','start','end'])
+      assert.equal(next.get(key),list.get(key));
+    assert.equal(next.get('cursor'),'next');
+    const reset=await expectRequest('traces',()=>button(page,'重置筛选').click());
+    for(const key of ['applicationId','destinationId','apiId','cursor'])assert.equal(reset.has(key),false);
+  });
+}

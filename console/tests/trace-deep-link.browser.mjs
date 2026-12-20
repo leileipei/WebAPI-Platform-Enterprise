@@ -172,3 +172,19 @@ test('a late detail from the old workspace is discarded after switching to a den
   await page.waitForLoadState('networkidle');
   assert.deepEqual(await page.locator('.trace-detail-head h3').allTextContents(), []);
 });
+
+test('a filtered trace detail request uses the same resource selectors as its list', async t => {
+  const {page}=await fixture(t);
+  await heading(page,first).waitFor();
+  const api='25000000-0000-4000-8000-000000000001';
+  const app='25000000-0000-4000-8000-000000000002';
+  const destination='25000000-0000-4000-8000-000000000003';
+  const wait=page.waitForRequest(r=>new URL(r.url()).pathname===listPath+'/'+second);
+  await page.goto(origin+'/observability/traces?range=1h&end='+end+'&api='+api+'&app='+app+'&destination='+destination+'&trace='+second);
+  const q=new URL((await wait).url()).searchParams;
+  assert.equal(q.get('apiId'),api);
+  assert.equal(q.get('applicationId'),app);
+  assert.equal(q.get('destinationId'),destination);
+  assert.equal(q.get('environmentId'),'dev');
+  await heading(page,second).waitFor();
+});
