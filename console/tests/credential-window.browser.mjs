@@ -52,7 +52,10 @@ async function openCredentials(t, credentials, {list = false, usageStatus = 200,
       return auditPage(new URL(route.request().url()).searchParams,reply);
     if (path === '/api/v1' + detailPath + '/credential-usage') {
       if (usageStatus !== 200) return reply({detail:'统计暂不可用'},usageStatus);
-      if (usagePage) return reply(usagePage(new URL(route.request().url()).searchParams));
+      if (usagePage) {
+        const result = usagePage(new URL(route.request().url()).searchParams);
+        return result ? reply(result) : reply({detail:'统计暂不可用'},503);
+      }
       return reply({window:{from:past,to:now.toISOString()},visibleEnvironmentIds:[],coverage,
         page:{items:credentials.map(row => ({credentialId:row.id,accessKeyLast4:row.accessKey.slice(-4),
           count:null,lastObservedAt:null,visibleLastUsedAt:null,coverage})),total:credentials.length,page:1,pageSize:50}});
@@ -549,4 +552,77 @@ test('resuming an ordinary rotation retains the historically overlapping key aft
   const next=page.getByLabel('轮换新凭证');
   assert.equal(await next.inputValue(),current.id);
   assert.equal(await next.locator('option[value="'+startsAtEnd.id+'"]').count(),0);
+});
+
+function usageFor(keys, params) {
+  const page = Number(params.get('page')), pageSize = Number(params.get('pageSize'));
+  const items = keys.slice((page-1)*pageSize,page*pageSize).map(key => ({
+    credentialId:key.id, accessKeyLast4:key.accessKey.slice(-4), count:null, coverage
+  }));
+  return {window:{from:past,to:now.toISOString()}, visibleEnvironmentIds:[], coverage,
+    page:{items,total:keys.length,page,pageSize}};
+}
+
+for (const count of [50,51,101]) test('credential pages stay distinct with reversed details and failed statistics at '+count, async t => {
+  const keys = Array.from({length:count}, (_,i) => credential(100+i,past,future));
+  let failing = true;
+  const {page,row,errors} = await openCredentials(t,[...keys].reverse(),{
+    usagePage:params=>failing && params.get('page')==='2' ? null : usageFor(keys,params)
+  });
+  const labels = () => page.locator('.wp4-credential-table tbody tr td:first-child code').allTextContents();
+  const next = page.getByRole('button',{name:'下一页',exact:true});
+  const seen = await labels();
+  for (let start=50; start<count; start+=50) {
+    const r = page.waitForResponse(res => new URL(res.url()).pathname.endsWith('/credential-usage')
+      && new URL(res.url()).searchParams.get('page')===String(start/50+1));
+    await next.click();
+    await (await r).finished();
+    if (start===50) await page.getByRole('alert').filter({hasText:'统计暂不可用'}).waitFor();
+    await row(keys[start]).waitFor();
+    const current = await labels();
+    assert.deepEqual(current,keys.slice(start,start+50).map(k=>'••••'+k.accessKey.slice(-4)));
+    seen.push(...current);
+    if (start===50) {
+      failing=false;
+      const table = page.locator('.wp4-credential-table');
+      await table.locator('..').locator('..').getByRole('button',{name:'刷新',exact:true}).last().click();
+      await page.getByRole('status').filter({hasText:'尚无可用采集'}).waitFor();
+      assert.deepEqual(await labels(),current);
+    }
+  }
+  assert.ok(await next.isDisabled());
+  assert.deepEqual(seen,keys.map(k=>'••••'+k.accessKey.slice(-4)));
+  const last = keys.at(-1);
+  const saves=[];
+  await page.route('**/api/v1/auth/csrf',r=>r.fulfill({json:{token:'fixture-csrf'}}));
+  await page.route('**/api/v1/credentials/*',route=>{
+    const req=route.request();
+    if(req.method()==='PUT')saves.push(new URL(req.url()).pathname);
+    return route.fulfill({json:last});
+  });
+  await row(last).getByRole('button',{name:'有效期 / 撤销'}).click();
+  const editor=page.getByRole('dialog',{name:'编辑凭证窗口'});
+  await editor.getByLabel('状态').selectOption('Revoked');
+  await editor.getByRole('button',{name:'保存',exact:true}).click();
+  await editor.waitFor({state:'hidden'});
+  assert.deepEqual(saves,['/api/v1/credentials/'+last.id]);
+  assert.deepEqual(errors,[]);
+});
+
+for (const mode of ['insert','replace']) test('credential membership change requires refresh without showing an empty page: '+mode,async t=>{
+  const keys=Array.from({length:51},(_,i)=>credential(200+i,past,future));
+  const rows=keys.slice(0,50);
+  if(mode==='replace')rows.push(credential(999,past,future));
+  const {page,row,errors}=await openCredentials(t,rows,{usagePage:params=>usageFor(keys,params)});
+  if(mode==='replace')await page.getByRole('button',{name:'下一页'}).click();
+  await page.getByRole('alert').filter({hasText:/凭证.*刷新/}).waitFor();
+  assert.equal(await page.getByText('当前页暂无凭证').count(),0);
+  rows.splice(0,rows.length,...keys);
+  rows[50]={...rows[50],status:'Revoked',revokedAt:past,revision:2};
+  await page.locator('.wp4-credential-table').locator('..').locator('..').getByRole('button',{name:'刷新',exact:true}).last().click();
+  await page.getByRole('alert').filter({hasText:/凭证.*刷新/}).waitFor({state:'hidden'});
+  if(mode==='insert')await page.getByRole('button',{name:'下一页'}).click();
+  await row(keys[50]).waitFor();
+  assert.equal(await row(keys[50]).getByRole('button',{name:'轮换',exact:true}).isDisabled(),true);
+  assert.deepEqual(errors,[]);
 });

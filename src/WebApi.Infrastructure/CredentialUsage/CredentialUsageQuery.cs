@@ -31,7 +31,8 @@ public sealed class CredentialUsageQuery(WebApiDbContext db,AuthorizationService
         if (credentialIds is { Length: > 0 })
             credentials = credentials.Where(x => credentialIds.Contains(x.Id));
         var total=await credentials.CountAsync(ct);
-        var rows=await credentials.OrderBy(x=>x.AccessKey).ThenBy(x=>x.Id).Skip((page-1)*pageSize).Take(pageSize).Select(x=>new{x.Id,x.AccessKey}).ToArrayAsync(ct);var ids=rows.Select(x=>x.Id).ToArray();
+        // Keep the page boundary identical to the console's ordinal sort of ASCII access keys.
+        var rows=await credentials.OrderBy(x=>EF.Functions.Collate(x.AccessKey,"C")).ThenBy(x=>x.Id).Skip((page-1)*pageSize).Take(pageSize).Select(x=>new{x.Id,x.AccessKey}).ToArrayAsync(ct);var ids=rows.Select(x=>x.Id).ToArray();
         var facts=ids.Length==0||environments.Length==0?[]:await db.Database.SqlQuery<Totals>($"SELECT credential_id AS \"CredentialId\",SUM(count::numeric)::text AS \"Count\",MAX(last_used_at) AS \"LastObservedAt\" FROM credential_usage_hourly WHERE application_id={applicationId} AND credential_id=ANY({ids}) AND environment_id=ANY({environments}) AND hour_start>={window.From} AND hour_start<{window.To} GROUP BY credential_id").ToArrayAsync(ct);
         var visibleLast=await LastUsedCoreAsync(applicationId,ids,environments,ct);var source=await coverage.ReadAsync(environments,window,ct);
         var values=rows.Select(row=>

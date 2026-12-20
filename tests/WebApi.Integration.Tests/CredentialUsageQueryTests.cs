@@ -57,6 +57,29 @@ public sealed class CredentialUsageQueryTests
         public async Task<JsonElement> ReadAsync(string? path=null){using var response=await Api.Client.GetAsync(path??Path());response.EnsureSuccessStatusCode();return await response.Content.ReadFromJsonAsync<JsonElement>();}
         public ValueTask DisposeAsync()=>Api.DisposeAsync();
     }
+    [Fact]
+    public async Task CredentialUsageOrderingPreservesAsciiKeyBoundaries()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAsync(credentials: 5);
+        var keys = new[] { "ak_z", "ak_a", "ak_Z", "ak_-", "ak_0" };
+        await using (var db = f.Api.Context())
+        {
+            var rows = await db.Set<ApplicationCredential>().Where(x => x.ApplicationId == f.Api.Application.Id)
+                .Where(x => x.AccessKey.StartsWith("query-key-")).ToArrayAsync();
+            Assert.Equal(keys.Length, rows.Length);
+            for (var i = 0; i < rows.Length; i++) rows[i].AccessKey = keys[i];
+            await db.SaveChangesAsync();
+        }
+        var seen = new List<string?>();
+        for (var page = 1; page <= 3; page++)
+        {
+            var data = await f.ReadAsync(f.Path(page:page, size:2));
+            seen.AddRange(data.GetProperty("page").GetProperty("items").EnumerateArray().Select(x => x.GetProperty("accessKeyLast4").GetString()));
+        }
+        Assert.Equal(new[] { "ak_-", "ak_0", "ak_Z", "ak_a", "ak_z" }, seen);
+    }
+
     private static DateTimeOffset Floor(DateTimeOffset time)=>new(time.UtcDateTime.Year,time.UtcDateTime.Month,time.UtcDateTime.Day,time.UtcDateTime.Hour,0,0,TimeSpan.Zero);
     private static JsonElement Row(JsonElement page)=>page.GetProperty("page").GetProperty("items")[0];
     [Fact]
