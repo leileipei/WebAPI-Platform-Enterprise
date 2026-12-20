@@ -11,6 +11,8 @@ public sealed record PolicyBindingDto(Guid PolicyId, int Priority, PolicyDto Pol
 public sealed record RoutePoliciesDto(Guid RouteId, long Revision, IReadOnlyList<PolicyBindingDto> Bindings);
 public sealed record PolicyReferenceDto(string ReferenceKind, Guid EnvironmentId, Guid? ApiId,
     Guid? RouteId, long? ConfigVersion, long? SourceRevision, string Name);
+public sealed record PolicyReferenceSummaryDto(int Total, int WorkingCount, int FrozenReleaseCount,
+    int RuntimeCount, long? CommonRuntimeRevision, IReadOnlyList<PolicyReferenceDto> RuntimePreview);
 public sealed record ValidatePolicyRequest(PolicyScopeRequest Scope, string Type, string Config);
 public sealed record PolicyValidationDto(bool Valid, string NormalizedConfig);
 

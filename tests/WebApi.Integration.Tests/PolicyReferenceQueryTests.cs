@@ -47,6 +47,91 @@ public sealed class PolicyReferenceQueryTests
         }
         public async ValueTask DisposeAsync(){await Database.DisposeAsync();if(Directory.Exists(directory))Directory.Delete(directory,true);}
     }
+    [Theory]
+    [InlineData(49)]
+    [InlineData(50)]
+    public async Task ReferenceSummaryIncludesVisibleRuntimeAcrossPageBoundaryAndRechecksPermissions(int frozenCount)
+    {
+        await using var f=await PolicyReleaseTests.Prepare();
+        var preview=await PolicyReleaseTests.Preview(f);
+        var policy=Assert.Single(preview.Policies!);
+        var path=$"/api/v1/policies/{policy.Id}/references";
+        var summaryPath=path+"?summary=true";
+        await using var db=f.Context();
+        var role=await db.Set<UserRole>().Where(r=>r.UserId==f.User.Id).Select(r=>r.RoleId).SingleAsync();
+        var permission=new Permission {Code="gateway.config.read",Module="gateway",Name="网关配置"};
+        db.Add(permission);
+        db.Add(new RolePermission {RoleId=role,PermissionId=permission.Id});
+        await db.Set<RoutePolicyBinding>().ExecuteDeleteAsync();
+        var candidate=new FrozenReleaseCandidate(f.Environment.Id,f.Organization.Id,f.Project.Id,0,[f.Version.Id],
+            preview.Versions,preview.Routes,preview.Clusters,preview.Policies!,preview.Bindings!,[],preview.ResourceRevisions);
+        var bytes=CanonicalJson.Serialize(candidate);
+        for(var i=0;i<frozenCount;i++)
+            db.Add(new ReleaseRecord {EnvironmentId=f.Environment.Id,ReleaseNo="FROZEN-"+i,Status="WaitingApproval",
+                ApprovalPolicy="[]",RequestedBy=f.User.Id,CandidateBytes=bytes});
+        var version=new GatewayConfigVersion {EnvironmentId=f.Environment.Id,VersionNo=17,CreatedBy=f.User.Id};
+        var snapshot=new GatewayConfigSnapshot {ConfigVersionId=version.Id,PayloadBytes=CanonicalJson.Serialize(new {
+            policies=new[]{new {id=policy.Id,sourceRevision=4}}})};
+        db.AddRange(version,snapshot);
+        (await db.Set<EnvironmentRecord>().SingleAsync()).DesiredConfigVersion=17;
+        await db.SaveChangesAsync();
+        using var login=await f.LoginAsync();
+        login.EnsureSuccessStatusCode();
+
+        var page=await f.Client.GetFromJsonAsync<JsonElement>(path);
+        Assert.Equal(frozenCount+1,page.GetProperty("total").GetInt32());
+        Assert.Equal(50,page.GetProperty("items").GetArrayLength());
+        Assert.Equal(frozenCount==49,page.GetProperty("items").EnumerateArray().Any(r=>r.GetProperty("referenceKind").GetString()=="Runtime"));
+        var summary=await f.Client.GetFromJsonAsync<JsonElement>(summaryPath);
+        Assert.Equal(frozenCount+1,summary.GetProperty("total").GetInt32());
+        Assert.Equal(frozenCount,summary.GetProperty("frozenReleaseCount").GetInt32());
+        Assert.Equal(0,summary.GetProperty("workingCount").GetInt32());
+        Assert.Equal(1,summary.GetProperty("runtimeCount").GetInt32());
+        Assert.Equal(4,summary.GetProperty("commonRuntimeRevision").GetInt64());
+        var item=Assert.Single(summary.GetProperty("runtimePreview").EnumerateArray());
+        Assert.Equal(f.Environment.Id,item.GetProperty("environmentId").GetGuid());
+        Assert.Equal(17,item.GetProperty("configVersion").GetInt64());
+        Assert.Equal(4,item.GetProperty("sourceRevision").GetInt64());
+        Assert.DoesNotContain("FROZEN-",summary.GetRawText());
+
+        // A disagreement beyond the preview must invalidate a match across all visible runtimes.
+        for(var number=18;number<=21;number++)
+        {
+            var applied=new GatewayConfigVersion {EnvironmentId=f.Environment.Id,VersionNo=number,CreatedBy=f.User.Id};
+            db.AddRange(applied,new GatewayConfigSnapshot {ConfigVersionId=applied.Id,
+                PayloadBytes=CanonicalJson.Serialize(new {policies=new[]{new {id=policy.Id,sourceRevision=number==21?3:4}}})},
+                new GatewayNode {EnvironmentId=f.Environment.Id,NodeName="node-"+number,InstanceId=Guid.NewGuid().ToString(),
+                    Enabled=false,CurrentConfigVersion=number});
+        }
+        await db.SaveChangesAsync();
+        var mixed=await f.Client.GetFromJsonAsync<PolicyReferenceSummaryDto>(summaryPath);
+        Assert.NotNull(mixed);
+        Assert.Equal(5,mixed.RuntimeCount);
+        Assert.Equal(frozenCount+5,mixed.Total);
+        Assert.Equal(new long?[]{17,18,19,20},mixed.RuntimePreview.Select(r=>r.ConfigVersion));
+        Assert.All(mixed.RuntimePreview,r=>Assert.Equal(4,r.SourceRevision));
+        Assert.Null(mixed.CommonRuntimeRevision);
+
+        snapshot.PayloadBytes=Encoding.UTF8.GetBytes("{broken");
+        await db.SaveChangesAsync();
+        using var unavailable=await f.Client.GetAsync(summaryPath);
+        Assert.Equal(HttpStatusCode.Conflict,unavailable.StatusCode);
+        await db.Set<RolePermission>().Where(r=>r.PermissionId==permission.Id).ExecuteDeleteAsync();
+        var hidden=await f.Client.GetFromJsonAsync<JsonElement>(summaryPath);
+        Assert.Equal(frozenCount,hidden.GetProperty("total").GetInt32());
+        Assert.Equal(0,hidden.GetProperty("runtimeCount").GetInt32());
+        Assert.Empty(hidden.GetProperty("runtimePreview").EnumerateArray());
+        var release=await db.Set<Permission>().Where(p=>p.Code=="release.read").Select(p=>p.Id).SingleAsync();
+        await db.Set<RolePermission>().Where(r=>r.PermissionId==release).ExecuteDeleteAsync();
+        var none=await f.Client.GetFromJsonAsync<JsonElement>(summaryPath);
+        Assert.Equal(0,none.GetProperty("total").GetInt32());
+        Assert.Empty(none.GetProperty("runtimePreview").EnumerateArray());
+        var read=await db.Set<Permission>().Where(p=>p.Code=="policy.read").Select(p=>p.Id).SingleAsync();
+        await db.Set<RolePermission>().Where(r=>r.PermissionId==read).ExecuteDeleteAsync();
+        using var denied=await f.Client.GetAsync(summaryPath);
+        Assert.Equal(HttpStatusCode.NotFound,denied.StatusCode);
+    }
+
     [Fact]
     public void ReferenceBatchesRespectIdsAndBytesAndOversizeSingleton()
     {
@@ -65,6 +150,15 @@ public sealed class PolicyReferenceQueryTests
             var key=Guid.NewGuid().ToString("N");using var probe=f.Probe.Begin(key);var result=await service.ListAsync(f.Manifest.PolicyId,f.Admin,page,size);
             Assert.Equal(219,result.Total);Assert.Equal(expected.Skip((Math.Clamp(page,1,1000000)-1)*size).Take(size),result.Items);
             var stats=f.Probe.Read(key);Assert.True(stats.Total<=30,$"SQL {stats.Total} > 30");Assert.Equal(f.Manifest.CandidateBytes+f.Manifest.RuntimeBytes,stats.BinaryColumnBytes);sql??=stats.Total;Assert.Equal(sql,stats.Total);
+        }
+        var summaryKey=Guid.NewGuid().ToString("N");
+        using(f.Probe.Begin(summaryKey))
+        {
+            var summary=await service.SummarizeAsync(f.Manifest.PolicyId,f.Admin);
+            Assert.Equal((219,116,100,3),(summary.Total,summary.WorkingCount,summary.FrozenReleaseCount,summary.RuntimeCount));
+            Assert.Equal(expected.Where(r=>r.ReferenceKind=="Runtime"),summary.RuntimePreview);
+            Assert.Equal(sql,f.Probe.Read(summaryKey).Total);
+            Assert.Equal(f.Manifest.CandidateBytes+f.Manifest.RuntimeBytes,f.Probe.Read(summaryKey).BinaryColumnBytes);
         }
         var all=await service.FindProtectedAsync(f.Manifest.PolicyId);Assert.Equal(116,all.Count(x=>x.ReferenceKind=="Working"));Assert.Equal(100,all.Count(x=>x.ReferenceKind=="FrozenRelease"));Assert.Equal(3,all.Count(x=>x.ReferenceKind=="Runtime"));
     }
@@ -91,6 +185,12 @@ public sealed class PolicyReferenceQueryTests
         await using var f=new Fixture();await f.InitializeAsync();var actor=await f.ActorAsync(permission);await using var db=f.Context();var key=Guid.NewGuid().ToString("N");using var probe=f.Probe.Begin(key);var result=await f.Service(db).ListAsync(f.Manifest.PolicyId,actor,1,100);
         Assert.Equal(count,result.Total);Assert.All(result.Items,r=>{Assert.Equal(kind,r.ReferenceKind);Assert.Equal(f.Id("environment",0),r.EnvironmentId);});Assert.True(f.Probe.Read(key).Total<=35,$"SQL {f.Probe.Read(key).Total} > 35");
         if(kind=="Working")Assert.Equal(0,f.Probe.Read(key).BinaryColumnBytes);
+        var summary=await f.Service(db).SummarizeAsync(f.Manifest.PolicyId,actor);
+        Assert.Equal(count,summary.Total);
+        Assert.Equal(kind=="Working"?count:0,summary.WorkingCount);
+        Assert.Equal(kind=="FrozenRelease"?count:0,summary.FrozenReleaseCount);
+        Assert.Equal(kind=="Runtime"?count:0,summary.RuntimeCount);
+        Assert.Equal(result.Items.Where(r=>r.ReferenceKind=="Runtime"),summary.RuntimePreview);
     }
     [Theory]
     [InlineData(false)][InlineData(true)]
@@ -116,6 +216,8 @@ public sealed class PolicyReferenceQueryTests
             snapshot=snapshot with{SchemaVersion=schema,Policies=snapshot.Policies.Select(p=>schema=="2.0"?p:p with{Id=RuntimePolicyIdentity.Create(f.Manifest.PolicyId,7,p.Type,PolicyConfigurationValidator.Normalize(p.Type,p.Config)),SourcePolicyId=f.Manifest.PolicyId,SourceRevision=7}).ToArray()};row.PayloadBytes=CanonicalJson.Serialize(snapshot);SnapshotValidator.ParsePayload(row.PayloadBytes,f.Id("environment",0));await db.SaveChangesAsync();
         }
         var actor=await f.ActorAsync("gateway.config.read");await using var context=f.Context();var result=await f.Service(context).ListAsync(f.Manifest.PolicyId,actor,1,100);var reference=Assert.Single(result.Items);Assert.Equal(schema=="2.0"?null:(long?)7,reference.SourceRevision);Assert.Equal(100,reference.ConfigVersion);
+        var summary=await f.Service(context).SummarizeAsync(f.Manifest.PolicyId,actor);
+        Assert.Equal(reference.SourceRevision,summary.CommonRuntimeRevision);
     }
     [Theory]
     [InlineData(false)][InlineData(true)]
