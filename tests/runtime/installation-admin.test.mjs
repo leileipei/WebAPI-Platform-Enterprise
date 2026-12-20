@@ -7,7 +7,47 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {initializeState, writePrivate} from '../../scripts/runtime/state.mjs';
-import {withInstallationAdmin, installationCleanupGuard, removeInstallationFixture} from './integration/fixture.mjs';
+import {afterHealthStartup, withInstallationAdmin, installationCleanupGuard, removeInstallationFixture} from './integration/fixture.mjs';
+
+const starting = {
+  phase:'Degraded', errors:[], sources:[{state:'Available'}],
+  services:[{name:'worker',state:'Running',health:null},{name:'gateway-a',state:'Running',health:'starting'}],
+};
+const immediate = async () => {};
+
+test('installation waits for the first Docker health check before asserting registration', async () => {
+  const ready = {...starting, phase:'Registered', services:[{state:'Running',health:'healthy'}]};
+  const samples = [starting, ready];
+  const result = await afterHealthStartup(starting, async () => samples.shift(), immediate);
+  assert.equal(result, ready);
+  assert.equal(samples.length, 0);
+});
+
+test('installation reports real faults immediately even during another service startup', async () => {
+  for (const change of [
+    {state:'paused',health:null}, {state:'restarting',health:null},
+    {state:'Running',health:'unhealthy'}, {state:'Running',health:'unknown'},
+  ]) {
+    const fault = {...starting, services:[...starting.services,change]};
+    assert.equal(await afterHealthStartup(fault, assert.fail, immediate), fault);
+  }
+  for (const fault of [
+    {...starting,services:[{state:'Running',health:'healthy'}]},
+    {...starting,errors:['Node state unavailable']},
+    {...starting,sources:[{state:'Unavailable'}]},
+  ]) assert.equal(await afterHealthStartup(fault, assert.fail, immediate), fault);
+});
+
+test('persistent startup remains degraded and probe errors propagate', async () => {
+  let reads=0;
+  const result=await afterHealthStartup(starting, async () => {
+    assert.ok(++reads<=20);
+    return starting;
+  }, immediate);
+  assert.equal(result, starting);
+  assert.ok(reads>0);
+  await assert.rejects(afterHealthStartup(starting, async () => { throw Error('probe failed'); }, immediate), /probe failed/);
+});
 
 for (const outcome of ['success', 'scenario failure', 'rotation failure']) {
   test('installation admin removes its private password after ' + outcome, async t => {
