@@ -37,6 +37,11 @@ public static class PolicyEndpoints
         group.MapDelete("/policies/{id:guid}",async(Guid id,HttpContext ctx,PolicyService service,CancellationToken ct)=>{await service.DeleteAsync(id,ctx.Request.Headers.IfMatch,ctx.Actor(),ct);return Results.NoContent();});
         group.MapPost("/policies/{id:guid}/copy",async(Guid id,CopyPolicyRequest request,HttpContext ctx,PolicyService service,CancellationToken ct)=>GovernanceEndpoints.Command(ctx,await service.CopyAsync(id,request,ctx.Actor(),ct)));
         group.MapPost("/policies/validate",async(ValidatePolicyRequest request,HttpContext ctx,PolicyService service,CancellationToken ct)=>Results.Ok(await service.ValidateAsync(request,ctx.Actor(),ct)));
-        group.MapGet("/policies/{id:guid}/references",async(Guid id,HttpContext ctx,PolicyReferenceService service,int? page,int? pageSize,CancellationToken ct)=>Results.Ok(await service.ListAsync(id,ctx.Actor(),page??1,pageSize??50,ct)));
+        group.MapGet("/policies/{id:guid}/references",async Task<IResult> (Guid id,HttpContext ctx,
+            PolicyReferenceService service,int? page,int? pageSize,bool? summary,CancellationToken ct)=>
+        {
+            if(summary==true) return Results.Ok(await service.SummarizeAsync(id,ctx.Actor(),ct));
+            return Results.Ok(await service.ListAsync(id,ctx.Actor(),page??1,pageSize??50,ct));
+        });
     }
 }

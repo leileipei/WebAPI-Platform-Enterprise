@@ -13,10 +13,40 @@ namespace WebApi.Infrastructure.Policies;
 public sealed class PolicyReferenceService(WebApiDbContext db,PolicyAccess access,PolicyReferenceReader reader)
 {
     public async Task<PageResult<PolicyReferenceDto>> ListAsync(Guid id,ActorContext actor,int page,int pageSize,CancellationToken ct=default)
+        => Pagination.Slice(await ReadVisibleAsync(id,actor,ct),page,pageSize);
+
+    public async Task<PolicyReferenceSummaryDto> SummarizeAsync(Guid id,ActorContext actor,CancellationToken ct=default)
     {
-        var p=await db.Set<Policy>().AsNoTracking().SingleOrDefaultAsync(p=>p.Id==id,ct)??throw ScopeResolver.Missing();if(!await access.CanReadAsync(new(p.OrganizationId,p.ProjectId),actor,ct)) throw ScopeResolver.Missing();
-        return Pagination.Slice(await reader.ReadVisibleAsync(id,actor,ct),page,pageSize);
+        // The page and the summary must see exactly the same authorized sources.
+        var visible=await ReadVisibleAsync(id,actor,ct);
+        const int previewLimit=4;
+        var preview=new List<PolicyReferenceDto>(previewLimit);
+        int working=0,frozen=0,runtime=0;
+        long? commonRevision=null;
+        foreach(var reference in visible)
+        {
+            switch(reference.ReferenceKind)
+            {
+                case "Working": working++; break;
+                case "FrozenRelease": frozen++; break;
+                case "Runtime":
+                    if(runtime==0) commonRevision=reference.SourceRevision;
+                    else if(commonRevision!=reference.SourceRevision) commonRevision=null;
+                    runtime++;
+                    if(preview.Count<previewLimit) preview.Add(reference);
+                    break;
+            }
+        }
+        return new(visible.Count,working,frozen,runtime,commonRevision,preview);
     }
+
+    private async Task<IReadOnlyList<PolicyReferenceDto>> ReadVisibleAsync(Guid id,ActorContext actor,CancellationToken ct)
+    {
+        var p=await db.Set<Policy>().AsNoTracking().SingleOrDefaultAsync(p=>p.Id==id,ct)??throw ScopeResolver.Missing();
+        if(!await access.CanReadAsync(new(p.OrganizationId,p.ProjectId),actor,ct)) throw ScopeResolver.Missing();
+        return await reader.ReadVisibleAsync(id,actor,ct);
+    }
+
     public async Task<IReadOnlyList<PolicyReferenceDto>> FindProtectedAsync(Guid id,CancellationToken ct=default)
     {
         var p=await db.Set<Policy>().AsNoTracking().SingleOrDefaultAsync(p=>p.Id==id,ct)??throw ScopeResolver.Missing();var result=new List<PolicyReferenceDto>();
