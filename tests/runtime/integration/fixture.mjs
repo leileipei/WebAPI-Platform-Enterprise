@@ -3,6 +3,7 @@ import {randomBytes} from 'node:crypto';
 import {openSync, closeSync, fstatSync, ftruncateSync, lstatSync, unlinkSync, writeFileSync} from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import {completeInitialPasswordChange} from '../../../scripts/account-credential/auth.mjs';
 import {prepareContext} from '../../../scripts/runtime/context.mjs';
 import {assertOwnership, inspectResources} from '../../../scripts/runtime/docker.mjs';
@@ -14,6 +15,19 @@ import {attachScenarioFailure} from '../../../scripts/runtime/scenario-failure.m
 import {loadState, ownedDirectory, safeFile} from '../../../scripts/runtime/state.mjs';
 
 export const localReleaseFile = path.resolve(process.env.WEBAPI_RUNTIME_RELEASE_FILE ?? '.runtime/local-build/release.json');
+
+// A fresh heartbeat can precede Docker's first health check. Only poll status,
+// never repeat a configuration change or a start operation.
+export async function afterHealthStartup(status, read, pause=delay) {
+  for (let attempt=0; attempt<20; attempt++) {
+    if (status.phase!=='Degraded' || status.errors.length || status.sources.some(s=>s.state!=='Available')) break;
+    if (!status.services.some(s=>s.health==='starting')) break;
+    if (status.services.some(s=>s.state!=='Running' || ![null,'healthy','starting'].includes(s.health))) break;
+    await pause(500);
+    status=await read();
+  }
+  return status;
+}
 
 export async function installedContext(directory, state) {
   const release = JSON.parse(await fs.readFile(path.join(directory, 'release.json'), 'utf8'));

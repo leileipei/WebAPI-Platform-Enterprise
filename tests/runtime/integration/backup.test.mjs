@@ -8,8 +8,9 @@ import {initializeRuntime, operateRuntime, runtimeServices} from '../../../scrip
 import {inspectResources, docker} from '../../../scripts/runtime/docker.mjs';
 import {createBackup, dataVolumes} from '../../../scripts/runtime/acceptance-backup.mjs';
 import {configureRuntime} from '../../../scripts/runtime/configure.mjs';
+import {getRuntimeStatus} from '../../../scripts/runtime/status.mjs';
 import {LocalClient} from '../../../scripts/local-client.mjs';
-import {installedContext, withInstalledFixture, withInstallationAdmin} from './fixture.mjs';
+import {afterHealthStartup, installedContext, withInstalledFixture, withInstallationAdmin} from './fixture.mjs';
 
 test('real backups cover unbound, bound without demo and bound with demo', async () => {
   const projectName = 'webapi-enterprise-local-test-' + randomUUID();
@@ -40,7 +41,8 @@ test('real backups cover unbound, bound without demo and bound with demo', async
           r.Config.Labels['com.docker.compose.oneoff'] !== 'True');
         assert(service?.State.Running, 'Cold backup finally must resume ' + name);
       }
-      const result = await operateRuntime('start', state, {directory});
+      const started = await operateRuntime('start', state, {directory});
+      const result = await afterHealthStartup(started, () => getRuntimeStatus(state, {directory}));
       assert.equal(result.phase, state.binding ? 'Registered' : 'Unconfigured');
     }
     await operateRuntime('stop', state, {directory});

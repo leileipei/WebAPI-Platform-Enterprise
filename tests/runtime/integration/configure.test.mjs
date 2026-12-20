@@ -8,7 +8,7 @@ import {configureRuntime} from '../../../scripts/runtime/configure.mjs';
 import {inspectResources} from '../../../scripts/runtime/docker.mjs';
 import {loadState} from '../../../scripts/runtime/state.mjs';
 import {getRuntimeStatus} from '../../../scripts/runtime/status.mjs';
-import {installedContext, withInstallationAdmin, withInstalledFixture} from './fixture.mjs';
+import {afterHealthStartup, installedContext, withInstallationAdmin, withInstalledFixture} from './fixture.mjs';
 
 test('real environment binding is repeatable and unknown environment cannot recreate services', async () => {
   const projectName = 'webapi-enterprise-local-test-' + randomUUID();
@@ -23,7 +23,8 @@ test('real environment binding is repeatable and unknown environment cannot recr
       const options = {environmentId:environment.id, allowedOrigins:['http://backend-a:8080', 'http://backend-b:8080'],
         demoEnabled:true, username:state.bootstrapUsername, passwordFile};
       state = await configureRuntime(state, options, {directory});
-      let status = await getRuntimeStatus(state, {directory});
+      const readStatus = () => getRuntimeStatus(state, {directory});
+      let status = await afterHealthStartup(await readStatus(), readStatus);
       assert.equal(status.phase, 'Registered');
       assert.equal(status.nodes.length, 2);
       const ctx = await installedContext(directory, state);

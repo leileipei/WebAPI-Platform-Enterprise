@@ -1,6 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promotionFixture as fixture} from './retained-proof-fixtures.mjs';
+
+test('isolated delivery actors finish initial change before approval and browser reuse',async()=>{
+ const {deliveryLogins}=await import('../../scripts/delivery/promotion-scenario.mjs');
+ const projectName='webapi-enterprise-local-test-11111111-1111-4111-8111-111111111111';
+ const logins=deliveryLogins({projectName,bootstrapUsername:'admin'},'/private/'+projectName,'original-admin');
+ const passwordById=new Map();
+ for(const actor of ['first','second']){
+  const client={
+   login:async(name,value)=>{assert.equal(name,actor);assert.equal(value,'initial');return {id:actor,mustChangePassword:true};},
+   request:async(url,{method,body})=>{
+    assert.equal(url,'/auth/change-password');assert.equal(method,'POST');
+    assert.equal(body.currentPassword,'initial');assert.equal(body.confirmPassword,body.newPassword);
+    passwordById.set(actor,body.newPassword);
+    return {id:actor,mustChangePassword:false};
+   },
+  };
+  await logins.activate(client,{id:actor,username:actor},'initial');
+  assert.equal(logins.passwordFor(actor),passwordById.get(actor));
+  assert.notEqual(logins.passwordFor(actor),'initial');
+  assert(!JSON.stringify(logins).includes(logins.passwordFor(actor)));
+ }
+ assert.notEqual(logins.passwordFor('first'),logins.passwordFor('second'));
+ assert.equal(logins.passwordFor('admin'),'original-admin');
+ assert.throws(()=>logins.passwordFor('unknown'));
+});
+
+test('delivery logins refuse non-fixtures, wrong accounts and incomplete password changes',async()=>{
+ const {deliveryLogins}=await import('../../scripts/delivery/promotion-scenario.mjs');
+ assert.throws(()=>deliveryLogins({projectName:'resident'},'/private/resident','original'));
+ const projectName='webapi-enterprise-local-test-11111111-1111-4111-8111-111111111111';
+ const logins=deliveryLogins({projectName,bootstrapUsername:'admin'},'/private/'+projectName,'original');
+ const user={id:'actor',username:'actor'};
+ const client={login:async()=>({id:'other',mustChangePassword:true}),request:assert.fail};
+ await assert.rejects(logins.activate(client,user,'temporary'),/identity/);
+ client.login=async()=>({id:'actor',mustChangePassword:true});
+ client.request=async()=>({id:'actor',mustChangePassword:true});
+ await assert.rejects(logins.activate(client,user,'temporary'),/unrestricted/);
+ assert.throws(()=>logins.passwordFor('actor'));
+ client.login=async()=>({id:'actor',mustChangePassword:false});
+ client.request=assert.fail;
+ await logins.activate(client,user,'temporary');
+ assert.equal(logins.passwordFor('actor'),'temporary');
+});
 function retainedSource(f,projectName='webapi-enterprise-local-test-11111111-1111-4111-8111-111111111111'){const p=f.proof,b=p.backupRestore;p.projectName=projectName;b.sourceEvidenceSupported=true;p.cleanup={retainedForEvidence:true,projectName,ownerId:b.sourceOwnerId,directoryRetained:true,identityVerified:true,containersRemaining:0,volumesRemaining:1,secretFilesRemaining:3,retainedVolumeNames:[projectName+'_migration-evidence']};b.cloneCleanup={retainedForEvidence:true,projectName:b.cloneProjectName,ownerId:b.ownerId,directory:b.cloneDirectory,directoryRetained:true,identityVerified:true,containersRemaining:0,volumesRemaining:1,retainedVolumeNames:[b.cloneProjectName+'_migration-evidence'],remainingOwnedResources:1,ownerVerified:true};}
 async function validate(f){const {validatePromotionProof}=await import('../../scripts/delivery/promotion-evidence.mjs');return validatePromotionProof(f.proof,f.files);}
 test('complete actual observations and matching files pass',async()=>assert.equal((await validate(fixture())).passed,true));
