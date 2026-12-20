@@ -22,7 +22,7 @@ let browser;
 before(async()=>{browser=await chromium.launch({executablePath:process.env.WEBAPI_CHROMIUM_EXECUTABLE});});
 after(async()=>{await browser?.close();});
 
-async function fixture(t,alerts) {
+async function fixture(t,alerts,{readOnly=false}={}) {
   const page=await browser.newPage(),errors=[],writes=[],reads=[],pending=new Map();
   const rules=new Map([[first,rule(first,'规则甲','latency_p95_ms > 100')],[second,rule(second,'规则乙','latency_p95_ms > 900')]]);
   const releases=[];
@@ -43,14 +43,18 @@ async function fixture(t,alerts) {
     if(!pathname.startsWith('/api/v1/'))return route.fulfill({path:join(dist,'index.html')});
     const path=pathname.slice('/api/v1'.length);
     if(path==='/auth/me')return reply({id:'operator',username:'operator',displayName:'值班员',
-      ...organizationPermissions('org',['alert.rule.manage','alert.read']),scopes:[{scope:{organizationId:'org'},accessMode:'read_write'}]});
+      ...organizationPermissions('org',['alert.rule.manage','alert.read']),scopes:[{scope:{organizationId:'org'},accessMode:readOnly?'read_only':'read_write'}]});
     if(path==='/scope-tree')return reply({organizations:[{id:'org',name:'组织'}],
-      projects:[{id:'project',organizationId:'org',name:'项目'}],
-      environments:[{id:'dev',projectId:'project',name:'开发'},{id:'qa',projectId:'project',name:'验收'}]});
+      projects:[{id:'project',organizationId:'org',name:'项目'},{id:'two',organizationId:'org',name:'乙项目'},
+        {id:'empty',organizationId:'org',name:'无可选环境'}],
+      environments:[{id:'dev',projectId:'project',name:'开发'},{id:'qa',projectId:'project',name:'验收'},
+        {id:'two-dev',projectId:'two',name:'乙开发'},{id:'two-qa',projectId:'two',name:'乙验收'}]});
     if(path==='/auth/csrf')return respond('csrf',reply,{token:'test-csrf'});
     if(path==='/notification-limits')return reply({maxRecipients:10,emailConfigured:false,emailEnabled:false,webhookConfigured:false,webhookEnabled:false});
     if(path==='/observability/alerts')return reply(alerts?alerts(new URL(req.url()).searchParams):list([]));
     if(path===base && method==='GET')return reply(list([...rules.values()]));
+    if(path===base+'/preview' && method==='POST')return reply({environmentIds:['two-qa'],includesFutureActiveEnvironments:false});
+    if(path===base+'/test' && method==='POST')return reply({evaluationState:'Known',condition:false,matches:[]});
     const id=path.slice(base.length+1).toLowerCase();
     if(path.startsWith(base+'/') && method==='GET' && rules.has(id)) {
       reads.push(id);
@@ -89,6 +93,69 @@ async function fixture(t,alerts) {
   };
   return {page,rules,reads,writes,hold,dialog,create,visit,openSecond,save};
 }
+
+for(const mode of ['create','edit'])test(mode+' keeps a single environment after changing the rule project',async t=>{
+  const {page,visit,save,create,openSecond,dialog,rules}=await fixture(t);
+  const requests=[];
+  page.on('request',req=>{
+    if(['PUT','POST'].includes(req.method())&&new URL(req.url()).pathname.startsWith('/api/v1'+base)){
+      const {projectId,environmentId,targetType,targetId}=req.postDataJSON();
+      requests.push([new URL(req.url()).pathname.slice(7+base.length),projectId,environmentId,targetType,targetId]);
+    }
+  });
+  const form=mode==='create'?create:dialog;
+  if(mode==='create')await visit('?create=true&api='+first);
+  else {await visit();await openSecond();}
+  const project=form.getByLabel('规则项目'),env=form.getByLabel('规则环境');
+  await project.selectOption('two');
+  assert.equal(await form.getByLabel('规则范围').inputValue(),'Environment');
+  assert.equal(await env.inputValue(),'');
+  for(const name of ['保存规则','只读测试','预览范围'])assert.ok(await button(form,name).isDisabled());
+  await ruleName(form).press('Enter');
+  await form.evaluate(el=>el.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})));
+  await env.selectOption('two-qa');
+  await button(form,'预览范围').click();
+  await form.locator('.notice').getByText('乙验收',{exact:true}).waitFor();
+  await button(form,'只读测试').click();
+  await form.getByText(/当前条件不成立/).waitFor();
+  assert.equal(await save(form),200);
+  assert.deepEqual(requests, ['/preview','/test',mode==='create'?'':'/'+second]
+    .map(suffix=>[suffix,'two','two-qa','Environment',null]));
+  if(mode==='edit'){
+    assert.equal(rules.get(second).definition.environmentId,'two-qa');
+    await dialog.waitFor({state:'hidden'});
+    await openSecond();
+    assert.equal(await project.inputValue(),'two');
+    assert.equal(await env.inputValue(),'two-qa');
+  }
+});
+
+test('only an explicit project scope allows saving without an environment',async t=>{
+  const {visit,openSecond,dialog,save,rules}=await fixture(t);
+  await visit();await openSecond();
+  const scope=dialog.getByLabel('规则范围'),project=dialog.getByLabel('规则项目');
+  await project.selectOption('empty');
+  assert.ok(await button(dialog,'保存规则').isDisabled());
+  await scope.selectOption('Project');
+  await project.selectOption('two');
+  await scope.selectOption('Environment');
+  assert.equal(await project.inputValue(),'two');
+  assert.equal(await dialog.getByLabel('规则环境').inputValue(),'');
+  assert.ok(await button(dialog,'保存规则').isDisabled());
+  await scope.selectOption('Project');
+  assert.equal(await save(dialog),200);
+  assert.equal(rules.get(second).definition.projectId,'two');
+  assert.equal(rules.get(second).definition.environmentId,null);
+});
+
+test('a read-only scope cannot submit edits to a rule from a bookmarked link',async t=>{
+  const {visit,dialog,writes}=await fixture(t,undefined,{readOnly:true});
+  await visit('?edit='+second);
+  await ruleName(dialog).waitFor();
+  assert.ok(await button(dialog,'保存规则').isDisabled());
+  await dialog.evaluate(el=>el.requestSubmit());
+  assert.deepEqual(writes,[]);
+});
 
 async function inbox(t,search,total=220) {
   const requests=[];
