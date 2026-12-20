@@ -50,7 +50,19 @@ export async function runPipelineFaults(c,{stopAfterConcurrent=false}={}){
  if(stopAfterConcurrent)return results;
  run=await start();stage=await currentStage(c,run.id);try{
  await acceptStageTests(c,stage);stage=await waitPipelineStageOrder(()=>currentStage(c,run.id),2);
- await verify('mappingRevision',async()=>{const mapped=await prepareStagePromotion(c,stage,{submit:false}),p=mapped.promotion;await admin.request('/release-promotions/'+p.id+'/mapping',{method:'PUT',headers:{'If-Match':`"${p.revision}"`},body:p.mapping});return {status:await rejection(admin.request('/release-promotions/'+p.id+'/submit',{method:'POST',headers:{'If-Match':`"${p.revision}"`}}),[409,412])};});
+ await verify('mappingRevision',async()=>{
+  const {promotion:p}=await prepareStagePromotion(c,stage,{submit:false});
+  // Saving identical mappings is idempotent. Change a real field before testing the stale revision.
+  const mapping=structuredClone(p.mapping);
+  assert(mapping.routes.length>0);
+  const route=mapping.routes[0];
+  route.timeoutMs=route.timeoutMs===30000?31000:30000;
+  const headers={'If-Match':'"'+p.revision+'"'};
+  const changed=await admin.request('/release-promotions/'+p.id+'/mapping',{method:'PUT',headers,body:mapping});
+  assert(changed.mappingRevision>p.mappingRevision&&changed.revision>p.revision);
+  const status=await rejection(admin.request('/release-promotions/'+p.id+'/submit',{method:'POST',headers}),[409,412]);
+  return {status,priorRevision:p.revision,currentRevision:changed.revision};
+ });
  const resource=c.resources.get(stage.environmentId);await admin.request('/applications/'+resource.app.id+'/permissions',{method:'POST',body:{apiId:c.s.api.id,environmentId:c.source.id,validFrom:new Date(Date.now()-60000).toISOString()}});
  await verify('sharedCredential',async()=>{const mapped=await prepareStagePromotion(c,stage,{submit:false,confirmShared:false});assert.equal(mapped.precheck.canSubmit,false);assert(mapped.precheck.checks.some(x=>x.reasonCode==='shared_credential_confirmation_required'));return {promotionId:mapped.promotion.id};});
  const p=await prepareStagePromotion(c,stage);await c.ctx.compose('stop','worker');try{await post('/releases/'+p.targetReleaseId+'/publish');assert.equal((await admin.request('/releases/'+p.targetReleaseId)).state,'Building');const previous=await admin.request('/release-pipeline-run-stages/'+run.stages[0].id),a=await c.pipelineAcceptor.client.request('/test-acceptances/'+previous.acceptance.id);await c.pipelineAcceptor.client.request('/test-acceptances/'+a.id+'/revoke',{method:'POST',headers:{'If-Match':`"${a.revision}"`},body:{comment:'队列尚未下发时撤销真实来源验收'}});}finally{await c.ctx.compose('up','-d','worker');}
