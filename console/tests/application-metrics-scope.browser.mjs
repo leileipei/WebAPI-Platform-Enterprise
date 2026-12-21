@@ -15,7 +15,7 @@ let browser;
 before(async () => { browser = await chromium.launch({executablePath:process.env.WEBAPI_CHROMIUM_EXECUTABLE}); });
 after(async () => { await browser?.close(); });
 
-async function metricsPage(t, projectId, environmentId) {
+async function metricsPage(t, projectId, environmentId, {logRead=true}={}) {
   const page = await browser.newPage();
   t.after(() => page.close());
   page.setDefaultTimeout(6000);
@@ -32,7 +32,7 @@ async function metricsPage(t, projectId, environmentId) {
     if (path.startsWith('/assets/')) return route.fulfill({path:join(dist, path.slice(1))});
     if (!path.startsWith('/api/v1/')) return route.fulfill({path:join(dist, 'index.html')});
     if (path === '/api/v1/auth/me') return reply({id:'reader', username:'reader', displayName:'测试用户',
-      permissions:['app.read','metrics.read','log.read','trace.read'], scopes:[{scope:{organizationId}, accessMode:'read_only'}]});
+      permissions:['app.read','metrics.read',...(logRead?['log.read']:[]),'trace.read'], scopes:[{scope:{organizationId}, accessMode:'read_only'}]});
     if (path === '/api/v1/scope-tree') return reply({organizations:[{id:organizationId, name:'组织', status:'Active'}], projects, environments});
     if (path === '/api/v1/applications/' + app) return reply({
       application:{id:app, organizationId, projectId:null, code:'SHARED', name:'组织共享应用', status:'Active', revision:1},
@@ -84,6 +84,10 @@ const detail = '/observability/apis/' + ordersApi;
 const overview = '/observability/metrics';
 
 for (const {name, path, query, group, rowId, expectedApi} of [
+  {name:'HTTP 503 on API detail with application and destination filters', path:detail,
+    query:{api:billingApi, app, destination}, group:'Status', rowId:'503', expectedApi:ordersApi},
+  {name:'HTTP 204 across authorized environments', path:overview, query:{api:billingApi, all:'true'},
+    group:'Status', rowId:'204', expectedApi:billingApi},
   {name:'application on API detail', path:detail, group:'Application', rowId:app, expectedApi:ordersApi},
   {name:'destination on API detail with a different API in the URL query', path:detail, query:{api:billingApi},
     group:'Destination', rowId:destination, expectedApi:ordersApi},
@@ -100,14 +104,17 @@ for (const {name, path, query, group, rowId, expectedApi} of [
       route => route.fulfill({json:envelope({kpis:[], trends:{}, nodeHealth:[], page:2, pageSize:50, totalGroups:51,
         groups:[{key:rowId, name:'所选资源', values:[]}]})}));
 
+    const status = group==='Status'?rowId:null;
     const logs = [ordersApi, billingApi].map(apiId => ({
       id:apiId, time:fixedRange.end, environmentId:'alpha-qa', apiId, applicationKey:app, destinationId:destination,
-      method:'GET', pathTemplate:apiId===ordersApi?'/orders':'/billing', status:200, durationMs:5, outcome:'Success',
+      method:'GET', pathTemplate:apiId===ordersApi?'/orders':'/billing', status:status?Number(status):200, durationMs:5, outcome:'Success',
       requestId:apiId, traceId:null, maskedIp:'', nodeName:'qa', configVersion:1, deploymentSequence:1, policyDecisions:[]
     }));
+    if (status) logs.push({...logs.find(row => row.apiId===expectedApi), id:'other-status', status:200});
     await page.route('**/api/v1/observability/logs?*', route => {
       const params = new URL(route.request().url()).searchParams;
-      const items = logs.filter(row => !params.has('apiId') || row.apiId===params.get('apiId'));
+      const items = logs.filter(row => (!params.has('apiId') || row.apiId===params.get('apiId')) &&
+        (!params.has('status') || String(row.status)===params.get('status')));
       return route.fulfill({json:envelope({items, nextCursor:null, truncated:false})});
     });
     const search = new URLSearchParams({group, range:'6h', end:fixedRange.end, page:'2', cursor:'previous-page', ...query});
@@ -118,8 +125,9 @@ for (const {name, path, query, group, rowId, expectedApi} of [
     ]);
     const params = new URL(request.url()).searchParams;
     assert.equal(params.get('apiId'), expectedApi);
-    assert.equal(params.get('applicationId'), group==='Application'?app:null);
-    assert.equal(params.get('destinationId'), group==='Destination'?destination:null);
+    assert.equal(params.get('status'), status);
+    assert.equal(params.get('applicationId'), group==='Application'?app:query?.app??null);
+    assert.equal(params.get('destinationId'), group==='Destination'?destination:query?.destination??null);
     assert.equal(params.get('organizationId'), organizationId);
     assert.equal(params.get('projectId'), 'alpha');
     assert.equal(params.get('environmentId'), query?.all?null:'alpha-qa');
@@ -129,10 +137,31 @@ for (const {name, path, query, group, rowId, expectedApi} of [
     const location = new URL(page.url());
     assert.equal(location.searchParams.get('page'), '1');
     assert.equal(location.searchParams.get('api'), expectedApi);
+    assert.equal(location.searchParams.get('status'), status);
     const rows = page.locator('.table-wrap tbody tr');
     await rows.first().waitFor();
     assert.deepEqual(await rows.locator('td:nth-child(3)').evaluateAll(cells => cells.map(cell => cell.title)),
       expectedApi ? [expectedApi] : [ordersApi, billingApi]);
+  });
+}
+
+for (const logRead of [true,false]) {
+  test(logRead?'status rows without an exact HTTP code cannot open unfiltered logs'
+    :'status rows require access log permission even for valid HTTP codes', async t => {
+    const page = await metricsPage(t, 'alpha', 'alpha-qa', {logRead});
+    const keys = ['100','503','599','0','None','Unknown','099','600','5xx','ClientAborted',destination];
+    await page.route('**/api/v1/observability/metrics?*', route => route.fulfill({json:{
+      sourceState:'Available', range:fixedRange, coverage:{complete:true, missingNodes:[], truncated:false},
+      data:{kpis:[], trends:{}, nodeHealth:[], page:1, pageSize:50, totalGroups:keys.length,
+        groups:keys.map(key => ({key, name:'HTTP '+key, values:[]}))}
+    }}));
+    await page.goto('http://127.0.0.1'+overview+'?group=Status&range=6h&end='+fixedRange.end);
+    const rows = page.getByRole('row').filter({hasText:'HTTP '});
+    await rows.first().waitFor();
+    assert.equal(await rows.count(),keys.length);
+    const links = rows.getByRole('link',{name:'访问日志',exact:true});
+    assert.deepEqual(await links.evaluateAll(items => items.map(item => new URL(item.href).searchParams.get('status'))),
+      logRead?['100','503','599']:[]);
   });
 }
 

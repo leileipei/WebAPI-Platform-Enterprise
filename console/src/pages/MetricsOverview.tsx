@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react';import {IconChartLine,IconActivity,IconClock,IconAlertTriangle,IconArrowUpRight,IconRefresh} from '@tabler/icons-react';
 import {useWorkspace,Link,navigate} from '../Shell';import {useSession} from '../auth/SessionProvider';import {ApiError} from '../api/client';import {loadMetrics,type MetricsDto,type ObservationEnvelope,type MetricValue} from '../api/observability';
-import {readObservationLink,serializeObservationSearch,observationRange,createObservationGate,metricDisplay,type ObservationSearch} from '../observability/query-state.mjs';import {TrendChart} from '../observability/TrendChart';import {SourceNotice,sourceNames} from '../observability/SourceNotice';
+import {readObservationLink,serializeObservationSearch,observationIdPattern,observationRange,createObservationGate,metricDisplay,type ObservationSearch} from '../observability/query-state.mjs';import {TrendChart} from '../observability/TrendChart';import {SourceNotice,sourceNames} from '../observability/SourceNotice';
 import {ClusterHealthTable} from '../observability/ClusterHealthTable';
 import {observationErrorLabel} from '../observability/investigation-state.mjs';
 const metricNames:Record<string,string>={request_count:'请求总数',request_rps:'平均吞吐 RPS',success_ratio:'请求成功率',error_4xx_count:'4xx 请求',error_4xx_ratio:'4xx 占比',error_5xx_count:'5xx 请求',error_5xx_ratio:'5xx 占比',latency_p50_ms:'P50 延迟',latency_p95_ms:'P95 延迟',latency_p99_ms:'P99 延迟',unhealthy_destinations:'异常后端目标',cancelled_count:'客户端取消',circuit_rejected_count:'熔断拒绝请求',rate_limit_store_unavailable_count:'限流存储故障请求',rate_limited_count:'限流拒绝请求数'};
@@ -9,6 +9,18 @@ const icons=[IconActivity,IconChartLine,IconActivity,IconClock,IconAlertTriangle
 const primary=['request_count','request_rps','success_ratio','latency_p95_ms','error_5xx_ratio','unhealthy_destinations'];
 const policyMetrics=['circuit_rejected_count','rate_limit_store_unavailable_count'];
 const policyStates={...sourceNames,NoData:'暂无策略样本'};
+const resourceId=new RegExp('^'+observationIdPattern+'$');
+function rankingFilter(group:ObservationSearch['group'],key:string):Partial<ObservationSearch>|undefined{
+ // A missing response code (None or 0) cannot be matched by an HTTP status filter.
+ if(group==='Status')return /^[1-5][0-9]{2}$/.test(key)?{status:key}:undefined;
+ if(!resourceId.test(key))return;
+ switch(group){
+  case 'Api':return {api:key};
+  case 'Application':return {app:key};
+  case 'Destination':return {destination:key};
+ }
+}
+
 export function MetricsOverview({apiId,search}:{apiId?:string;search:string}){
  const ws=useWorkspace(),session=useSession(),{query,invalid}=readObservationLink(search,'metrics'),gate=useRef(createObservationGate());
  const selectedApi=apiId||query.api;
@@ -74,7 +86,18 @@ export function MetricsOverview({apiId,search}:{apiId?:string;search:string}){
    {singleEnvironment&&session.can('gateway.config.read',ws.scope)&&<> <Link to="/snapshots">查看当前环境配置快照</Link></>}
   </p>
  </section>
- <section className="card"><div className="ob-card-head"><div><h3>调用排行榜</h3><small>{query.sort?.startsWith('latency')?'慢调用排序':'按所选指标降序'} · 授权范围内聚合</small></div><label>排序<select aria-label="指标排序" value={query.sort||'request_count'} onChange={e=>update({sort:e.target.value})}><option value="request_count">请求量</option><option value="latency_p95_ms">慢 API · P95</option><option value="latency_p99_ms">慢 API · P99</option><option value="error_5xx_ratio">5xx 占比</option></select></label><label>分组<select aria-label="指标分组" value={query.group} onChange={e=>update({group:e.target.value as ObservationSearch['group']})}><option value="Api">API</option><option value="Application">应用</option><option value="Destination">后端目标</option><option value="Status">HTTP 状态</option><option value="None">不分组</option></select></label></div><div className="table-wrap"><table><thead><tr><th>资源</th><th>请求量</th><th>平均 RPS</th><th>成功率</th><th>P95 延迟</th><th>5xx 占比</th><th>关联数据</th></tr></thead><tbody>{data?.groups.map(row=>{const rowValue=(key:string)=>{const k=row.values.find(v=>v.metric===key);return k?metricDisplay(k):'—';};const isId=/^[0-9a-f-]{36}$/i.test(row.key),queryFilter=query.group==='Api'?{api:row.key}:query.group==='Application'?{app:row.key}:{destination:row.key};return <tr key={row.key}><td>{isId&&query.group==='Api'?<Link to={'/observability/apis/'+row.key+related}>{row.name}</Link>:isId&&query.group==='Application'&&session.can('app.read',ws.scope)?<Link to={'/applications/'+row.key}>{row.name}</Link>:row.name}</td>{['request_count','request_rps','success_ratio','latency_p95_ms','error_5xx_ratio'].map(key=><td key={key}>{rowValue(key)}</td>)}<td>{session.can('log.read',ws.scope)&&isId?<Link to={'/observability/logs'+serializeObservationSearch({...relatedQuery,...queryFilter})}>访问日志</Link>:<small>—</small>}</td></tr>;})}</tbody></table>{!data?.groups.length&&<div className="empty">当前窗口暂无可用分组</div>}</div><div className="pagination"><span>共 {data?.totalGroups??0} 个分组 · 每页 50 个</span><div><button disabled={!data||data.page<=1||current?.loading} onClick={()=>update({page:(data?.page||1)-1})}>上一页</button><span>{data?.page??query.page}</span><button disabled={!data||data.page*data.pageSize>=data.totalGroups||current?.loading} onClick={()=>update({page:(data?.page||1)+1})}>下一页</button></div></div></section>
+ <section className="card"><div className="ob-card-head"><div><h3>调用排行榜</h3><small>{query.sort?.startsWith('latency')?'慢调用排序':'按所选指标降序'} · 授权范围内聚合</small></div><label>排序<select aria-label="指标排序" value={query.sort||'request_count'} onChange={e=>update({sort:e.target.value})}><option value="request_count">请求量</option><option value="latency_p95_ms">慢 API · P95</option><option value="latency_p99_ms">慢 API · P99</option><option value="error_5xx_ratio">5xx 占比</option></select></label><label>分组<select aria-label="指标分组" value={query.group} onChange={e=>update({group:e.target.value as ObservationSearch['group']})}><option value="Api">API</option><option value="Application">应用</option><option value="Destination">后端目标</option><option value="Status">HTTP 状态</option><option value="None">不分组</option></select></label></div><div className="table-wrap"><table><thead><tr><th>资源</th><th>请求量</th><th>平均 RPS</th><th>成功率</th><th>P95 延迟</th><th>5xx 占比</th><th>关联数据</th></tr></thead><tbody>{data?.groups.map(row=>{
+  const rowValue=(key:string)=>{const k=row.values.find(v=>v.metric===key);return k?metricDisplay(k):'—';};
+  const filter=rankingFilter(query.group,row.key);
+  return <tr key={row.key}>
+   <td>{filter?.api?<Link to={'/observability/apis/'+filter.api+related}>{row.name}</Link>
+    :filter?.app&&session.can('app.read',ws.scope)?<Link to={'/applications/'+filter.app}>{row.name}</Link>:row.name}</td>
+   {['request_count','request_rps','success_ratio','latency_p95_ms','error_5xx_ratio'].map(key=><td key={key}>{rowValue(key)}</td>)}
+   <td>{filter&&session.can('log.read',ws.scope)
+    ?<Link to={'/observability/logs'+serializeObservationSearch({...relatedQuery,...filter})}>访问日志</Link>
+    :<small>—</small>}</td>
+  </tr>;
+ })}</tbody></table>{!data?.groups.length&&<div className="empty">当前窗口暂无可用分组</div>}</div><div className="pagination"><span>共 {data?.totalGroups??0} 个分组 · 每页 50 个</span><div><button disabled={!data||data.page<=1||current?.loading} onClick={()=>update({page:(data?.page||1)-1})}>上一页</button><span>{data?.page??query.page}</span><button disabled={!data||data.page*data.pageSize>=data.totalGroups||current?.loading} onClick={()=>update({page:(data?.page||1)+1})}>下一页</button></div></div></section>
  <section className="card ob-nodes"><div className="ob-card-head"><h3>{healthApplicable?'采集节点与后端健康':'采集节点'}</h3><small>{healthApplicable?'健康状态来源于网关实际探测':'后端健康暂不支持 API / 应用维度，显示 —'}</small></div><div className="table-wrap"><table><thead><tr><th>节点</th><th>环境</th><th>采集</th><th>Healthy</th><th>Unhealthy</th><th>Unknown / Disabled</th></tr></thead><tbody>{data?.nodeHealth.map(node=><tr key={node.environmentId+node.nodeName}><td>{node.nodeName}</td><td>{ws.tree.environments.find(e=>e.id===node.environmentId)?.name||'—'}</td><td><span className={'badge '+(node.health==='Available'?'green':'amber')}>{node.health==='Available'?'新鲜':'缺失 / 过期'}</span></td><td>{healthApplicable?node.destinations.filter(d=>d.health==='Healthy').length:'—'}</td><td>{healthApplicable?node.destinations.filter(d=>d.health==='Unhealthy').length:'—'}</td><td>{healthApplicable?node.destinations.filter(d=>['Unknown','Disabled'].includes(d.health)).length:'—'}</td></tr>)}</tbody></table>{!data?.nodeHealth.length&&<div className="empty">暂无已启用采集节点</div>}</div></section>
  {healthApplicable&&data&&<ClusterHealthTable nodes={data.nodeHealth} environments={ws.tree.environments} destinationId={query.destination}/>}
  <div className="ob-footer-links">{session.can('log.read',ws.scope)&&<Link to={'/observability/logs'+related}>查看访问日志 →</Link>}{session.can('trace.read',ws.scope)&&<Link to={'/observability/traces'+related}>查找调用链 →</Link>}<span className="muted">请求数与分位延迟为采样估计</span></div>
