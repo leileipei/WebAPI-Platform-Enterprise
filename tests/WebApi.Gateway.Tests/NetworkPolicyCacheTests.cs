@@ -6,12 +6,15 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using WebApi.Gateway.Observability;
+using WebApi.Gateway.Policies;
 using WebApi.Gateway.Tests.Support;
 using WebApi.Infrastructure.Persistence.Entities;
 using Xunit;
 using Xunit.Abstractions;
 using static WebApi.Gateway.Tests.Support.RecordingTelemetrySink;
 namespace WebApi.Gateway.Tests;
+// Keep the real cache decision deadline isolated from unrelated host/Redis load.
+[Collection("Response cache Redis")]
 public sealed class NetworkPolicyCacheTests(ITestOutputHelper output)
 {
     private static void Telemetry(CachePipelineFixture fixture,RecordingTelemetrySink sink)
@@ -47,13 +50,99 @@ public sealed class NetworkPolicyCacheTests(ITestOutputHelper output)
         using var failed=await Get(fixture,null,"/other");Assert.Equal(HttpStatusCode.UnprocessableEntity,failed.StatusCode);Assert.Equal(reads,fixture.Stores.Sum(s=>s.Reads.Count));Assert.Equal(1,fixture.Calls);
     }
     [Fact]
-    public async Task Cache_NetworkPolicyPublishAndRollback_AlwaysUseColdSequencePartitions()
+    public async Task Cache_CommandDeadlineAfterReadinessBypassesWithoutFillingPartition()
     {
-        await using var fixture=new CachePipelineFixture();fixture.Respond=async(ctx,n)=>{ctx.Response.Headers.Vary="Origin";await ctx.Response.WriteAsJsonAsync(new{items=new[]{"original"},backend=n});};await fixture.Init();await fixture.PrepareCacheConnectionsAsync();await CorsPipelineTests.BindAsync(fixture.F);var policy=await TransformPipelineTests.BindAsync(fixture.F,AppendConfig());var original=await fixture.F.PublishAsync();await fixture.F.ApplyBothAsync(original);
-        using(var first=await Get(fixture,"https://portal.example.com")){first.EnsureSuccessStatusCode();Assert.Contains("mapped",await first.Content.ReadAsStringAsync());}await fixture.WaitWrites(1);using(var hit=await Get(fixture,"https://portal.example.com",node:1)){hit.EnsureSuccessStatusCode();}Assert.Equal(1,fixture.Calls);
-        await using(var db=fixture.F.Control.Context()){var saved=await db.Set<Policy>().SingleAsync(p=>p.Id==policy.Id);saved.Config=AppendConfig().Replace("\"mapped\"","\"new\"",StringComparison.Ordinal);saved.VersionNo++;await db.SaveChangesAsync();}
-        var next=await fixture.F.PublishAsync();await fixture.F.ApplyBothAsync(next);using(var fresh=await Get(fixture,"https://portal.example.com",node:1)){fresh.EnsureSuccessStatusCode();using var json=JsonDocument.Parse(await fresh.Content.ReadAsStringAsync());Assert.Equal(new[]{"original","new"},json.RootElement.GetProperty("items").EnumerateArray().Select(i=>i.GetString()));Assert.Equal(2,json.RootElement.GetProperty("backend").GetInt32());}await fixture.WaitWrites(2);
-        var rollback=await fixture.Rollback(next,original.Envelope.ConfigVersion);await fixture.F.ApplyBothAsync(rollback);using(var restored=await Get(fixture,"https://portal.example.com")){restored.EnsureSuccessStatusCode();using var json=JsonDocument.Parse(await restored.Content.ReadAsStringAsync());Assert.Equal(new[]{"original","mapped"},json.RootElement.GetProperty("items").EnumerateArray().Select(i=>i.GetString()));Assert.Equal(3,json.RootElement.GetProperty("backend").GetInt32());Assert.Equal(rollback.Envelope.DeploymentSequence.ToString(),restored.Headers.GetValues("X-WebApi-Deployment-Sequence").Single());}Assert.Equal(3,fixture.Calls);
+        await using var connection = new GatedRedisConnection();
+        connection.Release();
+        await using var fixture = new CachePipelineFixture();
+        var configure = fixture.F.ConfigureGateway;
+        fixture.F.ConfigureGateway = builder =>
+        {
+            configure?.Invoke(builder);
+            builder.Configuration["GatewayPolicies:Cache:RedisConnection"] = connection.ConnectionString;
+        };
+        await fixture.Init();
+        await fixture.PrepareCacheConnectionsAsync();
+        await CorsPipelineTests.BindAsync(fixture.F);
+        await fixture.F.ApplyBothAsync(await fixture.F.PublishAsync());
+
+        connection.HoldCommands();
+        try
+        {
+            using var response = await Get(fixture, "https://portal.example.com", node: 1);
+            response.EnsureSuccessStatusCode();
+            Assert.Equal("business-data-1", await response.Content.ReadAsStringAsync());
+            var store = fixture.Stores[1];
+            Assert.Equal(CacheReadKind.Unavailable, Assert.Single(store.Reads));
+            Assert.Contains(store.Phases, e => e.Phase == ResponseCachePhase.Decision &&
+                e.Outcome == ResponseCacheOutcome.BudgetElapsed && e.WaitingFor == ResponseCachePhase.Command);
+            Assert.Equal(0, store.WriteAttempts);
+            Assert.Equal(1, fixture.Calls);
+        }
+        finally
+        {
+            connection.Release();
+        }
     }
 
+    [Fact]
+    public async Task Cache_NetworkPolicyPublishAndRollback_AlwaysUseColdSequencePartitions()
+    {
+        const string origin = "https://portal.example.com";
+        await using var fixture = new CachePipelineFixture();
+        fixture.Respond = async (ctx, n) =>
+        {
+            ctx.Response.Headers.Vary = "Origin";
+            await ctx.Response.WriteAsJsonAsync(new { items = new[] { "original" }, backend = n });
+        };
+        await fixture.Init();
+        await fixture.PrepareCacheConnectionsAsync();
+        await CorsPipelineTests.BindAsync(fixture.F);
+        var policy = await TransformPipelineTests.BindAsync(fixture.F, AppendConfig());
+        var original = await fixture.F.PublishAsync();
+        await fixture.F.ApplyBothAsync(original);
+
+        async Task CheckResponse(int node, CacheReadKind expected, string value, int backend, long sequence)
+        {
+            var store = Assert.IsType<CachePipelineFixture.ObservedStore>(
+                fixture.F.Gateways[node].Services.GetRequiredService<IResponseCacheStore>());
+            var before = store.Reads.Count;
+            using var response = await Get(fixture, origin, node: node);
+            response.EnsureSuccessStatusCode();
+            // A bypass can return the right backend body but never populates a partition.
+            var reads = store.Reads.ToArray();
+            if (reads.Length != before + 1 || reads[before] != expected)
+                Assert.Fail($"Expected one cache {expected} on node {node}. " + fixture.CacheDiagnostics());
+
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal(new[] { "original", value }, json.RootElement.GetProperty("items").EnumerateArray().Select(i => i.GetString()));
+            Assert.Equal(backend, json.RootElement.GetProperty("backend").GetInt32());
+            Assert.Equal(sequence.ToString(), response.Headers.GetValues("X-WebApi-Deployment-Sequence").Single());
+            Assert.Equal(backend, fixture.Calls);
+        }
+
+        await CheckResponse(0, CacheReadKind.Miss, "mapped", 1, original.Envelope.DeploymentSequence);
+        await fixture.WaitWrites(1);
+        await CheckResponse(1, CacheReadKind.Hit, "mapped", 1, original.Envelope.DeploymentSequence);
+
+        await using (var db = fixture.F.Control.Context())
+        {
+            var saved = await db.Set<Policy>().SingleAsync(p => p.Id == policy.Id);
+            saved.Config = AppendConfig().Replace("\"mapped\"", "\"new\"", StringComparison.Ordinal);
+            saved.VersionNo++;
+            await db.SaveChangesAsync();
+        }
+        var next = await fixture.F.PublishAsync();
+        await fixture.F.ApplyBothAsync(next);
+        await CheckResponse(1, CacheReadKind.Miss, "new", 2, next.Envelope.DeploymentSequence);
+        await fixture.WaitWrites(2);
+        await CheckResponse(0, CacheReadKind.Hit, "new", 2, next.Envelope.DeploymentSequence);
+
+        var rollback = await fixture.Rollback(next, original.Envelope.ConfigVersion);
+        await fixture.F.ApplyBothAsync(rollback);
+        await CheckResponse(0, CacheReadKind.Miss, "mapped", 3, rollback.Envelope.DeploymentSequence);
+        await fixture.WaitWrites(3);
+        await CheckResponse(1, CacheReadKind.Hit, "mapped", 3, rollback.Envelope.DeploymentSequence);
+        Assert.Equal(3, fixture.Stores.Sum(store => store.WriteAttempts));
+    }
 }
