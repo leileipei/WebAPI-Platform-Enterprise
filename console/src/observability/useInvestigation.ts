@@ -30,7 +30,17 @@ export function useInvestigation<T>({search,path,permission,ip='',load}:{search:
    setDraft(cleared);
    update(cleared);
  }
- function next(cursor:string){if(invalid)return;trail.current.record(trailKey,search);navigate(path+serializeObservationSearch({...query,cursor,page:(query.page||1)+1}));}
- function previous(){if(invalid)return;const back=trail.current.previous(trailKey);if(back)navigate(path+back);else if(query.cursor)update({});}
- return {ws,session,query,scope,identity,draft,setDraft,reset,invalid,invalidDraft,range:current?.data?.range||observationRange(query),allowed,envelope:current?.data,error:invalid?linkError:current?.error,errorStatus:invalid?422:current?.errorStatus,loading:current?.loading||false,reload:()=>setTick(t=>t+1),update,next,previous,hasPrevious:!invalid&&(trail.current.hasPrevious(trailKey)||!!query.cursor)};
+ function next(cursor:string){
+   if(invalid)return;
+   const target=serializeObservationSearch({...query,cursor,page:(query.page||1)+1});
+   trail.current.record(trailKey,target,search);
+   navigate(path+target);
+ }
+ function previous(){
+   if(invalid||!query.cursor)return;
+   const back=trail.current.previous(trailKey,search);
+   if(back!==undefined)navigate(path+back);
+   else update({});
+ }
+ return {ws,session,query,scope,identity,draft,setDraft,reset,invalid,invalidDraft,range:current?.data?.range||observationRange(query),allowed,envelope:current?.data,error:invalid?linkError:current?.error,errorStatus:invalid?422:current?.errorStatus,loading:current?.loading||false,reload:()=>setTick(t=>t+1),update,next,previous,hasPrevious:!invalid&&!!query.cursor};
 }

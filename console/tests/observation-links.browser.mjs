@@ -15,7 +15,7 @@ let browser;
 before(async () => { browser = await chromium.launch({executablePath:process.env.WEBAPI_CHROMIUM_EXECUTABLE}); });
 after(async () => { await browser?.close(); });
 
-async function fixture(t,{event,metricsStatus=200,metricsRead=true,historical=false}={}) {
+async function fixture(t,{cursors,log,event,metricsStatus=200,metricsRead=true,historical=false}={}) {
   const page = await browser.newPage();
   const requests = [], errors = [];
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
@@ -43,8 +43,12 @@ async function fixture(t,{event,metricsStatus=200,metricsRead=true,historical=fa
       'X-WebApi-Export-Rows':'0', 'X-WebApi-Export-Truncated':'false', 'X-WebApi-Source-State':'NoData'}});
     if (path.startsWith('traces/')) return route.fulfill({status:404, json:{detail:'NoTrace'}});
     const range = {start:q.get('start'), end:q.get('end')};
+    if (log && (path === 'logs' || path === 'logs/'+log.id)) {
+      const data = path === 'logs' ? {items:[log], nextCursor:null, truncated:false} : log;
+      return reply({data, range, observedAt:end, coverage:{complete:true, missingNodes:[]}, sourceState:'Available'});
+    }
     const data = path.endsWith('metrics') ? {kpis:[], trends:{}, groups:[], totalGroups:0, page:1, pageSize:50, nodeHealth:[], destinationHistoricalOnly:historical && q.has('destinationId')}
-      : {items:[], nextCursor:q.has('cursor') ? null : 'next', truncated:false};
+      : {items:[], nextCursor:cursors ? cursors.get(q.get('cursor')) ?? null : q.has('cursor') ? null : 'next', truncated:false};
     return reply({data, range, observedAt:range.end, coverage:{complete:true, missingNodes:[], truncated:false}, sourceState:'Available', sampling:null});
   });
   async function expectRequest(path, action) {
@@ -296,3 +300,75 @@ test('a missing destination keeps the environment option without opening a broad
   assert.ok(await page.getByRole('button',{name:/查看关联环境指标/}).isVisible());
   assert.ok(!requests.some(r=>r.path.endsWith('metrics')));
 });
+
+for (const via of ['row','drawer']) {
+  for (const scope of ['application','destination','both','neither']) {
+    test('log '+via+' keeps '+scope+' filter in trace search and detail', async t => {
+      const app = '4faffe6d-41bf-49f0-8577-451aa22d24be', destination = '1c0d0599-3b86-44dd-b354-95d35ddc9aac';
+      const log = {id:'ee66d536-3f14-403a-a3f4-caa3b53760ee', apiId:api, traceId:trace, environmentId:'dev',
+        applicationKey:app, destinationId:destination, time:end, status:503, durationMs:3,
+        method:'GET', pathTemplate:'/orders', outcome:'Completed', policyDecisions:[]};
+      const {page, requests, expectRequest} = await fixture(t,{log});
+      const link = new URL(origin+'logs?range=6h&end='+end+'&api='+api+'&cursor=next&page=2&status=503&keyword=orders&maxDuration=90');
+      if (scope==='application' || scope==='both') link.searchParams.set('app',app);
+      if (scope==='destination' || scope==='both') link.searchParams.set('destination',destination);
+      const logs = await expectRequest('logs',()=>page.goto(link.href));
+      if (via==='drawer') await expectRequest('logs/'+log.id,()=>button(page,'查看详情').click());
+      const target = via==='drawer' ? page.getByRole('link',{name:/打开此请求调用链/}) : page.locator('td a[href*="observability/traces"]');
+      const list = await expectRequest('traces',()=>target.click());
+      await page.getByText(/NoTrace · 未找到/).first().waitFor();
+      const detail = requests.find(r=>r.path==='traces/'+trace).q;
+      assert.equal(list.get('traceId'),trace);
+      for (const q of [logs,list,detail]) {
+        assert.equal(q.get('applicationId'),link.searchParams.get('app'));
+        assert.equal(q.get('destinationId'),link.searchParams.get('destination'));
+        assert.equal(q.get('apiId'),api);
+        assert.equal(q.get('environmentId'),'dev');
+        assert.equal(q.get('start'),logs.get('start'));
+        assert.equal(q.get('end'),end);
+      }
+      for (const key of ['cursor','status','keyword','maxDuration']) {
+        assert.equal(params(page).has(key),false);
+        assert.equal(list.has(key),false);
+      }
+    });
+  }
+}
+
+for (const path of ['logs','traces']) {
+  for (const route of ['back','forward','first','buttons']) {
+    test(path+' cursor navigation after '+route, async t => {
+      const cursors = new Map([[null,'second'],['second','third']]);
+      const {page,expectRequest} = await fixture(t,{cursors});
+      const prev = button(page,'上一页');
+      async function go(action,cursor) {
+        const q = await expectRequest(path,action);
+        assert.equal(q.get('cursor'),cursor);
+        assert.equal(q.get('end'),end);
+        assert.equal(q.get('apiId'),api);
+      }
+      const next = () => button(page,'下一页').click();
+      const previous = () => prev.click();
+      await go(()=>page.goto(origin+path+'?api='+api+'&range=6h&end='+end),null);
+      await go(next,'second');
+      if (route==='first') {
+        await go(()=>page.goBack(),null);
+      } else {
+        await go(next,'third');
+        if (route==='back') await go(()=>page.goBack(),'second');
+        else {
+          if (route==='forward') {
+            await go(()=>page.goBack(),'second');
+            await go(()=>page.goBack(),null);
+            await go(()=>page.goForward(),'second');
+            await go(()=>page.goForward(),'third');
+          }
+          await go(previous,'second');
+        }
+        await go(previous,null);
+      }
+      await page.getByRole('button',{name:'下一页',disabled:false}).waitFor();
+      assert.equal(await prev.isDisabled(),true);
+    });
+  }
+}

@@ -10,6 +10,54 @@ public sealed class ObservationTraceTests
         await using(var db=f.Context()){db.Add(new GatewayNode{EnvironmentId=f.Environment.Id,NodeName="trace-node"});await db.SaveChangesAsync();}using var login=await f.LoginAsync();login.EnsureSuccessStatusCode();source.EnvironmentId=f.Environment.Id;source.ApiId=f.Api.Id;return(f,source);
     }
     private static string Url(ApiFixture f,TraceProtocolHandler source,string? trace=null)=>$"/api/v1/observability/traces{(trace is null?"":"/"+trace)}?organizationId={f.Organization.Id}&projectId={f.Project.Id}&environmentId={f.Environment.Id}&start={Uri.EscapeDataString(source.Start.ToString("O"))}&end={Uri.EscapeDataString(source.End.ToString("O"))}";
+    [Theory]
+    [InlineData(729, -3600001, false)] // Just before the start
+    [InlineData(729, -3600000, true)]  // Start is inclusive
+    [InlineData(729, -511, true)]      // 218 ms into the last second
+    [InlineData(729, -255, true)]      // 474 ms into the last second
+    [InlineData(729, 0, false)]        // End is exclusive
+    [InlineData(729, 1, false)]
+    [InlineData(0, -1, true)]          // Exact second, no extra second needed
+    public async Task TempoWindowCoversSearchAndDetailWithoutExposingOutOfRangeSpans(
+        int cutoffMilliseconds, int relativeStartMilliseconds, bool visible)
+    {
+        var (f, source) = await FixtureAsync();
+        await using var fixture = f;
+        var second = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 5;
+        source.End = DateTimeOffset.FromUnixTimeSeconds(second).AddMilliseconds(cutoffMilliseconds);
+        source.SpanOffset = TimeSpan.FromMilliseconds(relativeStartMilliseconds);
+
+        using var search = await f.Client.GetAsync(Url(f, source));
+        search.EnsureSuccessStatusCode();
+        var page = (await search.Content.ReadFromJsonAsync<ObservationEnvelope<CursorPage<TraceSummaryDto>>>())!;
+        using var detail = await f.Client.GetAsync(Url(f, source, source.TraceId));
+        if (visible)
+        {
+            Assert.Equal(source.TraceId, Assert.Single(page.Data!.Items).TraceId);
+            detail.EnsureSuccessStatusCode();
+            var trace = (await detail.Content.ReadFromJsonAsync<ObservationEnvelope<TraceDetailDto>>())!;
+            Assert.Equal(source.SpanStart, Assert.Single(trace.Data!.Spans).Start);
+        }
+        else
+        {
+            Assert.Empty(page.Data!.Items);
+            Assert.Equal(HttpStatusCode.NotFound, detail.StatusCode);
+        }
+
+        // The fake returns the span even outside the window, as a coarse index may do.
+        var requests = source.Requests.Where(u => u.AbsolutePath == "/api/search" ||
+            u.AbsolutePath == "/api/traces/" + source.TraceId).ToList();
+        Assert.Single(requests, u => u.AbsolutePath == "/api/search");
+        Assert.Contains(requests, u => u.AbsolutePath == "/api/traces/" + source.TraceId);
+        foreach (var request in requests)
+        {
+            var query = QueryHelpers.ParseQuery(request.Query);
+            Assert.Equal((second - 3600).ToString(CultureInfo.InvariantCulture), query["start"].ToString());
+            var end = cutoffMilliseconds == 0 ? second : second + 1;
+            Assert.Equal(end.ToString(CultureInfo.InvariantCulture), query["end"].ToString());
+        }
+    }
+
     [Theory][InlineData(false)][InlineData(true)]
     public async Task FirstLossAndCollectorDownstreamFailureCannotClaimComplete(bool collector)
     {
@@ -136,7 +184,10 @@ public sealed class TraceProtocolHandler:HttpMessageHandler
 {
     public string ApplicationLabel="Unknown";public Guid EnvironmentId,ApiId;public Guid? ForeignEnvironmentId;public bool Unscoped,IncludeClient,MiddleGap,FirstLoss,CollectorLoss;public int Status=200;public int CandidateCount=1;
     public string TraceId="1234567890abcdef1234567890abcdef";public ConcurrentQueue<Uri> Requests{get;}=new();
-    public DateTimeOffset End{get;}=DateTimeOffset.UtcNow.AddSeconds(-1);public DateTimeOffset Start=>End.AddHours(-1);public DateTimeOffset SpanStart=>End.AddSeconds(-5);
+    public DateTimeOffset End { get; set; } = DateTimeOffset.UtcNow.AddSeconds(-1);
+    public DateTimeOffset Start => End.AddHours(-1);
+    public TimeSpan SpanOffset { get; set; } = TimeSpan.FromSeconds(-5);
+    public DateTimeOffset SpanStart => End.Add(SpanOffset);
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
     {
         var uri=request.RequestUri!;Requests.Enqueue(uri);object Attr(string key,string value)=>new{key,value=new{stringValue=value}};
