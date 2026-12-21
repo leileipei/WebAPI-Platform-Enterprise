@@ -26,6 +26,7 @@ async function fixture(t,{cursors,log,event,metricsStatus=200,metricsRead=true,h
     const {pathname, searchParams:q} = new URL(route.request().url());
     const reply = json => route.fulfill({json});
     if (!pathname.startsWith('/api/v1/')) return route.fulfill({path:join(dist, pathname.startsWith('/assets/') ? pathname.slice(1) : 'index.html')});
+    if (pathname === '/api/v1/auth/csrf') return reply({token:'test'});
     if (pathname === '/api/v1/auth/me') return reply({id:'reader', username:'reader', displayName:'读者',
       permissions:[...(metricsRead?['metrics.read']:[]),'log.read','trace.read',...(event?['alert.read']:[])], scopes:[{scope:{organizationId:'org'}, accessMode:'read_only'}]});
     if (pathname === '/api/v1/scope-tree') return reply({organizations:[{id:'org', name:'组织'}],
@@ -34,7 +35,8 @@ async function fixture(t,{cursors,log,event,metricsStatus=200,metricsRead=true,h
     if(event && pathname.endsWith('/notifications'))return reply({items:[],total:0,page:1,pageSize:20});
     if (!pathname.startsWith('/api/v1/observability/')) return route.fulfill({status:404});
     const path = pathname.slice('/api/v1/observability/'.length);
-    requests.push({path, q});
+    const body=route.request().method()==='POST'?route.request().postDataJSON():undefined;
+    requests.push({path, q, body});
     if(event && path==='alerts')return reply({items:[event],total:1,page:1,pageSize:20});
     if(event && path==='alerts/'+event.id)return reply(event);
     if(path==='metrics' && q.has('destinationId') && metricsStatus!==200)
@@ -42,13 +44,13 @@ async function fixture(t,{cursors,log,event,metricsStatus=200,metricsRead=true,h
     if (path === 'logs/export') return route.fulfill({body:'time\r\n', headers:{'Content-Type':'text/csv',
       'X-WebApi-Export-Rows':'0', 'X-WebApi-Export-Truncated':'false', 'X-WebApi-Source-State':'NoData'}});
     if (path.startsWith('traces/')) return route.fulfill({status:404, json:{detail:'NoTrace'}});
-    const range = {start:q.get('start'), end:q.get('end')};
+    const range = body?.range ?? {start:q.get('start'), end:q.get('end')};
     if (log && (path === 'logs' || path === 'logs/'+log.id)) {
       const data = path === 'logs' ? {items:[log], nextCursor:null, truncated:false} : log;
       return reply({data, range, observedAt:end, coverage:{complete:true, missingNodes:[]}, sourceState:'Available'});
     }
     const data = path.endsWith('metrics') ? {kpis:[], trends:{}, groups:[], totalGroups:0, page:1, pageSize:50, nodeHealth:[], destinationHistoricalOnly:historical && q.has('destinationId')}
-      : {items:[], nextCursor:cursors ? cursors.get(q.get('cursor')) ?? null : q.has('cursor') ? null : 'next', truncated:false};
+      : {items:[], nextCursor:cursors ? cursors.get(body?.filter?.cursor??q.get('cursor')) ?? null : q.has('cursor') ? null : 'next', truncated:false};
     return reply({data, range, observedAt:range.end, coverage:{complete:true, missingNodes:[], truncated:false}, sourceState:'Available', sampling:null});
   });
   async function expectRequest(path, action) {
@@ -423,4 +425,83 @@ test('reset on metrics removes invalid filters including foreign duration bounds
   assert.equal(q.get('end'),end);
   for(const key of ['app','duration','maxDuration']) assert.ok(!params(page).has(key));
   await expectRequest('metrics',()=>page.reload());
+});
+
+for (const path of ['logs','traces']) {
+  test(path+' reload on page three retains the actual predecessor', async t => {
+    const cursors = new Map([[null,'second'],['second','third']]);
+    const {page,expectRequest} = await fixture(t,{cursors});
+    await expectRequest(path,()=>page.goto(origin+path+'?end='+end+'&api='+api));
+    for(const cursor of ['second','third']){
+      const q=await expectRequest(path,()=>button(page,'下一页').click());
+      assert.equal(q.get('cursor'),cursor);
+    }
+    await expectRequest(path,()=>page.reload());
+    for(const cursor of ['second',null]){
+      const q=await expectRequest(path,()=>button(page,'上一页').click());
+      assert.equal(q.get('cursor'),cursor);
+      assert.equal(q.get('apiId'),api);
+      assert.equal(q.get('end'),end);
+    }
+  });
+
+  test(path+' direct cursor link explicitly offers first page without known history',async t=>{
+    const {page,expectRequest}=await fixture(t);
+    await expectRequest(path,()=>page.goto(origin+path+'?cursor=third&page=3&api='+api+'&end='+end));
+    assert.equal(await button(page,'上一页').count(),0);
+    const q=await expectRequest(path,()=>button(page,'回到首页').click());
+    assert.equal(q.has('cursor'),false);
+    assert.equal(q.get('apiId'),api);
+    assert.equal(q.get('end'),end);
+  });
+}
+
+test('direct cursor link cannot reuse a different query after history replacement',async t=>{
+  const {page,expectRequest}=await fixture(t,{cursors:new Map([[null,'second'],['second','third']])});
+  await expectRequest('logs',()=>page.goto(origin+'logs?end='+end));
+  for(let i=0;i<2;i++) await expectRequest('logs',()=>button(page,'下一页').click());
+  await page.evaluate(()=>history.replaceState(history.state,'',location.href+'&status=503'));
+  await expectRequest('logs',()=>page.reload());
+  const q=await expectRequest('logs',()=>button(page,'回到首页').click());
+  assert.equal(q.get('status'),'503');
+  assert.ok(!q.has('cursor'));
+});
+
+test('valid unapplied log edits block export until applied or reverted', async t=>{
+  const {page,expectRequest,requests}=await fixture(t);
+  await expectRequest('logs',()=>page.goto(origin+'logs?end='+end));
+  const field=page.getByLabel('筛选 HTTP 状态'), download=button(page,'导出当前查询');
+  await field.fill('503');
+  assert.ok(await download.isDisabled());
+  await page.getByText(/筛选条件尚未应用/).waitFor();
+  await field.fill('');
+  assert.ok(await download.isEnabled());
+  await field.fill('503');
+  await expectRequest('logs',()=>button(page,'查询日志').click());
+  const q=await expectRequest('logs/export',()=>download.click());
+  assert.equal(q.get('status'),'503');
+  await field.fill('');
+  assert.ok(await download.isDisabled());
+  await expectRequest('logs',()=>button(page,'重置筛选').click());
+  assert.ok(!(await expectRequest('logs/export',()=>download.click())).has('status'));
+  assert.equal(requests.filter(r=>r.path==='logs/export').length,2);
+});
+
+test('unapplied IP changes cannot export old results and never enter navigation state',async t=>{
+  const {page,expectRequest,requests}=await fixture(t,{cursors:new Map([[null,'second'],['second','third']])});
+  await expectRequest('logs',()=>page.goto(origin+'logs?end='+end));
+  const field=page.getByLabel('精确 IP'),download=button(page,'导出当前查询');
+  const ip='192.0.2.4';
+  await field.fill(ip);
+  assert.ok(await download.isDisabled());
+  await expectRequest('logs/query',()=>button(page,'查询日志').click());
+  await expectRequest('logs/export',()=>download.click());
+  assert.equal(requests.at(-1).body.filter.ip,ip);
+  await field.fill('');
+  assert.ok(await download.isDisabled());
+  await field.fill(ip);
+  for(let i=0;i<2;i++) await expectRequest('logs/query',()=>button(page,'下一页').click());
+  assert.ok(!page.url().includes(ip));
+  assert.ok(!(await page.evaluate(()=>JSON.stringify(history.state))).includes(ip));
+  assert.ok(await page.evaluate(()=>history.state.webapiPage===undefined));
 });

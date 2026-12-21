@@ -30,17 +30,33 @@ export function useInvestigation<T>({search,path,permission,ip='',load}:{search:
    setDraft(cleared);
    update(cleared);
  }
+ // Bound the cursor history per entry. Match route, scope, user and filters before reuse.
+ // IP queries stay entirely in memory. Never navigate to a URL from history state.
+ const maxSavedCursors=16;
+ const pageKey=(target:string)=>JSON.stringify([path,scope,session.user?.id,target]);
+ const saved=window.history.state?.webapiPage;
+ const cursors:string[]=!ip && saved?.key===pageKey(search) && Array.isArray(saved.cursors) && saved.cursors.length<=maxSavedCursors
+   && saved.cursors.every((c:unknown)=>typeof c==='string'&&c.length>0&&c.length<=4096)
+   ? saved.cursors : [];
+ function goToPage(target:string,previousCursors:string[]){
+   const state=ip||!previousCursors.length ? undefined : {key:pageKey(target),cursors:previousCursors};
+   navigate(path+target,false,window,state);
+ }
  function next(cursor:string){
    if(invalid)return;
    const target=serializeObservationSearch({...query,cursor,page:(query.page||1)+1});
    trail.current.record(trailKey,target,search);
-   navigate(path+target);
+   goToPage(target,query.cursor?[...cursors,query.cursor].slice(-maxSavedCursors):[]);
  }
+ const back=trail.current.previous(trailKey,search);
+ const previousCursor=cursors.at(-1);
+ const returnToFirst=back===undefined && !previousCursor && query.page!==2;
  function previous(){
    if(invalid||!query.cursor)return;
-   const back=trail.current.previous(trailKey,search);
-   if(back!==undefined)navigate(path+back);
-   else update({});
+   if(back!==undefined)goToPage(back,cursors.slice(0,-1));
+   else if(previousCursor && query.page && query.page>1){
+     goToPage(serializeObservationSearch({...query,cursor:previousCursor,page:query.page-1}),cursors.slice(0,-1));
+   }else update({});
  }
- return {ws,session,query,scope,identity,draft,setDraft,reset,invalid,invalidDraft,range:current?.data?.range||observationRange(query),allowed,envelope:current?.data,error:invalid?linkError:current?.error,errorStatus:invalid?422:current?.errorStatus,loading:current?.loading||false,reload:()=>setTick(t=>t+1),update,next,previous,hasPrevious:!invalid&&!!query.cursor};
+ return {ws,session,query,scope,identity,draft,setDraft,reset,invalid,invalidDraft,range:current?.data?.range||observationRange(query),allowed,envelope:current?.data,error:invalid?linkError:current?.error,errorStatus:invalid?422:current?.errorStatus,loading:current?.loading||false,reload:()=>setTick(t=>t+1),update,next,previous,returnToFirst,hasPrevious:!invalid&&!!query.cursor};
 }

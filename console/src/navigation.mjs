@@ -1,8 +1,12 @@
 // Keep history acceptance separate from UI rendering so a rejected Back cannot discard an editor.
 export function allowNavigation(target=window){return target.dispatchEvent(new target.Event('app-navigation',{cancelable:true}));}
-export function navigate(path,committed=false,target=window){
+export function navigate(path,committed=false,target=window,pageState){
  if(!committed&&!allowNavigation(target))return;
- target.history.pushState({...target.history.state,webapiIndex:(target.history.state?.webapiIndex||0)+1},'',path);
+ // Page-local data belongs only to the destination history entry.
+ const state={...target.history.state,webapiIndex:(target.history.state?.webapiIndex||0)+1};
+ if(pageState===undefined)delete state.webapiPage;
+ else state.webapiPage=pageState;
+ target.history.pushState(state,'',path);
  target.dispatchEvent(new target.Event('app-route'));
 }
 export function bindNavigation(target,onPath){
