@@ -22,7 +22,9 @@ function rankingFilter(group:ObservationSearch['group'],key:string):Partial<Obse
 }
 
 export function MetricsOverview({apiId,search}:{apiId?:string;search:string}){
- const ws=useWorkspace(),session=useSession(),{query,invalid}=readObservationLink(search,'metrics'),gate=useRef(createObservationGate());
+ const ws=useWorkspace(),session=useSession(),{query,invalid:invalidLink}=readObservationLink(search,'metrics'),gate=useRef(createObservationGate());
+ const apiConflict=!invalidLink && !!apiId && !!query.api && apiId.toLowerCase()!==query.api.toLowerCase();
+ const invalid=invalidLink || apiConflict;
  const selectedApi=apiId||query.api;
  const scope={organizationId:ws.organizationId,projectId:ws.projectId,environmentId:query.all?null:ws.environmentId,allAccessibleEnvironments:!!query.all};
  const allowed=!!ws.projectId&&!session.error&&(query.all?session.user?.permissions.includes('metrics.read'):session.can('metrics.read',ws.scope));
@@ -40,8 +42,13 @@ export function MetricsOverview({apiId,search}:{apiId?:string;search:string}){
  },[identity,tick,allowed]);
  if(invalid)return <>
   <div className="page-head"><h1>{apiId?'API 监控详情':'监控总览'}</h1></div>
-  <div className="error" role="alert">监控链接中的筛选条件无效或重复，请更正链接或重置筛选。</div>
-  <button className="btn" onClick={()=>update({api:undefined,app:undefined,destination:undefined})}>重置筛选</button>
+  {apiConflict ? <>
+   <div className="error" role="alert">链接中的 API 筛选与当前 API 路径不一致，已暂停查询。</div>
+   <button className="btn" onClick={()=>update({api:undefined})}>清除冲突的 API 筛选</button>
+  </> : <>
+   <div className="error" role="alert">监控链接中的筛选条件无效或重复，请更正链接或重置筛选。</div>
+   <button className="btn" onClick={()=>update({api:undefined,app:undefined,destination:undefined})}>重置筛选</button>
+  </>}
  </>;
  const current=result.identity===identity&&allowed?result:undefined,envelope=current?.data,data=envelope?.data;const value=(key:string):MetricValue|undefined=>data?.kpis.find(k=>k.metric===key);
  const projectScope={organizationId:ws.organizationId,projectId:ws.projectId};
