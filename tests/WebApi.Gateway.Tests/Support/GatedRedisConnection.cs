@@ -4,12 +4,12 @@ using System.Net.Sockets;
 
 namespace WebApi.Gateway.Tests.Support;
 
-// Holds only this test's Redis handshake; the shared test Redis keeps running.
+// Holds only this test's Redis traffic; the shared test Redis keeps running.
 internal sealed class GatedRedisConnection : IAsyncDisposable
 {
     private readonly TcpListener listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource stop = new();
-    private readonly TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ConcurrentBag<Task> connections = [];
     private readonly Task accepting;
 
@@ -20,6 +20,13 @@ internal sealed class GatedRedisConnection : IAsyncDisposable
     }
 
     internal string ConnectionString => $"127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port},abortConnect=false,connectTimeout=5000,asyncTimeout=1000,connectRetry=0";
+    // Re-arm after the readiness probe, while the multiplexer is still connected.
+    internal void HoldCommands()
+    {
+        if (!released.Task.IsCompleted) throw new InvalidOperationException("Redis traffic is already paused.");
+        released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
     internal void Release() => released.TrySetResult();
 
     private async Task AcceptAsync()
@@ -36,6 +43,17 @@ internal sealed class GatedRedisConnection : IAsyncDisposable
         catch (SocketException) when (stop.IsCancellationRequested) { }
     }
 
+    private async Task ForwardRequestsAsync(Stream source, Stream destination, CancellationToken token)
+    {
+        var buffer = new byte[8192];
+        int count;
+        while ((count = await source.ReadAsync(buffer, token)) != 0)
+        {
+            await released.Task.WaitAsync(token);
+            await destination.WriteAsync(buffer.AsMemory(0, count), token);
+        }
+    }
+
     private async Task ForwardAsync(TcpClient client)
     {
         using (client)
@@ -45,8 +63,7 @@ internal sealed class GatedRedisConnection : IAsyncDisposable
             try
             {
                 await upstream.ConnectAsync("redis", 6379, stop.Token);
-                await released.Task.WaitAsync(stop.Token);
-                var send = client.GetStream().CopyToAsync(upstream.GetStream(), closed.Token);
+                var send = ForwardRequestsAsync(client.GetStream(), upstream.GetStream(), closed.Token);
                 var receive = upstream.GetStream().CopyToAsync(client.GetStream(), closed.Token);
                 await Task.WhenAny(send, receive);
                 closed.Cancel();
