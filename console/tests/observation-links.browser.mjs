@@ -15,7 +15,7 @@ let browser;
 before(async () => { browser = await chromium.launch({executablePath:process.env.WEBAPI_CHROMIUM_EXECUTABLE}); });
 after(async () => { await browser?.close(); });
 
-async function fixture(t,{log,event,metricsStatus=200,metricsRead=true,historical=false}={}) {
+async function fixture(t,{cursors,log,event,metricsStatus=200,metricsRead=true,historical=false}={}) {
   const page = await browser.newPage();
   const requests = [], errors = [];
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
@@ -48,7 +48,7 @@ async function fixture(t,{log,event,metricsStatus=200,metricsRead=true,historica
       return reply({data, range, observedAt:end, coverage:{complete:true, missingNodes:[]}, sourceState:'Available'});
     }
     const data = path.endsWith('metrics') ? {kpis:[], trends:{}, groups:[], totalGroups:0, page:1, pageSize:50, nodeHealth:[], destinationHistoricalOnly:historical && q.has('destinationId')}
-      : {items:[], nextCursor:q.has('cursor') ? null : 'next', truncated:false};
+      : {items:[], nextCursor:cursors ? cursors.get(q.get('cursor')) ?? null : q.has('cursor') ? null : 'next', truncated:false};
     return reply({data, range, observedAt:range.end, coverage:{complete:true, missingNodes:[], truncated:false}, sourceState:'Available', sampling:null});
   });
   async function expectRequest(path, action) {
@@ -331,6 +331,44 @@ for (const via of ['row','drawer']) {
         assert.equal(params(page).has(key),false);
         assert.equal(list.has(key),false);
       }
+    });
+  }
+}
+
+for (const path of ['logs','traces']) {
+  for (const route of ['back','forward','first','buttons']) {
+    test(path+' cursor navigation after '+route, async t => {
+      const cursors = new Map([[null,'second'],['second','third']]);
+      const {page,expectRequest} = await fixture(t,{cursors});
+      const prev = button(page,'上一页');
+      async function go(action,cursor) {
+        const q = await expectRequest(path,action);
+        assert.equal(q.get('cursor'),cursor);
+        assert.equal(q.get('end'),end);
+        assert.equal(q.get('apiId'),api);
+      }
+      const next = () => button(page,'下一页').click();
+      const previous = () => prev.click();
+      await go(()=>page.goto(origin+path+'?api='+api+'&range=6h&end='+end),null);
+      await go(next,'second');
+      if (route==='first') {
+        await go(()=>page.goBack(),null);
+      } else {
+        await go(next,'third');
+        if (route==='back') await go(()=>page.goBack(),'second');
+        else {
+          if (route==='forward') {
+            await go(()=>page.goBack(),'second');
+            await go(()=>page.goBack(),null);
+            await go(()=>page.goForward(),'second');
+            await go(()=>page.goForward(),'third');
+          }
+          await go(previous,'second');
+        }
+        await go(previous,null);
+      }
+      await page.getByRole('button',{name:'下一页',disabled:false}).waitFor();
+      assert.equal(await prev.isDisabled(),true);
     });
   }
 }
