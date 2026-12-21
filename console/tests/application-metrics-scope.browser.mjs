@@ -118,7 +118,22 @@ for (const {name, path, query, group, rowId, expectedApi} of [
       return route.fulfill({json:envelope({items, nextCursor:null, truncated:false})});
     });
     const search = new URLSearchParams({group, range:'6h', end:fixedRange.end, page:'2', cursor:'previous-page', ...query});
+    const metricsRequests=[];
+    page.on('request',req=>{
+      const url=new URL(req.url());
+      if(url.pathname.startsWith('/api/v1/observability/')&&url.pathname.endsWith('/metrics'))metricsRequests.push(url);
+    });
     await page.goto('http://127.0.0.1' + path + '?' + search);
+    if(path===detail && query?.api && query.api!==ordersApi){
+      await page.getByRole('alert').filter({hasText:'不一致'}).waitFor();
+      assert.equal(metricsRequests.length,0);
+      await page.getByRole('button',{name:'清除冲突的 API 筛选'}).click();
+      await page.getByRole('row').filter({hasText:'所选资源'}).waitFor();
+      assert.equal(metricsRequests.length,1);
+      assert.equal(metricsRequests[0].pathname,'/api/v1/observability/apis/'+ordersApi+'/metrics');
+      assert.equal(metricsRequests[0].searchParams.get('apiId'),ordersApi);
+      assert.equal(metricsRequests[0].searchParams.get('groupBy'),group);
+    }
     const link = page.getByRole('row').filter({hasText:'所选资源'}).getByRole('link', {name:'访问日志', exact:true});
     const [request] = await Promise.all([
       page.waitForRequest(req => new URL(req.url()).pathname === '/api/v1/observability/logs'), link.click()
