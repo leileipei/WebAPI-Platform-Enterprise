@@ -40,7 +40,20 @@ public sealed class TempoTraceSource(ObservationSourceClient client,ObservationS
     {
         using var doc=await client.GetAsync(settings.TempoUrl,"api/traces/"+TraceId(traceId),Range(range),ct,true);return Parse(doc.RootElement,traceId);
     }
-    internal static Dictionary<string,string> Range(TimeRange range)=>new(){{"start",range.Start.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture)},{"end",((range.End.UtcTicks-DateTimeOffset.UnixEpoch.UtcTicks-1)/TimeSpan.TicksPerSecond).ToString(CultureInfo.InvariantCulture)}};
+    internal static Dictionary<string, string> Range(TimeRange range)
+    {
+        // Tempo takes whole seconds. Cover the entire requested interval here;
+        // TraceQueryService.ProjectRange applies the exact [start, end) to spans.
+        var end = range.End.ToUnixTimeSeconds();
+        if (range.End.UtcTicks % TimeSpan.TicksPerSecond != 0)
+            end++;
+
+        return new()
+        {
+            ["start"] = range.Start.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture),
+            ["end"] = end.ToString(CultureInfo.InvariantCulture)
+        };
+    }
     public static TraceSpanBatch Parse(JsonElement root,string traceId)
     {
         try{
