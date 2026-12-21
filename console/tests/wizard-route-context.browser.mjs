@@ -71,7 +71,8 @@ async function fixture(t) {
     if(path==='/apis/'+apiB+'/overview')return reply({apiId:apiB,environmentId:url.searchParams.get('environmentId'),runningState:'Confirmed',configVersion:9,
       routePolicies:[],policies:[],clusters:[],releases:[{id:'catalog-release',releaseNo:'目录发布回执',status:'Succeeded',createdAt:'2026-12-12T01:00:00Z'}]});
     if(path==='/observability/apis/'+apiB+'/metrics')return reply({sourceState:'Available',range:{start:url.searchParams.get('start'),end:url.searchParams.get('end')},
-      data:{kpis:[{metric:'request_count',value:37,unit:'requests',sampleCount:37,state:'Available'}],trends:{},
+      coverage:{complete:true,missingNodes:[],truncated:false},
+      data:{nodeHealth:[],kpis:[{metric:'request_count',value:37,unit:'requests',sampleCount:37,state:'Available'}],trends:{},
         groups:url.searchParams.get('groupBy')==='Application'?[{key:'erp',name:'ERP 调用应用',values:[{metric:'request_count',value:37}]}]:[],totalGroups:1}});
     for(const e of [env,alt,'foreign-env']){
       const prefix='/environments/'+e;
@@ -166,6 +167,45 @@ test('API business tabs load the selected API and environment with 24h metrics, 
   const metrics=requests.filter(r=>r.path==='/observability/apis/'+apiB+'/metrics');
   assert.ok(metrics.some(r=>r.query.get('groupBy')==='None'));assert.ok(metrics.some(r=>r.query.get('groupBy')==='Application'));
   assert.ok(metrics.every(r=>r.query.get('environmentId')===env&&Date.parse(r.query.get('end'))-Date.parse(r.query.get('start'))===86400000));
+});
+
+for(const refresh of [false,true])test('full API monitoring preserves the '+(refresh?'refreshed':'original')+' 24h window and environment',async t=>{
+  const {page,state,errors}=await fixture(t);
+  state.permissions=['api.read','api.version.read','environment.read','metrics.read'];
+  const environment=refresh?alt:env;
+  await page.addInitScript(id=>localStorage.setItem('core-environment',id),environment);
+  const initial=Date.parse('2026-11-01T06:00:00.123Z');
+  await page.clock.setFixedTime(initial);
+  await page.goto(new URL('/apis/'+apiB,base).href);
+  const monitor=page.getByRole('region',{name:'API 监控',exact:true});
+  const readMetrics=async action=>{
+    const [response]=await Promise.all([
+      page.waitForResponse(r=>{
+        const url=new URL(r.url());
+        return url.pathname==='/api/v1/observability/apis/'+apiB+'/metrics'&&url.searchParams.has('groupBy');
+      }),action()
+    ]);
+    return new URL(response.url()).searchParams;
+  };
+  let preview=await readMetrics(()=>button(page.locator('main .tabs').first(),'监控').click());
+  await monitor.getByText('37',{exact:true}).waitFor();
+  if(refresh){
+    await page.clock.setFixedTime(initial+60000);
+    preview=await readMetrics(()=>button(monitor,'刷新').click());
+  }
+  assert.equal(preview.get('environmentId'),environment);
+  assert.equal(Date.parse(preview.get('end')),initial+(refresh?60000:0));
+  assert.equal(Date.parse(preview.get('end'))-Date.parse(preview.get('start')),86400000);
+  await page.clock.setFixedTime(initial+120000);
+  const full=await readMetrics(()=>monitor.getByRole('link',{name:'打开完整监控'}).click());
+  await page.getByRole('heading',{name:'API 监控详情',exact:true}).waitFor();
+  const url=new URL(page.url());
+  assert.equal(url.pathname,'/observability/apis/'+apiB);
+  assert.equal(url.searchParams.get('range'),'24h');
+  assert.equal(url.searchParams.get('end'),preview.get('end'));
+  for(const key of ['organizationId','projectId','environmentId','allAccessibleEnvironments','start','end'])
+    assert.equal(full.get(key),preview.get(key),key);
+  assert.deepEqual(errors,[]);
 });
 
 test('the version definition opened in step two determines the route and release target',async t=>{
