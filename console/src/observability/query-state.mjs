@@ -17,7 +17,7 @@ const textFilters={
 };
 const filtersByPage={
  logs:[...idFields,'trace','status','keyword','decision','duration','maxDuration','cursor'],
- traces:['api','policy','trace','decision','outcome','duration','cursor'],
+ traces:[...idFields,'trace','decision','outcome','duration','cursor'],
  metrics:['api','app','destination']
 };
 function validDuration(value){

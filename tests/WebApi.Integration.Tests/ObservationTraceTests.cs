@@ -73,6 +73,50 @@ public sealed class ObservationTraceTests
         var(f,source)=await FixtureAsync();await using var fixture=f;
         foreach(var suffix in new[]{"/00000000000000000000000000000000","/legacy-request-id"}){using var response=await f.Client.GetAsync(Url(f,source,source.TraceId).Replace("/"+source.TraceId,suffix));Assert.Equal(HttpStatusCode.UnprocessableEntity,response.StatusCode);}Assert.Empty(source.Requests);
     }
+    [Theory]
+    [InlineData("applicationId")]
+    [InlineData("destinationId")]
+    public async Task TraceUnknownResourceDoesNotQueryTempo(string field)
+    {
+        var (f, source) = await FixtureAsync();
+        await using var fixture = f;
+        var suffix = $"&{field}={Guid.NewGuid()}";
+        foreach (var url in new[] { Url(f, source), Url(f, source, source.TraceId) })
+        {
+            using var response = await f.Client.GetAsync(url + suffix);
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        }
+        Assert.Empty(source.Requests);
+    }
+
+    [Fact]
+    public async Task TraceApplicationChecksActualSpansEvenForDirectTraceIds()
+    {
+        var (f, source) = await FixtureAsync();
+        await using var fixture = f;
+        var app = f.Application.Id;
+        var suffix = $"&applicationId={app}";
+        var path = Url(f, source) + suffix;
+        async Task<int> Count(string url)
+        {
+            using var response = await f.Client.GetAsync(url);
+            response.EnsureSuccessStatusCode();
+            return (await response.Content.ReadFromJsonAsync<ObservationEnvelope<CursorPage<TraceSummaryDto>>>())!.Data!.Items.Count;
+        }
+
+        Assert.Equal(0, await Count(path));
+        var query = QueryHelpers.ParseQuery(Assert.Single(source.Requests, r => r.AbsolutePath == "/api/search").Query);
+        Assert.Contains($"span.webapi.application.id = \"{app}\"", query["q"].ToString());
+        Assert.Equal(0, await Count(path + $"&traceId={source.TraceId}"));
+        using var missing = await f.Client.GetAsync(Url(f, source, source.TraceId) + suffix);
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        source.ApplicationLabel = app.ToString();
+        Assert.Equal(1, await Count(path));
+        Assert.Equal(1, await Count(path + $"&traceId={source.TraceId}"));
+        using var found = await f.Client.GetAsync(Url(f, source, source.TraceId) + suffix);
+        found.EnsureSuccessStatusCode();
+    }
+
     [Fact]public async Task ProviderCapIsExplicitWithoutUnsafeCursor()
     {
         var(f,source)=await FixtureAsync();await using var fixture=f;source.CandidateCount=201;using var response=await f.Client.GetAsync(Url(f,source));response.EnsureSuccessStatusCode();var page=(await response.Content.ReadFromJsonAsync<ObservationEnvelope<CursorPage<TraceSummaryDto>>>())!;

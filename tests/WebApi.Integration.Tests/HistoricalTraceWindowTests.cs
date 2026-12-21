@@ -18,6 +18,7 @@ public sealed class HistoricalTraceWindowTests
     private sealed class ControlledTrace(TraceProtocolHandler source) : DelegatingHandler(source)
     {
         public Guid Destination;
+        public bool SplitResources;
         public long At, Version, Sequence;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -32,6 +33,11 @@ public sealed class HistoricalTraceWindowTests
                 span["startTimeUnixNano"]=At.ToString(CultureInfo.InvariantCulture);
                 span["endTimeUnixNano"]=(At+1000000).ToString(CultureInfo.InvariantCulture);
                 void Attribute(string key,string value)=>span["attributes"]!.AsArray().Add(JsonSerializer.SerializeToNode(new{key,value=new{stringValue=value}}));
+                if (SplitResources)
+                {
+                    var application = span["attributes"]!.AsArray().Single(a => a!["key"]!.GetValue<string>() == "webapi.application.id")!;
+                    application["value"]!["stringValue"] = "Unknown";
+                }
                 Attribute("webapi.destination.id",Destination.ToString());
                 Attribute("webapi.config.version",Version.ToString(CultureInfo.InvariantCulture));
                 Attribute("webapi.deployment.sequence",Sequence.ToString(CultureInfo.InvariantCulture));
@@ -85,8 +91,45 @@ public sealed class HistoricalTraceWindowTests
             Assert.Equal(expected, page.Data.Items.Any(x => x.TraceId == provider.TraceId));
             Assert.Equal(expected ? HttpStatusCode.OK : HttpStatusCode.NotFound, detail.StatusCode);
         }
+        async Task CheckResources(string filters, bool match)
+        {
+            var range = $"?organizationId={f.Organization.Id}&projectId={f.Project.Id}&environmentId={f.Environment.Id}&start={Uri.EscapeDataString(start.ToString("O"))}&end={Uri.EscapeDataString(after.ToString("O"))}";
+            const string prefix = "/api/v1/observability/traces";
+            using var list = await f.Client.GetAsync(prefix + range + filters);
+            list.EnsureSuccessStatusCode();
+            var page = (await list.Content.ReadFromJsonAsync<ObservationEnvelope<CursorPage<TraceSummaryDto>>>())!;
+            Assert.Equal(match ? 1 : 0, page.Data!.Items.Count);
+            var request = provider.Requests.Last(r => r.AbsolutePath == "/api/search");
+            var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(request.Query)["q"].ToString();
+            Assert.Contains($"span.webapi.destination.id = \"{destination.Id}\"", query);
+            if (filters.Contains("applicationId=", StringComparison.Ordinal))
+            {
+                Assert.Contains($"span.webapi.application.id = \"{f.Application.Id}\"", query);
+                Assert.Contains($"span.webapi.api.id = \"{f.Api.Id}\"", query);
+            }
+            using var detail = await f.Client.GetAsync(prefix + "/" + provider.TraceId + range + filters);
+            Assert.Equal(match ? HttpStatusCode.OK : HttpStatusCode.NotFound, detail.StatusCode);
+        }
+
         await Check(start, before, true);
         await Check(start, after, true);
         await Check(after, DateTimeOffset.UtcNow, false);
+        var destinationFilter = $"&destinationId={destination.Id}";
+        var combined = destinationFilter + $"&applicationId={f.Application.Id}&apiId={f.Api.Id}";
+        await CheckResources(destinationFilter, true);
+        await CheckResources(combined, true);
+        // An application on the client span and a destination on the server span cannot satisfy a single request filter.
+        provider.IncludeClient = true;
+        transport.SplitResources = true;
+        await CheckResources(combined, false);
+        transport.SplitResources = false;
+        provider.IncludeClient = false;
+        // The candidate still contains the destination, but the application is absent.
+        provider.ApplicationLabel = "Unknown";
+        await CheckResources(combined, false);
+        await CheckResources(destinationFilter, true);
+        // Even a provider hit cannot stand in for the selected target.
+        transport.Destination = Guid.NewGuid();
+        await CheckResources(destinationFilter, false);
     }
 }
