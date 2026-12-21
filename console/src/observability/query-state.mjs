@@ -20,6 +20,7 @@ const filtersByPage={
  traces:[...idFields,'trace','decision','outcome','duration','cursor'],
  metrics:['api','app','destination']
 };
+const filterKeys=[...new Set(Object.values(filtersByPage).flat())];
 function validDuration(value){
  return /^(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value)&&Number.isFinite(Number(value));
 }
@@ -31,7 +32,10 @@ export function hasInvalidObservationFilter(query){
 // Validate the original link before adding a cutoff or serializing defaults. An
 // ambiguous or unrepresentable constraint needs an explicit reset.
 export function readObservationLink(search,kind){
- const params=new URLSearchParams(search),query=parseObservationSearch(params);
+ const params=new URLSearchParams(search);
+ // Only filters actually applied on this page may affect validation or drill-down links.
+ for(const key of filterKeys)if(!filtersByPage[kind].includes(key))params.delete(key);
+ const query=parseObservationSearch(params);
  let resetRequired=false;
  for(const key of ['range','end','all',...filtersByPage[kind]]){
    const values=params.getAll(key),value=values[0];
@@ -76,12 +80,13 @@ export function metricDisplay(metric){
 }
 export function chartSegments(points){const segments=[];let row=[];for(const p of points.slice(0,600)){if(p.value===null||!Number.isFinite(p.value)||!Number.isFinite(Date.parse(p.time))){if(row.length)segments.push(row);row=[];}else row.push(p);}if(row.length)segments.push(row);return segments;}
 export function resetObservationScopeSearch(search,kind,page){
- if(page&&readObservationLink(search,page).invalid){
+ const link=page&&readObservationLink(search,page);
+ if(link?.invalid){
    const kept=new URLSearchParams();
    for(const [key,value] of new URLSearchParams(search))
      if(['range','end','all',...filtersByPage[page]].includes(key))kept.append(key,value);
    return '?'+kept.toString();
  }
- const state=parseObservationSearch(search);delete state.cursor;state.page=1;delete state.destination;delete state.policy;delete state.decision;
+ const state=link?.query??parseObservationSearch(search);delete state.cursor;state.page=1;delete state.destination;delete state.policy;delete state.decision;
  if(kind!=='environment'){delete state.api;delete state.app;}return serializeObservationSearch(state);
 }

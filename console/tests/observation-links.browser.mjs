@@ -372,3 +372,55 @@ for (const path of ['logs','traces']) {
     });
   }
 }
+
+const otherApi = 'bb4e44bc-86fa-4bcc-bcce-6df780a6e8c5';
+
+test('API path conflict blocks queries across reload until the conflicting filter is cleared', async t => {
+  const {page,requests,expectRequest} = await fixture(t);
+  await page.goto(origin+'apis/'+api+'?api='+otherApi+'&app='+api+'&end='+end);
+  for (const reload of [false,true]) {
+    if (reload) await page.reload();
+    await page.waitForLoadState('networkidle');
+    assert.equal(requests.length,0);
+    assert.match(await page.getByRole('alert').innerText(),/API.*不一致/);
+  }
+  const q = await expectRequest('apis/'+api+'/metrics',()=>button(page,'清除冲突的 API 筛选').click());
+  assert.equal(params(page).has('api'),false);
+  assert.equal(q.get('apiId'),api);
+  assert.equal(q.get('applicationId'),api);
+  assert.equal(q.get('end'),end);
+});
+
+test('API path accepts matching IDs regardless of case and links without a query ID', async t => {
+  const {page,expectRequest} = await fixture(t);
+  for (const suffix of ['', '&api='+api, '&api='+api.toUpperCase()]) {
+    const q = await expectRequest('apis/'+api+'/metrics',()=>page.goto(origin+'apis/'+api+'?end='+end+suffix));
+    assert.equal(q.get('apiId'),api);
+  }
+});
+
+test('metrics drill-down keeps supported scope without hidden log or trace filters', async t => {
+  const {page,expectRequest} = await fixture(t);
+  const url=origin+'metrics?range=6h&end='+end+'&app='+api+'&destination='+otherApi+
+    '&status=503&keyword=orders&policy='+api+'&decision=Hit&trace='+trace+'&outcome=Error&duration=10&maxDuration=80';
+  for (const path of ['logs','traces']) {
+    await expectRequest('metrics',()=>page.goto(url));
+    const q=await expectRequest(path,()=>page.locator('.ob-footer-links a[href*="/observability/'+path+'"]').click());
+    assert.equal(q.get('applicationId'),api);
+    assert.equal(q.get('destinationId'),otherApi);
+    assert.equal(q.get('end'),end);
+    for (const key of ['status','keyword','policyId','policyDecision','traceId','outcome','minDurationMs','maxDurationMs'])
+      assert.equal(q.has(key),false,key);
+  }
+});
+
+test('reset on metrics removes invalid filters including foreign duration bounds', async t => {
+  const {page,requests,expectRequest} = await fixture(t);
+  await page.goto(origin+'metrics?app=invalid&duration=200&maxDuration=100&end='+end);
+  await page.getByRole('alert').waitFor();
+  assert.equal(requests.length,0);
+  const q=await expectRequest('metrics',()=>button(page,'重置筛选').click());
+  assert.equal(q.get('end'),end);
+  for(const key of ['app','duration','maxDuration']) assert.ok(!params(page).has(key));
+  await expectRequest('metrics',()=>page.reload());
+});
