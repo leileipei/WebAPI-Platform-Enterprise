@@ -44,6 +44,62 @@ async function poll(action,label,timeout=120_000){
   while(Date.now()<deadline){try{const value=await action();if(value)return value;}catch(e){last=e.message;}await pause(1000);}
   throw new Error(`${label} timed out${last?`: ${last}`:''}`);
 }
+// Exercise hour-wide searches and detail reads against the actual single-process Tempo.
+async function verifyTempoQueries(collector, tempo, resource, environmentId) {
+  const start = Date.now();
+  const app = randomUUID();
+  const destinations = [randomUUID(), randomUUID()];
+  const groups = destinations.map(() =>
+    Array.from({length: 12}, () => '00' + randomBytes(15).toString('hex')));
+  const spans = groups.flatMap((ids, index) => ids.map(traceId => ({
+    traceId, spanId: randomBytes(8).toString('hex'), name: 'gateway.proxy', kind: 3,
+    startTimeUnixNano: nano(start - 100), endTimeUnixNano: nano(start),
+    attributes: [attr('webapi.application.id', app), attr('webapi.destination.id', destinations[index])],
+  })));
+  const processStart = async () => {
+    const metrics = await (await response(tempo + '/metrics')).text();
+    const value = metrics.match(/^process_start_time_seconds\s+(\S+)/m)?.[1];
+    if (!(Number(value) > 0)) throw new Error('Missing Tempo process start time');
+    return Number(value);
+  };
+  const initial = await processStart();
+  const result = await (await response(collector + '/v1/traces', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({resourceSpans:[{resource, scopeSpans:[{scope:{name:'webapi-smoke'}, spans}]}]}),
+  })).json();
+  if (Number(result.partialSuccess?.rejectedSpans ?? 0) !== 0) throw new Error('Tempo workload rejected');
+
+  const search = async index => {
+    const q = `{ resource.webapi.environment.id = "${environmentId}" && span.webapi.application.id = "${app}" && span.webapi.destination.id = "${destinations[index]}" } with (most_recent=true)`;
+    const params = new URLSearchParams({q, start:String(Math.floor(start / 1000) - 3600),
+      end:String(Math.ceil(Date.now() / 1000)), limit:'201'});
+    const {traces = []} = await (await response(tempo + '/api/search?' + params)).json();
+    return traces.length === groups[index].length &&
+      groups[index].every(id => traces.some(row => matchesTempoTraceId(row.traceID, id)));
+  };
+  for (const index of groups.keys()) await poll(() => search(index), 'Tempo batch ingestion');
+  let details = 0;
+  const searches = 12;
+  for (let round = 0; round < searches; round++) {
+    const index = round % groups.length;
+    if (!await search(index)) throw new Error('Tempo lost or mixed traces during repeated searches');
+    const ids = groups[index];
+    for (let i = 0; i < ids.length; i += 4) {
+      await Promise.all(ids.slice(i, i + 4).map(async id => {
+        const trace = await (await response(tempo + '/api/traces/' + id, {headers:{Accept:'application/json'}})).json();
+        const found = (trace.batches ?? trace.resourceSpans ?? []).some(batch =>
+          (batch.scopeSpans ?? batch.instrumentationLibrarySpans ?? []).some(scope =>
+            (scope.spans ?? []).some(span => span.traceId === id ||
+              span.traceId === Buffer.from(id, 'hex').toString('base64'))));
+        if (!found) throw new Error('Missing or mismatched Tempo detail');
+      }));
+    }
+    details += ids.length;
+  }
+  if (await processStart() !== initial) throw new Error('Tempo restarted during repeated searches');
+  return {traces:spans.length, searches, details, sameProcess:true};
+}
+
 async function smoke(file,project,collector,health,prometheus,loki,tempo){
   validateEndpoints([collector,health,prometheus,loki,tempo]);
   const startedAt=new Date().toISOString();
@@ -122,8 +178,9 @@ async function smoke(file,project,collector,health,prometheus,loki,tempo){
   },'Trace ingestion');
   traceContract.searchFound=await poll(async()=>{const q=`{ resource.webapi.environment.id = "${environmentId}" && span.webapi.api.id = "${apiId}" } with (most_recent=true)`;const j=await(await response(`${tempo}/api/search?${new URLSearchParams({q,start:String(Math.floor((now-60000)/1000)),end:String(Math.ceil(Date.now()/1000)),limit:'201'})}`)).json();return (j.traces??[]).some(x=>matchesTempoTraceId(x.traceID,traceId));},'Resource-filtered TraceQL search');
   validateTraceContract(traceContract);
+  const tempoQueries = await verifyTempoQueries(collector, tempo, resource, environmentId);
   const proof={requestCounter,logMarkerFound,traceFound};validateProof(proof);
-  writeFileSync(file,JSON.stringify({project,startedAt,completedAt:new Date().toISOString(),endpoints,environmentId,traceId,marker,proof,metricContract,logContract:logMetadata,traceContract,cleanup:null,kind:'synthetic-otlp-protocol-only',verifiedVolumeCapacityBytes:{loki:1073741824,tempo:1073741824}},null,2));
+  writeFileSync(file,JSON.stringify({project,startedAt,completedAt:new Date().toISOString(),endpoints,environmentId,traceId,marker,proof,metricContract,logContract:logMetadata,traceContract,tempoQueries,cleanup:null,kind:'synthetic-otlp-protocol-only',verifiedVolumeCapacityBytes:{loki:1073741824,tempo:1073741824}},null,2));
   console.log(JSON.stringify({project,proof,kind:'synthetic-otlp-protocol-only'}));
 }
 function cleanup(file,project,result){

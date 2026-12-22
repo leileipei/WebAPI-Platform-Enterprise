@@ -363,6 +363,9 @@
         "com.webapi.runtime.owner": "${WEBAPI_RUNTIME_OWNER:?required}"
       },
       "mem_limit": "768m",
+      "environment": {
+        "GOMEMLIMIT": "420MiB"
+      },
       "volumes": [
         "./observability/tempo.yaml:/etc/tempo/local.yaml:ro",
         "tempo-data:/var/tempo"

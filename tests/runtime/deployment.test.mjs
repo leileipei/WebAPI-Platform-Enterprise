@@ -45,3 +45,35 @@ test('allResourcesCarryOwnerId',()=>{const c=config();for(const r of [...Object.
 test('gatewayCannotReadDatabaseOrOtherNodeSecret',()=>{const c=config();for(const [name,volume]of [['gateway-a','secrets-gateway-a'],['gateway-b','secrets-gateway-b']]){const secretMount=c.services[name].volumes.filter(v=>v.target==='/run/secrets');assert.equal(secretMount.length,1);assert.equal(secretMount[0].source,volume);assert.equal(secretMount[0].read_only,true);assert.equal(c.services[name].user,'10001:10001');}});
 test('cacheSecretSharedReadonlyOnlyByBothGateways',()=>{const c=config(true,true);const consumers=Object.entries(c.services).filter(([,s])=>s.volumes?.some(v=>v.source==='secrets-cache'&&v.target==='/run/cache'));assert.deepEqual(consumers.map(([n])=>n).sort(),['gateway-a','gateway-b']);for(const[,s]of consumers){assert.equal(s.volumes.find(v=>v.target==='/run/cache').read_only,true);assert.equal(s.environment.GatewayPolicies__Cache__HmacSecretFile,'/run/cache/cache-hmac');assert.equal(s.environment.GatewayPolicies__Cache__MaxTotalBytes,'67108864');}assert.ok(c.services['init-volumes'].volumes.some(v=>v.source==='secrets-cache'));assert.ok(c.volumes['secrets-cache']);});
 test('migration evidence is private to migrator and its volume initializer',()=>{const c=config(true,true);const consumers=Object.entries(c.services).filter(([,s])=>s.volumes?.some(v=>v.source==='migration-evidence'));assert.deepEqual(consumers.map(([name])=>name).sort(),['init-volumes','migrator']);const migrator=c.services.migrator;assert.equal(migrator.user,'10001:10001');assert.equal(migrator.environment.WEBAPI_MIGRATION_EVIDENCE_DIR,'/var/lib/webapi/migration-evidence');for(const key of ['WEBAPI_MIGRATION_TRANSACTION_SECONDS','WEBAPI_MIGRATION_SETTINGS_MAX_BYTES','WEBAPI_MIGRATION_RULE_MAX_BYTES','WEBAPI_MIGRATION_RULE_MAX_COUNT','WEBAPI_MIGRATION_TOTAL_MAX_BYTES','WEBAPI_MIGRATION_RECEIPT_MAX_ROWS','WEBAPI_MIGRATION_EVIDENCE_RECORD_MAX_BYTES','WEBAPI_MIGRATION_EVIDENCE_QUOTA_BYTES','WEBAPI_MIGRATION_EVIDENCE_MIN_FREE_BYTES'])assert.equal(migrator.environment[key],'');});
+
+function checkTempoBudget(services) {
+  // Keep the tested Go target below the cgroup limit, including after overlay expansion.
+  assert.equal(Number(services.tempo.mem_limit), 768 * 1024 * 1024);
+  assert.equal(services.tempo.environment?.GOMEMLIMIT, '420MiB');
+  for (const [name, service] of Object.entries(services)) {
+    if (name !== 'tempo') assert.equal(service.environment?.GOMEMLIMIT, undefined, name);
+  }
+}
+
+test('installed Tempo keeps its Go memory target before and after gateway binding', () => {
+  for (const bound of [false, true]) {
+    checkTempoBudget(config(bound, false, {GOMEMLIMIT: 'off'}).services);
+  }
+});
+
+for (const [mode, overlays] of [
+  ['smoke', ['observability']],
+  ['E2E', ['e2e', 'observability', 'observability-e2e']],
+]) {
+  test(`${mode} renders a bounded Tempo even when the host disables Go memory limits`, () => {
+    const files = overlays.flatMap(name => ['-f', `deploy/compose.${name}.yml`]);
+    const testEnv = {
+      ...process.env, GOMEMLIMIT: 'off', WEBAPI_E2E_PROJECT: 'webapi-test-tempo-config',
+      WEBAPI_E2E_DIRECTORY: '/tmp/webapi-test-tempo', WEBAPI_E2E_RELATIVE_DIR: '.runtime/webapi-test-tempo',
+      WEBAPI_ENVIRONMENT_ID: '33333333-3333-4333-8333-333333333333',
+    };
+    const rendered = execFileSync('docker', ['compose', ...files, 'config', '--format', 'json'],
+      {env: testEnv, encoding: 'utf8'});
+    checkTempoBudget(JSON.parse(rendered).services);
+  });
+}
