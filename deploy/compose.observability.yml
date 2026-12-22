@@ -32,6 +32,8 @@ services:
     volumes: ["./observability/tempo.yaml:/etc/tempo/local.yaml:ro", "tempo-data:/var/tempo"]
     ports: [{target: 3200, published: "0", host_ip: 127.0.0.1}]
     mem_limit: 768m
+    environment:
+      GOMEMLIMIT: 420MiB
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
 networks:

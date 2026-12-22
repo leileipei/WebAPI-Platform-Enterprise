@@ -2,6 +2,12 @@
 
 本手册记录当次本机 Linux ARM64 业务链路与桌面 UI 交付；4180/4181、首期源码包及未重配原控制面数据源均为当时记录，不代表当前安装身份。当前代码与安装状态见[当前项目状态](current-project-status.md)，历史验收资格不因本文整理而提升。浏览器只访问Control Plane，不持有源凭证。
 
+## Tempo 内存与查询复验
+
+本机安装和独立观测栈均为 Tempo 单独设置 `GOMEMLIMIT=420MiB`。容器内存上限仍为 768 MiB。Go 运行时按软目标管理内存，容器仍需为查询峰值、页缓存等留出空间。现有容器需在维护窗口按新配置重建后才能生效。
+
+`./scripts/check-observability.sh smoke` 通过 Collector 写入两组共 24 条带前导零的追踪，按应用和后端交替查询最近一小时。检查回执中的 `tempoQueries`，应有 12 次查询、144 次详情匹配和 `sameProcess=true`。对已有数据的站点，另需在隔离副本上观察驻留内存、查询延迟、采集丢失和容器重启情况。若发生内存耗尽，保留退出码及 `OOMKilled` 记录并暂停切换。
+
 ## 构建与可销毁验证
 
 需要Docker Compose、Node22+与pnpm，后端固定SDK10.0.405/Runtime10.0.16由镜像提供。前端在console执行pnpm install --frozen-lockfile，然后从工程根目录执行 scripts/check-console.sh（可用WEBAPI_NODE/WEBAPI_PNPM指定工具路径）。迁移包含原核心加告警增量，无演示规则或自动扩大原管理员权限。
