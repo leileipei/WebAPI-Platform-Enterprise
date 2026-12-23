@@ -12,3 +12,5 @@ export const observationIdPattern:string;
 export const policyDecisions:readonly string[];
 export function hasInvalidObservationFilter(query:ObservationSearch):boolean;
 export function readObservationLink(search:string,kind:ObservationPage):{query:ObservationSearch;resetRequired:boolean;invalid:boolean};
+
+export function rankingMetrics(group:ObservationSearch['group']):string[];

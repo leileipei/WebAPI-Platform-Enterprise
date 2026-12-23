@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react';import {IconChartLine,IconActivity,IconClock,IconAlertTriangle,IconArrowUpRight,IconRefresh} from '@tabler/icons-react';
 import {useWorkspace,Link,navigate} from '../Shell';import {useSession} from '../auth/SessionProvider';import {ApiError} from '../api/client';import {loadMetrics,type MetricsDto,type ObservationEnvelope,type MetricValue} from '../api/observability';
-import {readObservationLink,serializeObservationSearch,observationIdPattern,observationRange,createObservationGate,metricDisplay,type ObservationSearch} from '../observability/query-state.mjs';import {TrendChart} from '../observability/TrendChart';import {SourceNotice,sourceNames} from '../observability/SourceNotice';
+import {rankingMetrics,readObservationLink,serializeObservationSearch,observationIdPattern,observationRange,createObservationGate,metricDisplay,type ObservationSearch} from '../observability/query-state.mjs';import {TrendChart} from '../observability/TrendChart';import {SourceNotice,sourceNames} from '../observability/SourceNotice';
 import {ClusterHealthTable} from '../observability/ClusterHealthTable';
 import {observationErrorLabel} from '../observability/investigation-state.mjs';
 const metricNames:Record<string,string>={request_count:'请求总数',request_rps:'平均吞吐 RPS',success_ratio:'请求成功率',error_4xx_count:'4xx 请求',error_4xx_ratio:'4xx 占比',error_5xx_count:'5xx 请求',error_5xx_ratio:'5xx 占比',latency_p50_ms:'P50 延迟',latency_p95_ms:'P95 延迟',latency_p99_ms:'P99 延迟',unhealthy_destinations:'异常后端目标',cancelled_count:'客户端取消',circuit_rejected_count:'熔断拒绝请求',rate_limit_store_unavailable_count:'限流存储故障请求',rate_limited_count:'限流拒绝请求数'};
@@ -32,7 +32,13 @@ export function MetricsOverview({apiId,search}:{apiId?:string;search:string}){
  const[result,setResult]=useState<{identity:string;data?:ObservationEnvelope<MetricsDto>;error:string;errorStatus?:number;loading:boolean}>({identity:'',error:'',loading:false}),[tick,setTick]=useState(0);
  const path=apiId?`/observability/apis/${apiId}`:'/observability/metrics';
  function update(patch:Partial<ObservationSearch>){navigate(path+serializeObservationSearch({...query,...patch,end:patch.end??query.end??new Date().toISOString(),cursor:undefined,page:patch.page??1}));}
- useEffect(()=>{if(!invalid&&!query.end)navigate(path+serializeObservationSearch({...query,end:new Date().toISOString()}),true);},[search,path]);
+ useEffect(()=>{
+  if(invalid)return;
+  const params=new URLSearchParams(search);
+  const needsCorrection=(['sort','page'] as const).some(key=>params.has(key)&&
+   (params.getAll(key).length!==1||params.get(key)!==String(query[key])));
+  if(!query.end||needsCorrection)navigate(path+serializeObservationSearch({...query,end:query.end??new Date().toISOString()}),true);
+ },[search,path,invalid]);
  useEffect(()=>{const timer=setInterval(()=>setTick(t=>t+1),30_000);return()=>clearInterval(timer);},[]);
  useEffect(()=>{
   const request=gate.current.begin(JSON.stringify([scope,authority]),query.cursor);setResult({identity,error:'',loading:!!allowed&&!invalid&&!!query.end});
@@ -59,6 +65,9 @@ export function MetricsOverview({apiId,search}:{apiId?:string;search:string}){
   if(!envelope)return '等待查询';
   return envelope.sourceState==='Available'?'未返回策略指标':policyStates[envelope.sourceState];
  }
+ const latencyColumn=query.sort?.startsWith('latency_')?query.sort:'latency_p95_ms';
+ const errorColumn=query.sort==='error_4xx_ratio'?query.sort:'error_5xx_ratio';
+ const rankColumns=['request_count','request_rps','success_ratio',...(query.group==='Status'?[]:[latencyColumn]),errorColumn];
  const healthApplicable=!(selectedApi||query.app);
  const relatedQuery={...query,api:selectedApi,page:1,cursor:undefined};
  const range=envelope?.range||observationRange(query),related=serializeObservationSearch(relatedQuery);
@@ -66,6 +75,14 @@ export function MetricsOverview({apiId,search}:{apiId?:string;search:string}){
  <div className="page-head"><div><div className="ob-eyebrow">OBSERVABILITY · {apiId?'API INSIGHTS':'OVERVIEW'}</div><h1>{apiId?'API 监控详情':'监控总览'}</h1><p>{apiId?'查看当前 API 在授权环境中的调用；后端健康暂不支持 API 维度':'追踪请求流量、服务质量与采集覆盖'}</p></div><div className="actions">{apiId&&session.can('alert.rule.manage',ws.scope,true)&&<Link to={'/observability/alert-rules?create=true&api='+apiId}>创建告警规则</Link>}{apiId&&!!ws.projectId&&session.can('api.read',ws.scope)&&<Link to={'/apis/'+apiId}>API 定义 <IconArrowUpRight size={14}/></Link>}<button className="btn" disabled={!allowed||current?.loading} onClick={()=>update({end:new Date().toISOString()})}><IconRefresh size={15}/> 刷新窗口</button></div></div>
  <div className="ob-toolbar"><div className="ob-range-tabs" role="group" aria-label="查询时间范围">{tabs.map(([key,label])=><button aria-pressed={query.range===key} className={query.range===key?'selected':''} key={key} onClick={()=>update({range:key,end:new Date().toISOString()})}>{label}</button>)}</div><label>数据范围<select aria-label="监控数据范围" value={query.all?'all':'environment'} onChange={e=>update({all:e.target.value==='all'})}><option value="environment">当前环境</option><option value="all">全部可访问环境</option></select></label><small>截止 {new Date(range.end).toLocaleString('zh-CN',{hour12:false})}</small></div>
  {!ws.projectId?<div className="card empty">尚无可访问项目。请先选择组织、项目和环境。</div>:!allowed?<div className="error" role="alert">当前范围没有 metrics.read 权限，指标已清除。</div>:<><SourceNotice value={envelope} error={current?.error} errorStatus={current?.errorStatus} loading={current?.loading} retry={()=>setTick(t=>t+1)}/>
+ {selectedApi&&<div className="ob-toolbar">
+  <span>API ID <code>{selectedApi}</code></span>
+  {!apiId&&<button className="btn" onClick={()=>update({api:undefined})}>清除 API 筛选</button>}
+ </div>}
+ {query.app&&<div className="ob-toolbar">
+  <span>应用 ID <code>{query.app}</code></span>
+  <button className="btn" onClick={()=>update({app:undefined})}>清除应用筛选</button>
+ </div>}
  {query.destination&&<div className="ob-toolbar">
   {current?.errorStatus===404||current?.errorStatus===403
    ?<span role="alert">所选后端已退役或在当前范围不可见。</span>
@@ -93,13 +110,13 @@ export function MetricsOverview({apiId,search}:{apiId?:string;search:string}){
    {singleEnvironment&&session.can('gateway.config.read',ws.scope)&&<> <Link to="/snapshots">查看当前环境配置快照</Link></>}
   </p>
  </section>
- <section className="card"><div className="ob-card-head"><div><h3>调用排行榜</h3><small>{query.sort?.startsWith('latency')?'慢调用排序':'按所选指标降序'} · 授权范围内聚合</small></div><label>排序<select aria-label="指标排序" value={query.sort||'request_count'} onChange={e=>update({sort:e.target.value})}><option value="request_count">请求量</option><option value="latency_p95_ms">慢 API · P95</option><option value="latency_p99_ms">慢 API · P99</option><option value="error_5xx_ratio">5xx 占比</option></select></label><label>分组<select aria-label="指标分组" value={query.group} onChange={e=>update({group:e.target.value as ObservationSearch['group']})}><option value="Api">API</option><option value="Application">应用</option><option value="Destination">后端目标</option><option value="Status">HTTP 状态</option><option value="None">不分组</option></select></label></div><div className="table-wrap"><table><thead><tr><th>资源</th><th>请求量</th><th>平均 RPS</th><th>成功率</th><th>P95 延迟</th><th>5xx 占比</th><th>关联数据</th></tr></thead><tbody>{data?.groups.map(row=>{
+ <section className="card"><div className="ob-card-head"><div><h3>调用排行榜</h3><small>{query.sort?.startsWith('latency')?'慢调用排序':'按所选指标降序'} · 授权范围内聚合</small></div><label>排序<select aria-label="指标排序" value={query.sort||'request_count'} onChange={e=>update({sort:e.target.value})}>{rankingMetrics(query.group).map(key=><option key={key} value={key}>{key==='request_count'?'请求量':metricNames[key]}</option>)}</select></label><label>分组<select aria-label="指标分组" value={query.group} onChange={e=>update({group:e.target.value as ObservationSearch['group']})}><option value="Api">API</option><option value="Application">应用</option><option value="Destination">后端目标</option><option value="Status">HTTP 状态</option><option value="None">不分组</option></select></label></div><div className="table-wrap"><table><thead><tr><th>资源</th>{rankColumns.map(key=><th key={key} aria-sort={key===(query.sort||'request_count')?'descending':undefined}>{key==='request_count'?'请求量':metricNames[key]}</th>)}<th>关联数据</th></tr></thead><tbody>{data?.groups.map(row=>{
   const rowValue=(key:string)=>{const k=row.values.find(v=>v.metric===key);return k?metricDisplay(k):'—';};
   const filter=rankingFilter(query.group,row.key);
   return <tr key={row.key}>
    <td>{filter?.api?<Link to={'/observability/apis/'+filter.api+related}>{row.name}</Link>
     :filter?.app&&session.can('app.read',ws.scope)?<Link to={'/applications/'+filter.app}>{row.name}</Link>:row.name}</td>
-   {['request_count','request_rps','success_ratio','latency_p95_ms','error_5xx_ratio'].map(key=><td key={key}>{rowValue(key)}</td>)}
+   {rankColumns.map(key=><td key={key}>{rowValue(key)}</td>)}
    <td>{filter&&session.can('log.read',ws.scope)
     ?<Link to={'/observability/logs'+serializeObservationSearch({...relatedQuery,...filter})}>访问日志</Link>
     :<small>—</small>}</td>
