@@ -18,10 +18,12 @@ async function fixture(t){
   return {parent,dir,archive:path.join(parent,'evidence.tar')};
 }
 async function archive(f){
-  const result=spawnSync('tar',['--numeric-owner','--owner=10001','--group=10001','-cf',f.archive,'-C',f.dir,'.'],{encoding:'utf8'});
+  const result=spawnSync('tar',['--format=ustar','--numeric-owner','--owner=10001','--group=10001','-cf',f.archive,'-C',f.dir,'.'],{
+    encoding:'utf8', env:{...process.env,COPYFILE_DISABLE:'1'}
+  });
   assert.equal(result.status,0,result.stderr);await fs.chmod(f.archive,0o600);
 }
-test('accepts a bounded regular-file GNU tar of an evidence directory',async t=>{
+test('accepts a bounded regular-file ustar of an evidence directory',async t=>{
   const f=await fixture(t);await archive(f);const result=await validateMigrationEvidenceArchive(f.archive);assert.equal(result.attemptStarts,1);assert.equal(result.files,3);
   assert.equal(await hashMigrationEvidenceArchive(f.archive),createHash('sha256').update(await fs.readFile(f.archive)).digest('hex'));
 });
