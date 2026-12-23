@@ -1,4 +1,4 @@
-"""Check an independently pinned v2 receipt before accepting a cold archive."""
+"""Check an independently pinned v2 or v3 receipt before accepting a cold archive."""
 import argparse
 import hashlib
 import os
