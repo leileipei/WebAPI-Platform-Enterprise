@@ -28,6 +28,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Performance source validation compares two historical commits.
+          fetch-depth: 0
 
       - name: Test local diagnostic helpers
         run: python3 -IB scripts/check-python-tests.py tests/local_diagnostics
@@ -171,24 +173,6 @@ jobs:
           tests/runtime/sso-runner.test.mjs
           tests/runtime/state.test.mjs
 
-      - name: Verify performance tooling
-        run: >-
-          node scripts/check-node-tests.mjs --serial
-          scripts/performance/budget-failure-classifier.test.mjs
-          scripts/performance/build.test.mjs
-          scripts/performance/comparison.test.mjs
-          scripts/performance/completion.test.mjs
-          scripts/performance/current-business-parity.test.mjs
-          scripts/performance/database-fixture.test.mjs
-          scripts/performance/explain.test.mjs
-          scripts/performance/index-experiment.test.mjs
-          scripts/performance/management-client.test.mjs
-          scripts/performance/migration-budget-args.test.mjs
-          scripts/performance/migration.test.mjs
-          scripts/performance/performance.test.mjs
-          scripts/performance/resources.test.mjs
-          scripts/performance/template-fixture.test.mjs
-
       - name: Prepare pinned images for isolated runtime tests
         run: |
           node --input-type=module <<'NODE'
@@ -218,6 +202,24 @@ jobs:
 
       - name: Install locked dependencies
         run: pnpm --dir console install --frozen-lockfile
+
+      - name: Verify performance tooling
+        run: >-
+          node scripts/check-node-tests.mjs --serial
+          scripts/performance/budget-failure-classifier.test.mjs
+          scripts/performance/build.test.mjs
+          scripts/performance/comparison.test.mjs
+          scripts/performance/completion.test.mjs
+          scripts/performance/current-business-parity.test.mjs
+          scripts/performance/database-fixture.test.mjs
+          scripts/performance/explain.test.mjs
+          scripts/performance/index-experiment.test.mjs
+          scripts/performance/management-client.test.mjs
+          scripts/performance/migration-budget-args.test.mjs
+          scripts/performance/migration.test.mjs
+          scripts/performance/performance.test.mjs
+          scripts/performance/resources.test.mjs
+          scripts/performance/template-fixture.test.mjs
 
       - name: Test and build console
         run: bash scripts/check-console.sh
