@@ -8,6 +8,13 @@ import {ownedDirectory} from './runtime/state.mjs';
 const exec = promisify(execFile);
 const rotatedPasswords = ['admin', 'reader', 'approver', 'security'].map(role => `password-e2e-${role}`);
 
+// Linux bind mounts preserve the owner of 0600 secrets. Match that owner
+// for the disposable app only. Keep the image default on Docker Desktop.
+export function fixtureApplicationUid(platform = process.platform, uid = process.getuid?.()) {
+  return platform === 'linux' && Number.isInteger(uid) && uid > 0 && uid < 0xffffffff
+    ? uid : 10001;
+}
+
 export async function withAcceptanceSignals(run) {
   const controller = new AbortController();
   const handlers = new Map();

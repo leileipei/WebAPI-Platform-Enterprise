@@ -117,3 +117,13 @@ test('settings publication keeps an incomplete older delivery intact under concu
   assert.equal(fs.existsSync(historical.replace('.manifest.json','.zip')), false);
   assert.equal(digest(fs.readFileSync(packages[0].package)), packages[0].sha256);
 });
+
+test('private policy and settings bind mounts use the writer UID on Linux without running applications as root', async () => {
+  const {fixtureApplicationUid} = await import('../../scripts/acceptance-credentials.mjs');
+  assert.equal(fixtureApplicationUid('linux', 1001), 1001);
+  assert.equal(fixtureApplicationUid('linux', 10001), 10001);
+  assert.equal(fixtureApplicationUid('darwin', 501), 10001);
+  for (const uid of [0, -1, NaN, 1.5, '1001', 4294967295]) {
+    assert.equal(fixtureApplicationUid('linux', uid), 10001);
+  }
+});
