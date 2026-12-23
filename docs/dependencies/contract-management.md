@@ -4,7 +4,7 @@
 
 ## 来源与许可
 
-- YamlDotNet 18.1.0：官方 NuGet 包，MIT，低层事件 API；[版本页](https://www.nuget.org/packages/YamlDotNet/18.1.0)、[固定版本源码](https://github.com/aaubry/YamlDotNet/tree/v18.1.0)。
+- YamlDotNet 18.1.2：官方 NuGet 包，MIT，低层事件 API；[版本页](https://www.nuget.org/packages/YamlDotNet/18.1.2)、[固定版本源码](https://github.com/aaubry/YamlDotNet/tree/v18.1.2)。
 - JsonSchema.Net 9.4.0 / JsonPointer.Net 7.0.2 / Json.More.Net 3.0.1：本仓库保留固定官方 MIT 源码，通过 ProjectReference 自行编译，**不使用三者的官方预编译 NuGet 包**。原 NuGet 包的 OSMFEULA 条款与源码 MIT 分别核对；[官方二进制协议](https://www.nuget.org/packages/JsonSchema.Net/9.4.0/License)明确保留源码及自行编译权利。
 - Humanizer.Core 3.0.10：MIT，JsonPointer 的依赖，版本由中央包清单固定；[版本页](https://www.nuget.org/packages/Humanizer.Core/3.0.10)。此依赖使原 EF 工具依赖的 Humanizer 从 2.14.1 提升到 3.0.10，后续迁移和全量集成验证须覆盖。
 
@@ -22,7 +22,7 @@
 
 实际下载的外部 NuGet 包 contentHash（SHA-512/Base64；来源 packages.lock.json）：
 
-- YamlDotNet 18.1.0: `5K+9KFg2TdTl7VXv88Qzi/0lqK6JFoNP3lRuImPYGRV7K/QYklDyTrj4+A+KAki1JsQi6qKY+hDyY7d6WRqjrw==`
+- YamlDotNet 18.1.2: `tICOyA2dfHxfaz1zYUQuos988sMUk/EMjmZ+BR97Y0I6vdjwSdAsIiZM5ev8abxYc+8Sbej1mYCYT2J3sjJ98w==`
 - Humanizer.Core 3.0.10: `yZIhtw8sYuvsONzQbZxWpR60tMWYHXoo0DL6nyOqSFiU5POjBTSEyWFpTQtJEZuy+oqiYTXKXY/Mjx7KnqIQFw==`
 
 ## 验证
