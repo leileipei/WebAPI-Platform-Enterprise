@@ -1,4 +1,4 @@
-"""Cold carrier v2. The receiver must obtain the receipt from a trusted channel.
+"""Cold carrier v2 and v3. The receiver must obtain the receipt from a trusted channel.
 
 No key handling, service control or execution of packaged tools in this module.
 All sizes include tar headers, padding and the index, in bytes.
@@ -78,7 +78,18 @@ def check_export(approved, images, parts, size):
 
 
 def binding(p):
-    same(p, version=2)
+    if p.get("version") == 3:
+        same(p, version=3)
+        pieces = p["ledger"]
+        require(set(pieces) == {"origin", "index", "leases", "wire", "control"})
+        for k in ("origin", "index"):
+            require(re.fullmatch("[a-f0-9]{64}", pieces[k]))
+        for k in ("leases", "wire", "control"):
+            require(type(pieces[k]) is int and 0 <= pieces[k] <= 65535)
+        require(1 <= pieces["control"] <= 6)
+    else:
+        same(p, version=2)
+        require("ledger" not in p)
     require(re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", p["batch"]))
     require(re.fullmatch("[0-9a-f]{64}", p["source"]))
     snapshot = p["snapshot"]
@@ -114,6 +125,11 @@ def bind(batch, approved, evidence, source):
 
 def check_result(p, detail, restore):
     same(detail, binding=binding(p), linked=True)
+    if p["version"] == 3:
+        same(detail, segmentIndex=p["ledger"]["index"],
+             segmentCount=sum(p["ledger"][k] for k in ("leases", "wire", "control")))
+        if restore:
+            same(detail, coldOpens=2)
     fields = COMMON
     if restore:
         fields += RESTORE
@@ -139,9 +155,43 @@ def require_space(size, limit, available, reserve):
 
 def members(p):
     binding(p)
-    return ({"check1/" + n for n in TOOLS} |
+    names = ({"check1/" + n for n in TOOLS} |
             {"renewed/" + n + ".enc" for n in PAYLOAD} |
             {"images/" + n + ".enc" for n in slices(p["imageBytes"]) | {"manifest"}})
+
+    if p["version"] == 3:
+        names.remove("renewed/ledger.enc")
+        names.update({"check1/NativeStream.cs", "check1/ledger.py", "segments/index.enc"})
+        for kind in ("leases", "wire", "control"):
+            names.update(f"segments/{kind}-{i:06d}.enc" for i in range(1, 1 + p["ledger"][kind]))
+    return names
+
+
+def _source(records):
+    included = {n: h for n, h in records.items()
+                if n not in ("check1/batch.json", "check1/verified-code.json")}
+    return hashlib.sha256(encode(included)).hexdigest()
+
+
+def source_digest(root, profile):
+    """Bind all inputs except the two manifests derived from their hashes."""
+    records = {}
+    for n in members(profile) - {"check1/batch.json", "check1/verified-code.json"}:
+        path = root / n
+        st = _private(path)
+        digest = hashlib.sha256()
+        with _open(path, st) as source:
+            for block in iter(lambda: source.read(1 << 20), b""):
+                digest.update(block)
+        _unchanged(path, st)
+        records[n] = digest.hexdigest()
+    return _source(records)
+
+
+def _check_source(p, records):
+    if p["version"] == 3:
+        require(records["segments/index.enc"] == p["ledger"]["index"])
+        require(_source(records) == p["source"])
 
 
 def _private(path):
@@ -181,7 +231,7 @@ def pack(root, target, p, limit, reserve):
     names = members(p)
     require(root.resolve(strict=True) == root and target.parent.resolve(strict=True) == target.parent)
     require(not target.is_symlink() and not target.exists())
-    folders = {"images", "check1", "renewed"}
+    folders = {n.split("/")[0] for n in names}
     require({f.name for f in root.iterdir()} == folders)
     for folder in folders:
         sub = root / folder
@@ -218,6 +268,7 @@ def pack(root, target, p, limit, reserve):
                 index[name] = digest.hexdigest()
                 write(bytes((-st.st_size) % BLOCK))
             require(index["check1/batch.json"] == binding(p))
+            _check_source(p, index)
             data = encode(index)
             write(_header("INDEX.json", len(data)))
             write(data)
@@ -301,6 +352,7 @@ def _read(path, receipt, limit, extract):
         require(take(end) == bytes(end) and not src.read(1))
     _unchanged(path, st)
     require(outer.hexdigest() == receipt["sha256"] and records["check1/batch.json"] == binding(p))
+    _check_source(p, records)
     return dict(level="transfer", sha256=outer.hexdigest(), archiveBytes=size, binding=binding(p),
                 imageSlices=p["blocks"], members=len(records) + 1,
                 encryptedFiles=sum(n.endswith(".enc") for n in records),
