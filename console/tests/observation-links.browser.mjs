@@ -505,3 +505,60 @@ test('unapplied IP changes cannot export old results and never enter navigation 
   assert.ok(!(await page.evaluate(()=>JSON.stringify(history.state))).includes(ip));
   assert.ok(await page.evaluate(()=>history.state.webapiPage===undefined));
 });
+
+test('ranking links keep the requested sortable metric visible and omit policy-only sorts', async t=>{
+  const {page,expectRequest}=await fixture(t);
+  const sort=page.getByLabel('指标排序',{exact:true});
+  for(const key of ['success_ratio','request_rps','latency_p50_ms','error_4xx_ratio','circuit_rejected_count','rate_limit_store_unavailable_count']){
+    const q=await expectRequest('metrics',()=>page.goto(origin+'metrics?sort='+key+'&end='+end));
+    const expected=key.endsWith('_count')?'request_count':key;
+    assert.equal(q.get('sortBy'),expected);
+    assert.equal(await sort.inputValue(),expected);
+    assert.equal(params(page).get('sort'),expected);
+    const heading={latency_p50_ms:'P50 延迟',error_4xx_ratio:'4xx 占比'}[key];
+    if(heading)assert.equal(await page.getByRole('columnheader',{name:heading,exact:true}).count(),1);
+    if(expected!==key)assert.equal(await sort.locator('option[value="'+key+'"]').count(),0);
+  }
+});
+test('ranking status links and group switches never request a missing histogram',async t=>{
+  const {page,expectRequest}=await fixture(t);
+  const group=page.getByLabel('指标分组',{exact:true});
+  const sort=page.getByLabel('指标排序',{exact:true});
+  for(const key of ['latency_p95_ms','latency_p99_ms']){
+    const start=await expectRequest('metrics',()=>page.goto(origin+'metrics?group=Application&sort='+key+'&end='+end));
+    assert.equal(start.get('sortBy'),key);
+    const changed=await expectRequest('metrics',()=>group.selectOption('Status'));
+    assert.equal(changed.get('sortBy'),'request_count');
+    assert.equal(params(page).get('sort'),'request_count');
+    assert.equal(await sort.locator('option[value^="latency"]').count(),0);
+    assert.equal(await page.getByText(/慢调用排序/).count(),0);
+    const direct=await expectRequest('metrics',()=>page.goto(origin+'metrics?group=Status&sort='+key+'&end='+end));
+    assert.equal(direct.get('sortBy'),'request_count');
+    assert.equal(await sort.inputValue(),'request_count');
+    assert.equal(params(page).get('sort'),'request_count');
+  }
+});
+test('ranking scope shows and independently clears API and application while preserving destination and range',async t=>{
+  const {page,expectRequest}=await fixture(t);
+  const app='4faffe6d-41bf-49f0-8577-451aa22d24be',dest='1c0d0599-3b86-44dd-b354-95d35ddc9aac';
+  await expectRequest('apis/'+api+'/metrics',()=>page.goto(origin+'metrics?range=6h&page=3&api='+api+'&app='+app+'&destination='+dest+'&end='+end));
+  for(const id of [api,app])assert.equal(await page.getByText(id,{exact:true}).isVisible(),true);
+  const q=await expectRequest('metrics',()=>button(page,'清除 API 筛选').click());
+  assert.equal(q.has('apiId'),false);
+  assert.equal(q.get('applicationId'),app);
+  const cleared=await expectRequest('metrics',()=>button(page,'清除应用筛选').click());
+  assert.equal(cleared.has('applicationId'),false);
+  assert.equal(cleared.has('apiId'),false);
+  for(const result of [q,cleared]){
+    assert.equal(result.get('page'),'1');
+    assert.equal(result.get('destinationId'),dest);
+    assert.equal(Date.parse(result.get('end')),Date.parse(end));
+    assert.equal(Date.parse(result.get('start')),Date.parse(end)-6*3600000);
+  }
+});
+test('ranking fractional page gets replaced before requesting metrics', async t=>{
+  const {page,expectRequest}=await fixture(t);
+  const result=await expectRequest('metrics',()=>page.goto(origin+'metrics?page=1.5&end='+end));
+  assert.equal(result.get('page'),'1');
+  assert.equal(params(page).get('page'),'1');
+});

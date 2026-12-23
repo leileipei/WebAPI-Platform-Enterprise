@@ -783,6 +783,19 @@ public sealed class ObservationMetricsTests
         using var response=await s.Client.GetAsync(Url(s,source,suffix:$"&apiId={Guid.NewGuid()}").Replace("/metrics?",$"/apis/{s.Api.Id}/metrics?"));
         Assert.Equal(HttpStatusCode.UnprocessableEntity,response.StatusCode);Assert.Empty(source.Requests);
     }
+    [Fact]
+    public async Task StatusGroupingRejectsUnsupportedLatencySortBeforeCallingPrometheus()
+    {
+        var source = new MetricProtocolHandler();
+        await using var fixture = await FixtureAsync(source);
+        foreach (var sort in new[] { "latency_p50_ms", "latency_p95_ms", "latency_p99_ms" })
+        {
+            using var response = await fixture.Client.GetAsync(Url(fixture, source, suffix: $"&groupBy=Status&sortBy={sort}"));
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        }
+        Assert.Empty(source.Requests);
+    }
+
     [Fact] public async Task StatusGroupingKeepsRealCountsAndDoesNotInventLatencyByStatus()
     {
         var source=new MetricProtocolHandler();await using var s=await FixtureAsync(source);

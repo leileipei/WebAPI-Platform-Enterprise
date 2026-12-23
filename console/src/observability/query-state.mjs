@@ -1,5 +1,15 @@
 const ranges=['1h','6h','24h','7d'],groups=['None','Api','Application','Destination','Status'];
-const metricSorts=['request_count','request_rps','latency_p50_ms','latency_p95_ms','latency_p99_ms','error_4xx_ratio','error_5xx_ratio','success_ratio','circuit_rejected_count','rate_limit_store_unavailable_count'],trendMetrics=['request_rps','latency_p50_ms','latency_p95_ms','latency_p99_ms','error_4xx_ratio','error_5xx_ratio','success_ratio','circuit_rejected_count','rate_limit_store_unavailable_count'];
+const metricSorts=['request_count','request_rps','latency_p50_ms','latency_p95_ms','latency_p99_ms','error_4xx_ratio','error_5xx_ratio','success_ratio'],trendMetrics=['request_rps','latency_p50_ms','latency_p95_ms','latency_p99_ms','error_4xx_ratio','error_5xx_ratio','success_ratio','circuit_rejected_count','rate_limit_store_unavailable_count'];
+// Policy series have no resource dimension. The duration histogram has no status dimension.
+export function rankingMetrics(group){
+ return metricSorts.filter(key=>group!=='Status'||!key.startsWith('latency_'));
+}
+function rankingPage(params){
+ const pages=params.getAll('page');
+ if(pages.length!==1||!/^\d+$/.test(pages[0]))return 1;
+ const page=Number(pages[0]);
+ return page>=1&&page<=1000000?page:1;
+}
 export const observationIdPattern='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
 const uuid=new RegExp('^'+observationIdPattern+'$');
 const idFields=['api','app','destination','policy'];
@@ -52,8 +62,8 @@ export function readObservationLink(search,kind){
  return {query,resetRequired,invalid:resetRequired||hasInvalidObservationFilter(query)};
 }
 export function parseObservationSearch(search){
- const p=new URLSearchParams(search);const state={range:ranges.includes(p.get('range'))?p.get('range'):'1h',group:groups.includes(p.get('group'))?p.get('group'):'Api',page:Math.max(1,Math.min(1000000,Number(p.get('page'))||1))};
- if(p.has('sort'))state.sort=metricSorts.includes(p.get('sort'))?p.get('sort'):'request_count';if(p.has('trend'))state.trend=trendMetrics.includes(p.get('trend'))?p.get('trend'):'latency_p95_ms';
+ const p=new URLSearchParams(search);const state={range:ranges.includes(p.get('range'))?p.get('range'):'1h',group:groups.includes(p.get('group'))?p.get('group'):'Api',page:rankingPage(p)};
+ if(p.has('sort'))state.sort=rankingMetrics(state.group).includes(p.get('sort'))?p.get('sort'):'request_count';if(p.has('trend'))state.trend=trendMetrics.includes(p.get('trend'))?p.get('trend'):'latency_p95_ms';
  for(const [key,valid] of Object.entries(textFilters))if(p.get(key)&&valid(p.get(key)))state[key]=p.get(key);
  for(const key of ['duration','maxDuration'])if(validDuration(p.get(key)))state[key]=Number(p.get(key));
  if((p.get('cursor')||'').length<=4096&&p.get('cursor'))state.cursor=p.get('cursor');

@@ -74,3 +74,21 @@ test('all fifteen gateway policy decisions survive URL parsing and serialization
    assert.equal(new URLSearchParams(serializeObservationSearch(query)).get('decision'),decision);
  }
 });
+test('ranking links normalize unsupported combinations without losing the trend',()=>{
+ for(const metric of ['latency_p50_ms','latency_p95_ms','latency_p99_ms']){
+  const q=parseObservationSearch('?group=Status&sort='+metric+'&trend='+metric);
+  assert.equal(q.sort,'request_count');
+  assert.equal(q.trend,metric);
+  assert.equal(parseObservationSearch('?group=Application&sort='+metric).sort,metric);
+ }
+ for(const metric of ['circuit_rejected_count','rate_limit_store_unavailable_count']){
+  const q=parseObservationSearch('?sort='+metric+'&trend='+metric);
+  assert.equal(q.sort,'request_count');
+  assert.equal(q.trend,metric);
+ }
+});
+test('ranking page is a bounded decimal integer',()=>{
+ for(const bad of ['1.5','0','-4','2e2','0x10','foo','Infinity','1000001','2&page=3'])
+  assert.equal(parseObservationSearch('?page='+bad).page,1,bad);
+ for(const valid of [1,2,1000000])assert.equal(parseObservationSearch('?page='+valid).page,valid);
+});
