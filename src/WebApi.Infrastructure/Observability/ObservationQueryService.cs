@@ -10,6 +10,9 @@ public sealed class ObservationQueryService(ObservationScopeResolver resolver,Pr
         try{ObservationQueryValidator.Validate(range,filter.PageSize,DateTimeOffset.UtcNow);}
         catch(ArgumentException){throw new ApiException(422,"invalid_observation_query","时间范围或分页参数不合法。");}
         if(filter.Page is <1 or >1000000||filter.GroupBy is not("None" or "Api" or "Application" or "Destination" or "Status")||!PrometheusMetricSource.KpiKeys.Contains(filter.SortBy))throw new ApiException(422,"invalid_observation_query","指标分组或排序参数不合法。");
+        // The duration histogram has no HTTP status dimension.
+        if (filter.GroupBy == "Status" && filter.SortBy is "latency_p50_ms" or "latency_p95_ms" or "latency_p99_ms")
+            throw new ApiException(422, "invalid_observation_query", "按 HTTP 状态分组时不支持按延迟排序。");
         var trusted=await resolver.ResolveAsync(actor,"metrics.read",scope,filter.ApiId,filter.ApplicationId,filter.DestinationId,ct,range.End,
             includeDestinationNames: filter.GroupBy == "Destination" || filter.ApiId is null && filter.ApplicationId is null, destinationWindowStart: range.Start);
         var result=await source.QueryAsync(trusted,range,filter,ct);
