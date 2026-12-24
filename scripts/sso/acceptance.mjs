@@ -25,7 +25,7 @@ await withAcceptanceSignals(async signal=>{
       '--label','com.docker.compose.project='+context.project,'--workdir','/workspace','-v',context.source.sourceDirectory+':/workspace',
       '-v',context.directory+':/sso-results','-v',cache.mount,
       '-e','DOTNET_CLI_UI_LANGUAGE=en-US','-e','WEBAPI_SSO_RESULT_DIRECTORY=/sso-results',images.sdk,'bash','-ec',
-      'mkdir -p /root/.nuget/packages; cp -a /nuget-seed/. /root/.nuget/packages/; dotnet test tests/WebApi.EndToEnd.Tests/WebApi.EndToEnd.Tests.csproj -c Release --filter Scenario=Sso -p:RestoreLockedMode=true']);
+      'export NUGET_PACKAGES=/tmp/sso-packages; mkdir -p "$NUGET_PACKAGES"; cp -R /nuget-seed/. "$NUGET_PACKAGES/"; dotnet test tests/WebApi.EndToEnd.Tests/WebApi.EndToEnd.Tests.csproj -c Release --filter Scenario=Sso -p:RestoreLockedMode=true']);
     signal.throwIfAborted();
     result.complete=true;
     const summary=/Failed:\s*(\d+),\s*Passed:\s*(\d+),\s*Skipped:\s*(\d+),\s*Total:\s*(\d+)/.exec(output);

@@ -6,6 +6,7 @@ import os from 'node:os';
 import net from 'node:net';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
+import {sdkWorkspaceArgs} from '../../scripts/acceptance-credentials.mjs';
 import { docker } from '../../scripts/runtime/docker.mjs';
 import * as scenario from '../../scripts/network-policies/scenario.mjs';
 import { ContractClient } from '../../scripts/contracts/scenario.mjs';
@@ -148,7 +149,7 @@ test('real fixture echoes raw JSON and headers, counts, Origin Vary and gzip/br'
     await fs.cp(new URL('../../scripts/gateway-policies/fixtures/', import.meta.url), source, { recursive: true });
     await fs.mkdir(output);
     try {
-        await docker(['run', '--rm', '--label', 'com.webapi.network-fixture-test.owner=' + owner, '--mount', 'type=bind,src=' + source + ',dst=/source', '--mount', 'type=bind,src=' + output + ',dst=/output', '--workdir', '/source', sdk, 'dotnet', 'publish', 'Fixture.csproj', '--source', '/source', '-o', '/output', '--nologo']);
+        await docker(['run', '--rm', ...sdkWorkspaceArgs(), '--label', 'com.webapi.network-fixture-test.owner=' + owner, '--mount', 'type=bind,src=' + source + ',dst=/source', '--mount', 'type=bind,src=' + output + ',dst=/output', '--workdir', '/source', sdk, 'dotnet', 'publish', 'Fixture.csproj', '--source', '/source', '-o', '/output', '--nologo']);
         await docker(['run', '-d', '--name', name, '--label', 'com.webapi.network-fixture-test.owner=' + owner, '--mount', 'type=bind,src=' + output + ',dst=/fixture,readonly', '-p', '127.0.0.1:' + httpPort + ':18080', sdk, 'dotnet', '/fixture/Fixture.dll']);
         const origin = 'http://127.0.0.1:' + httpPort;
         let ready = false;

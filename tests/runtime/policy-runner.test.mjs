@@ -263,3 +263,14 @@ test('a real SIGTERM closes the active Docker child and exits 143 after measured
 test('unsupported mode does not invoke Docker',t=>{
   const f=fixture(t,{mode:'not-a-mode'});assert.equal(f.result.status,2);assert.equal(f.rows.length,0);
 });
+
+test('shared burst counts all 20 responses, fails on storage errors and rejects extra grants', async () => {
+  const {verifySharedBurst} = await import('../../scripts/policies/scenario.mjs');
+  const burst = Array.from({length:20}, (_,i) => i < 3 ? {status:200} : {status:429,retryAfter:'60'});
+  assert.deepEqual(verifySharedBurst(burst), {accepted:3,rejected:17});
+  assert.throws(() => verifySharedBurst(burst.slice(1)));
+  assert.throws(() => verifySharedBurst(burst.with(4,{status:503,body:{secret:'hidden'}})),
+    e => e.message.includes('503') && !e.message.includes('hidden'));
+  assert.throws(() => verifySharedBurst(burst.with(4,{status:200})));
+  assert.throws(() => verifySharedBurst(burst.with(4,{status:429})));
+});

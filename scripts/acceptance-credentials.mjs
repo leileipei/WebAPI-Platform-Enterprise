@@ -15,6 +15,15 @@ export function fixtureApplicationUid(platform = process.platform, uid = process
     ? uid : 10001;
 }
 
+// On Linux the SDK writes directly into a runner-owned bind mount.
+// Preserve the writer identity so normal teardown can remove nested bin and obj.
+export function sdkWorkspaceArgs(platform = process.platform, uid = process.getuid?.(), gid = process.getgid?.()) {
+  if (platform !== 'linux' || uid === 0) return [];
+  if (![uid, gid].every(x => Number.isInteger(x) && x >= 0 && x < 0xffffffff))
+    throw new Error('Invalid SDK workspace owner');
+  return ['--user', uid + ':' + gid, '-e', 'HOME=/tmp', '-e', 'DOTNET_CLI_HOME=/tmp'];
+}
+
 export async function withAcceptanceSignals(run) {
   const controller = new AbortController();
   const handlers = new Map();
