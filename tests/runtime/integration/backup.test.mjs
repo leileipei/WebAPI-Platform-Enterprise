@@ -6,7 +6,7 @@ import {randomUUID} from 'node:crypto';
 import {freePorts} from '../../../scripts/runtime/acceptance.mjs';
 import {initializeRuntime, operateRuntime, runtimeServices} from '../../../scripts/runtime/lifecycle.mjs';
 import {inspectResources, docker} from '../../../scripts/runtime/docker.mjs';
-import {createBackup, dataVolumes} from '../../../scripts/runtime/acceptance-backup.mjs';
+import {createBackup, backupVolumeNames} from '../../../scripts/runtime/acceptance-backup.mjs';
 import {configureRuntime} from '../../../scripts/runtime/configure.mjs';
 import {getRuntimeStatus} from '../../../scripts/runtime/status.mjs';
 import {LocalClient} from '../../../scripts/local-client.mjs';
@@ -22,7 +22,13 @@ test('real backups cover unbound, bound without demo and bound with demo', async
       const target = path.join(directory, 'backup-' + label);
       await createBackup(ctx, target);
       const manifest = JSON.parse(await fs.readFile(path.join(target, 'backup-manifest.json'), 'utf8'));
-      for (const name of dataVolumes) assert.ok((await fs.stat(path.join(target, name + '.tar'))).size > 0);
+      for (const name of backupVolumeNames(ctx)) {
+        const archive = await fs.lstat(path.join(target, name + '.tar'));
+        assert.ok(archive.isFile() && archive.size > 0, name);
+        assert.equal(archive.uid, process.getuid(), name);
+        assert.equal(archive.mode & 0o777, 0o600, name);
+        assert.equal(archive.nlink, 1, name);
+      }
       assert.ok(manifest.files['postgres.dump']);
       const dump = path.join(target,'postgres.dump');
       assert.equal((await fs.stat(dump)).mode & 0o777,0o600);
