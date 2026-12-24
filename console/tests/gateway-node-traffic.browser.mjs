@@ -49,6 +49,12 @@ async function fixture(t,detail=false,overrides={}){
    row.trafficIsolated=body.isolated;
    row.trafficConfirmed=state.nextStatus===200;
    row.trafficETag='"worker-a:'+String(writes.length+3)+'"';
+   if(state.holdTraffic){
+    const receipt={...row};
+    state.holdTraffic.sent.resolve(req);
+    await state.holdTraffic.release.promise;
+    return reply(receipt,state.nextStatus);
+   }
    return reply(row,state.nextStatus);
   }
   throw Error('Unexpected request '+req.method()+' '+path);
@@ -60,6 +66,25 @@ async function fixture(t,detail=false,overrides={}){
 }
 
 for(const detail of [false,true]){
+ test((detail?'node detail':'node list')+' keeps a submitted restore alive when polling sees the new traffic revision first',async t=>{
+  const {page,state,target,writes}=await fixture(t,detail,{trafficIsolated:true});
+  const sent=Promise.withResolvers(),release=Promise.withResolvers();
+  state.holdTraffic={sent,release};
+  await button(target,'恢复流量').click();
+  const req=await sent.promise;
+  try{
+   // The gateway has applied the command. The next GET arrives before the PUT response.
+   await page.clock.fastForward(5100);
+   await target.getByText('接流已生效',{exact:true}).first().waitFor();
+   assert.ok(await button(target,'隔离流量').isDisabled(),'only one traffic command may be in flight');
+  }finally{release.resolve();}
+  const response=await req.response();
+  assert.ok(response,req.failure()?.errorText||'missing traffic response');
+  assert.equal(response.status(),200);
+  assert.equal(await response.finished(),null);
+  assert.deepEqual(writes.map(w=>[w.body.isolated,w.etag]),[[false,'"worker-a:3"']]);
+ });
+
  test((detail?'node detail':'node list')+' removes and restores only the selected instance, and waits for its acknowledgement',async t=>{
   const {page,row,peer,state,writes,target}=await fixture(t,detail);
   assert.ok(await button(target,'隔离流量').isVisible(),'selected node must offer traffic isolation');
@@ -143,7 +168,7 @@ for(const detail of [false,true]){
  });
 }
 
-for(const change of ['environment','instance','permission']){
+for(const change of ['environment','instance','revision','permission']){
  test('a pending CSRF read cannot send a traffic command after '+change+' changes',async t=>{
   const {page,row,state,writes,target}=await fixture(t,change==='permission');
   assert.ok(await button(target,'隔离流量').isVisible(),'selected node must offer traffic isolation');
@@ -158,6 +183,11 @@ for(const change of ['environment','instance','permission']){
    row.instanceId='replacement';row.trafficETag='"replacement:1"';row.nodeName='新实例';
    await button(page,'刷新').click();
    await page.getByRole('cell',{name:'新实例',exact:true}).waitFor();
+  }else if(change==='revision'){
+   row.trafficETag='"worker-a:4"';
+   row.trafficConfirmed=false;
+   await page.clock.fastForward(5100);
+   await target.getByText('恢复待确认',{exact:true}).waitFor();
   }else{
    state.permissions=['gateway.read'];
    await button(page,'刷新会话与权限').click();
@@ -170,6 +200,27 @@ for(const change of ['environment','instance','permission']){
   assert.equal(row.trafficIsolated,false);
  });
 }
+
+test('a late restore cannot supersede a newer isolation observed by polling',async t=>{
+ const {page,state,target,row,writes}=await fixture(t,true,{trafficIsolated:true});
+ const sent=Promise.withResolvers(),release=Promise.withResolvers();
+ state.holdTraffic={sent,release};
+ await button(target,'恢复流量').click();
+ const req=await sent.promise;
+ try{
+  row.trafficETag='"worker-a:5"';
+  row.trafficIsolated=true;
+  row.trafficConfirmed=false;
+  await page.clock.fastForward(5100);
+  await target.getByText('摘流待确认',{exact:true}).waitFor();
+ }finally{release.resolve();}
+ const res=await req.response();
+ assert.ok(res,req.failure()?.errorText);
+ assert.equal((await res.json()).trafficIsolated,false);
+ await page.waitForFunction(()=>[...document.querySelectorAll('button')].some(b=>b.textContent==='恢复流量'&&!b.disabled));
+ assert.ok(await target.getByText('摘流待确认',{exact:true}).isVisible());
+ assert.equal(writes.length,1);
+});
 
 test('a stale traffic revision is rejected and requires a new action with the refreshed traffic tag',async t=>{
  const {page,row,writes,target}=await fixture(t,true);

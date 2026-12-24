@@ -11,6 +11,8 @@ export async function apiRequest(path,options={}){
   await refreshCsrfToken();
   if(epoch!==writeEpoch&&!path.startsWith('/auth/'))throw new DOMException('会话权限已变化，请重新核对后提交。','AbortError');
  }
+ // Revalidate after any asynchronous CSRF read, without cancelling a dispatched write.
+ if(write&&options.canSend?.()===false)throw new DOMException('操作对象已变化，请重新核对后提交。','AbortError');
  const headers={Accept:'application/json',...(write?{'Content-Type':'application/json','X-CSRF-Token':token,'Idempotency-Key':options.idempotencyKey||crypto.randomUUID()}:{}),...(options.etag?{'If-Match':options.etag}:{}),...options.headers};
  const response=await fetch('/api/v1'+path,{method,credentials:'same-origin',cache:'no-store',headers,body:options.body===undefined?undefined:JSON.stringify(options.body),signal:options.signal});
  if(!response.ok){
