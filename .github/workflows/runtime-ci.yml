@@ -1,0 +1,49 @@
+name: Isolated runtime CI
+
+'on':
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  runtime:
+    name: runtime-${{ matrix.suite }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # network-receipt exercises the evidence reader. No field evidence is uploaded.
+        suite: [installation, core, observability, policies, settings, sso, network-receipt]
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - name: Prepare runtime tools
+        if: matrix.suite != 'network-receipt'
+        run: |
+          if ! command -v getfacl >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends acl
+          fi
+          npm install --global pnpm@11.25.0 --ignore-scripts --no-audit --no-fund
+          pnpm --dir console install --frozen-lockfile
+      - name: Run isolated suite
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: bash scripts/check-runtime-ci.sh "$SUITE"

@@ -21,6 +21,17 @@ export async function verifyPolicyCapabilityGate({compose, nodeCall, instanceId,
   }
 }
 
+export function verifySharedBurst(responses) {
+  assert.equal(responses.length, 20);
+  const counts = {};
+  for (const {status} of responses) counts[status] = (counts[status] ?? 0) + 1;
+  const accepted = counts[200] ?? 0, rejected = counts[429] ?? 0;
+  assert.equal(accepted + rejected, 20, 'Unexpected shared quota status counts ' + JSON.stringify(counts));
+  assert.equal(accepted, 3);
+  assert(responses.filter(r => r.status === 429).every(r => Number(r.retryAfter) >= 1));
+  return {accepted, rejected};
+}
+
 export async function runTrafficPolicyScenario(c){
  const {signal} = c;
  const sleep = ms => delay(ms, undefined, {signal});
@@ -81,7 +92,7 @@ export async function runTrafficPolicyScenario(c){
  assert.equal((await stale.json()).code, 'node_instance_changed');
  check('CurrentInstanceCapabilityGate', {desiredUnchanged:true, sequenceUnchanged:true, oldInstance:nodeB.instanceId,
    currentInstance:replaced.instanceId, staleAckStatus:stale.status});
- const start=performance.now(),responses=await Promise.all(Array.from({length:20},(_,i)=>request(i%2))),elapsedMs=performance.now()-start,accepted=responses.filter(r=>r.status===200).length,rejected=responses.filter(r=>r.status===429).length;assert.equal(accepted+rejected,20);assert(accepted<=rateConfig.burst+Math.floor(elapsedMs/rateConfig.windowMs));assert.equal(accepted,3);assert(responses.filter(r=>r.status===429).every(r=>Number(r.retryAfter)>=1));check('SharedRateLimit',{policyId:p.id,routeId:route.id,accepted,rejected,elapsedMs,burst:3,refillTokens:1,windowMs:600000,nodes:2});
+ const start=performance.now(),responses=await Promise.all(Array.from({length:20},(_,i)=>request(i%2))),elapsedMs=performance.now()-start,{accepted,rejected}=verifySharedBurst(responses);assert(accepted<=rateConfig.burst+Math.floor(elapsedMs/rateConfig.windowMs));check('SharedRateLimit',{policyId:p.id,routeId:route.id,accepted,rejected,elapsedMs,burst:3,refillTokens:1,windowMs:600000,nodes:2});
  let generous=await save(p,{...rateConfig,refillTokens:1000,windowMs:1000,burst:1500});const cb=await policy('订单后端熔断','circuit_breaker',circuitConfig);await bind(route.id,[generous,cb]);let both=await release([version.id]);const failures=[await request(0,'/orders/__test/5xx'),await request(0,'/orders/__test/5xx')];assert(failures.every(r=>r.status===503));const open=await request(0);assert.equal(open.status,503);assert.equal(open.body.code,'circuit_open');assert.equal((await request(1)).status,200);await sleep(1700);assert.equal((await request(0)).status,200);assert.equal((await request(0)).status,200);assert.equal((await request(0)).status,200);check('ActualCircuitRecovery',{policyId:cb.id,failedCalls:2,openedNode:'gateway-a',otherNodeStatus:200,recoveredStatus:200,traceId:open.traceId});
  const api2=await write(`/projects/${s.projectId}/apis`,{code:'OTHER_ORDERS',name:'第二路由验收'}),v2=await write(`/apis/${api2.id}/versions`,{version:'1.0.0'}),r2=await write(`/environments/${s.environmentId}/routes`,{apiVersionId:v2.id,routeName:'OtherOrders',path:'/other',methods:['GET'],clusterId:s.clusterId,priority:100,enabled:true,timeoutMs:30000,requireApiKey:true});await write(`/applications/${s.applicationId}/permissions`,{apiId:api2.id,environmentId:s.environmentId,validFrom:new Date(Date.now()-60000).toISOString()});await bind(r2.id,[generous]);both=await release([version.id,v2.id]);const originalVersion=both.targetConfigVersion;
  const sql=q=>compose('exec','-T','postgres','psql','-U','webapi','-d','webapi','-At','-v','ON_ERROR_STOP=1','-c',q);async function payload(v){const b=await sql(`SELECT encode(s.payload_bytes,'base64') FROM gateway_config_snapshots s JOIN gateway_config_versions v ON v.id=s.config_version_id WHERE v.environment_id='${s.environmentId}' AND v.version_no=${Number(v)}`);return Buffer.from(b.replaceAll('\n',''),'base64');}const original=await payload(originalVersion);await fs.writeFile(directory+'/original.snapshot',original,{mode:0o600});

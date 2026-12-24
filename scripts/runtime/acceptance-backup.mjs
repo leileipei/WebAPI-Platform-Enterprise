@@ -358,7 +358,24 @@ async function writeBackup(ctx,target){
  await fs.mkdir(target,{mode:0o700});return withBackupServicesPaused(ctx,async()=>{await ctx.compose('up','-d','--wait','--no-recreate','postgres');
  await dumpPostgres(ctx.state,target);
  await ctx.compose('stop','postgres','redis');
- const args=['run','--rm','--user','0:0','--mount',`type=bind,src=${target},dst=/backup`];for(const name of volumes)args.push('--mount',`type=volume,src=${ctx.state.projectName}_${name},dst=/volumes/${name},readonly`);if(ctx.migrationEvidenceSupported)args.push('--mount',`type=bind,src=${path.join(ctx.directory,'artifacts',ctx.release.sourceRevision,'deploy/runtime/archive-migration-evidence.sh')},dst=/archive-evidence,readonly`);args.push(ctx.release.dependencyImages.sdk,'bash','-c','set -e; umask 077; for name in '+volumes.join(' ')+'; do if [ "$name" = migration-evidence ]; then bash /archive-evidence /volumes/$name /backup/$name.tar; else tar --numeric-owner -cf /backup/$name.tar -C /volumes/$name .; fi; done');await docker(args);
+ const args=['run','--rm','--user','0:0','--mount',`type=bind,src=${target},dst=/backup`];for(const name of volumes)args.push('--mount',`type=volume,src=${ctx.state.projectName}_${name},dst=/volumes/${name},readonly`);if(ctx.migrationEvidenceSupported)args.push('--mount',`type=bind,src=${path.join(ctx.directory,'artifacts',ctx.release.sourceRevision,'deploy/runtime/archive-migration-evidence.sh')},dst=/archive-evidence,readonly`);
+ // Root can read protected volumes. Return only the new outer archives to the
+ // owner of the private bind mount, retaining numeric owners inside each tar.
+ args.push(ctx.release.dependencyImages.sdk,'bash','-c',`
+   set -eu
+   umask 077
+   for name in ${volumes.join(' ')}; do
+     file="/backup/$name.tar"
+     if [ "$name" = migration-evidence ]; then
+       bash /archive-evidence "/volumes/$name" "$file"
+     else
+       tar --numeric-owner -cf "$file" -C "/volumes/$name" .
+     fi
+     if [ "$(stat -c %u "$file")" != "$(stat -c %u /backup)" ]; then
+       chown --no-dereference --reference=/backup -- "$file"
+     fi
+   done
+ `);await docker(args);
  const evidenceInspection=ctx.migrationEvidenceSupported?await inspectMigrationEvidenceArchive(path.join(target,'migration-evidence.tar'),ctx.release.imageId):null;
  await fs.cp(path.join(ctx.directory,'secrets'),path.join(target,'secrets'),{recursive:true});
  await fs.copyFile(path.join(ctx.directory,'release.json'),path.join(target,'release.json'));

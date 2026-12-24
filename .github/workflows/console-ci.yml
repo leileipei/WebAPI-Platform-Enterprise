@@ -28,6 +28,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Performance source validation compares two historical commits.
+          fetch-depth: 0
 
       - name: Test local diagnostic helpers
         run: python3 -IB scripts/check-python-tests.py tests/local_diagnostics
@@ -104,11 +106,120 @@ jobs:
       - name: Install pnpm
         run: npm install --global pnpm@11.25.0 --ignore-scripts --no-audit --no-fund
 
+      - name: Verify backup, deployment and remaining runtime tests
+        run: >-
+          node scripts/check-node-tests.mjs --serial
+          tests/account-credential/acceptance.test.mjs
+          tests/account-credential/auth.test.mjs
+          tests/account-credential/clone-restore.test.mjs
+          tests/account-credential/deployment-guard.test.mjs
+          tests/account-credential/evidence.test.mjs
+          tests/account-credential/journal-backup.test.mjs
+          tests/account-credential/requirements.test.mjs
+          tests/account-credential/scenario.test.mjs
+          tests/account-credential/verify.test.mjs
+          tests/approvals/evidence.test.mjs
+          tests/contracts/acceptance.test.mjs
+          tests/contracts/dependencies.test.mjs
+          tests/contracts/material-evidence.test.mjs
+          tests/contracts/unicode-provenance.test.mjs
+          tests/delivery/environment-access-evidence.test.mjs
+          tests/delivery/local-client-errors.test.mjs
+          tests/delivery/pipeline-behavior.test.mjs
+          tests/delivery/pipeline-cli.test.mjs
+          tests/delivery/pipeline-fault-clock.test.mjs
+          tests/delivery/pipeline-installation-context.test.mjs
+          tests/delivery/pipeline-installation.test.mjs
+          tests/delivery/pipeline-inventory.test.mjs
+          tests/delivery/pipeline-maintenance-execution.test.mjs
+          tests/delivery/pipeline-maintenance.test.mjs
+          tests/delivery/pipeline-preservation.test.mjs
+          tests/delivery/pipeline-stage-wait.test.mjs
+          tests/gateway-policies/evidence.test.mjs
+          tests/gateway-policies/fixture.test.mjs
+          tests/gateway-policies/recovery-snapshots.test.mjs
+          tests/gateway-policies/request.test.mjs
+          tests/gateway-policies/runtime.test.mjs
+          tests/network-policies/evidence.test.mjs
+          tests/notification-approval/delivery.test.mjs
+          tests/notification-approval/evidence.test.mjs
+          tests/notification-approval/recovery.test.mjs
+          tests/notifications/evidence.test.mjs
+          tests/notifications/runtime.test.mjs
+          tests/notifications/scenario.test.mjs
+          tests/observability/deployment.test.mjs
+          tests/runtime/acceptance.test.mjs
+          tests/runtime/backup.test.mjs
+          tests/runtime/build.test.mjs
+          tests/runtime/configure.test.mjs
+          tests/runtime/docker-streaming.test.mjs
+          tests/runtime/fixture-network.test.mjs
+          tests/runtime/keycloak-demo.test.mjs
+          tests/runtime/lock-race.test.mjs
+          tests/runtime/migration-evidence-archive.test.mjs
+          tests/runtime/migration-evidence-volume.test.mjs
+          tests/runtime/ownership.test.mjs
+          tests/runtime/package.test.mjs
+          tests/runtime/proxy-trust.test.mjs
+          tests/runtime/restore-input-snapshot.test.mjs
+          tests/runtime/restore-preflight.test.mjs
+          tests/runtime/security-acceptance.test.mjs
+          tests/runtime/security-secrets.test.mjs
+          tests/runtime/sso-browser.test.mjs
+          tests/runtime/sso-demo-platform.test.mjs
+          tests/runtime/sso-deployment.test.mjs
+          tests/runtime/sso-fixture.test.mjs
+          tests/runtime/sso-package.test.mjs
+          tests/runtime/sso-runner.test.mjs
+          tests/runtime/state.test.mjs
+
+      - name: Prepare pinned images for isolated runtime tests
+        run: |
+          node --input-type=module <<'NODE'
+          import images from './deploy/images.lock.json' with {type: 'json'};
+          import {execFileSync} from 'node:child_process';
+          for (const image of [images.sdk, images.postgres]) {
+            if (!/^[a-z0-9./-]+@sha256:[0-9a-f]{64}$/.test(image)) throw Error('Expected a pinned runtime image');
+            execFileSync('docker', ['pull', image], {stdio: 'inherit'});
+          }
+          NODE
+
+      - name: Verify network policies and migration evidence in Docker
+        run: >-
+          node scripts/check-node-tests.mjs --serial
+          tests/network-policies/protection.test.mjs
+          tests/network-policies/scenario.test.mjs
+          tests/runtime/migration-evidence-init.test.mjs
+
+      - name: Check pipeline stage clock against the current schema
+        env:
+          WEBAPI_PIPELINE_DB_PROBE: '1'
+          WEBAPI_PIPELINE_REVISION: ${{ github.sha }}
+        run: node scripts/check-node-tests.mjs --serial tests/delivery/integration/pipeline-fault-clock.test.mjs
+
       - name: Test core package CLI
         run: python3 -IB scripts/check-python-tests.py tests/packaging
 
       - name: Install locked dependencies
         run: pnpm --dir console install --frozen-lockfile
+
+      - name: Verify performance tooling
+        run: >-
+          node scripts/check-node-tests.mjs --serial
+          scripts/performance/budget-failure-classifier.test.mjs
+          scripts/performance/build.test.mjs
+          scripts/performance/comparison.test.mjs
+          scripts/performance/completion.test.mjs
+          scripts/performance/current-business-parity.test.mjs
+          scripts/performance/database-fixture.test.mjs
+          scripts/performance/explain.test.mjs
+          scripts/performance/index-experiment.test.mjs
+          scripts/performance/management-client.test.mjs
+          scripts/performance/migration-budget-args.test.mjs
+          scripts/performance/migration.test.mjs
+          scripts/performance/performance.test.mjs
+          scripts/performance/resources.test.mjs
+          scripts/performance/template-fixture.test.mjs
 
       - name: Test and build console
         run: bash scripts/check-console.sh

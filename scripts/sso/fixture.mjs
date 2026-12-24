@@ -3,12 +3,13 @@ import {execFileAndWait} from '../runtime/exec-file.mjs';
 import {cleanupSsoRun,createSsoDirectory,ssoNetwork,writeSsoCredential} from './owned-run.mjs';
 import {assertOwnedSsoResources} from './evidence.mjs';
 import {buildPolicySource,verifyPolicySource} from '../policies/build-source.mjs';
+import {sdkWorkspaceArgs} from '../acceptance-credentials.mjs';
 export function ssoBuildCache() {
  const seed=process.env.WEBAPI_SSO_NUGET_SEED || 'webapi-enterprise-core-test_nuget-test';
  assert.match(seed,/^[a-z0-9][a-z0-9_.-]*$/i,'Invalid SSO package seed');
  const options=process.env.WEBAPI_SSO_OFFLINE==='1'
   ? ['--network','none','-e','NuGetAudit=false','-e','RestoreSources=/nuget-seed'] : [];
- return {seed,mount:seed+':/nuget-seed:ro',options};
+ return {seed,mount:seed+':/nuget-seed:ro',options:[...sdkWorkspaceArgs(),...options]};
 }
 const secret=()=>randomBytes(32).toString('base64url');
 export function fixtureCookieNames(context){assertOwnedSsoResources(context,[]);return {session:'WebApi.Session.SsoFixture.'+context.owner,csrf:'WebApi.Csrf.SsoFixture.'+context.owner};}
@@ -62,7 +63,7 @@ export async function createSsoFixture({root,retainForReview=false,signal}){
   validateFixtureConfiguration(context);
   console.log('Freezing SSO source and building three isolated applications');const source=await buildPolicySource({root,outputDirectory:directory+'/build'});context.source=source;const publish=directory+'/build/publish';await fs.mkdir(publish);
   await fs.symlink(root+'/console/node_modules',source.sourceDirectory+'/console/node_modules');await run(process.execPath,[root+'/console/node_modules/typescript/bin/tsc','--noEmit'],{cwd:source.sourceDirectory+'/console'});await run(process.execPath,[root+'/console/node_modules/vite/bin/vite.js','build'],{cwd:source.sourceDirectory+'/console'});await fs.cp(source.sourceDirectory+'/console/dist',publish+'/console-dist',{recursive:true});
-  const targets={'control-plane':'ControlPlane','console-host':'ConsoleHost',migrator:'Migrator','fixture-fault':'SsoFixtureHost'},script=['set -eu','export NUGET_PACKAGES=/build/.nuget','mkdir -p /build/.nuget; cp -a /nuget-seed/. /build/.nuget/'];for(const [target,name]of Object.entries(targets))script.push(`dotnet restore ${target==='fixture-fault'?'tests':'src'}/WebApi.${name}/WebApi.${name}.csproj ${target==='fixture-fault'?'':'--locked-mode'}`,`dotnet publish ${target==='fixture-fault'?'tests':'src'}/WebApi.${name}/WebApi.${name}.csproj -c Release --no-restore -o /build/publish/${target}`);
+  const targets={'control-plane':'ControlPlane','console-host':'ConsoleHost',migrator:'Migrator','fixture-fault':'SsoFixtureHost'},script=['set -eu','export NUGET_PACKAGES=/build/.nuget','mkdir -p /build/.nuget; cp -R /nuget-seed/. /build/.nuget/'];for(const [target,name]of Object.entries(targets))script.push(`dotnet restore ${target==='fixture-fault'?'tests':'src'}/WebApi.${name}/WebApi.${name}.csproj ${target==='fixture-fault'?'':'--locked-mode'}`,`dotnet publish ${target==='fixture-fault'?'tests':'src'}/WebApi.${name}/WebApi.${name}.csproj -c Release --no-restore -o /build/publish/${target}`);
   const cache=ssoBuildCache();
   await run('docker',['volume','inspect','--format','{{.Name}}',cache.seed]);
   dockerAttempted=true;

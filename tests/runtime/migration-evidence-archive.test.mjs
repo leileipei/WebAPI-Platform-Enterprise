@@ -13,15 +13,17 @@ async function fixture(t){
   else t.after(()=>fs.rm(parent,{recursive:true,force:true}));
   const dir=path.join(parent,'evidence');await fs.mkdir(dir,{mode:0o700});
   for(const name of ['.journal.lock','.journal.config','a'.repeat(32)+'.start.json']){
-    const file=path.join(dir,name);await fs.writeFile(file,name==='.journal.lock'?'':'{}',{mode:0o600});await fs.chown(file,10001,10001);
+    const file=path.join(dir,name);await fs.writeFile(file,name==='.journal.lock'?'':'{}',{mode:0o600});
   }
-  await fs.chown(dir,10001,10001);return {parent,dir,archive:path.join(parent,'evidence.tar')};
+  return {parent,dir,archive:path.join(parent,'evidence.tar')};
 }
 async function archive(f){
-  const result=spawnSync('tar',['--numeric-owner','-cf',f.archive,'-C',f.dir,'.'],{encoding:'utf8'});
+  const result=spawnSync('tar',['--format=ustar','--numeric-owner','--owner=10001','--group=10001','-cf',f.archive,'-C',f.dir,'.'],{
+    encoding:'utf8', env:{...process.env,COPYFILE_DISABLE:'1'}
+  });
   assert.equal(result.status,0,result.stderr);await fs.chmod(f.archive,0o600);
 }
-test('accepts a bounded regular-file GNU tar of an evidence directory',async t=>{
+test('accepts a bounded regular-file ustar of an evidence directory',async t=>{
   const f=await fixture(t);await archive(f);const result=await validateMigrationEvidenceArchive(f.archive);assert.equal(result.attemptStarts,1);assert.equal(result.files,3);
   assert.equal(await hashMigrationEvidenceArchive(f.archive),createHash('sha256').update(await fs.readFile(f.archive)).digest('hex'));
 });

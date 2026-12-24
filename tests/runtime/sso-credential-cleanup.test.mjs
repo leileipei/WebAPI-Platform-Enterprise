@@ -326,3 +326,15 @@ test('an old network without an independently verified attachment is preserved',
   assert.equal(failure.cleanup.networksRemaining,1);
   assert.equal(failure.cleanup.secretsRemaining,0);
 });
+
+test('bind-mounted SDK outputs belong to the Linux runner, including SSO build and test', async () => {
+  const {sdkWorkspaceArgs} = await import('../../scripts/acceptance-credentials.mjs');
+  const {ssoBuildCache} = await import('../../scripts/sso/fixture.mjs');
+  assert.deepEqual(sdkWorkspaceArgs('linux', 1001, 121),
+    ['--user', '1001:121', '-e', 'HOME=/tmp', '-e', 'DOTNET_CLI_HOME=/tmp']);
+  assert.deepEqual(sdkWorkspaceArgs('darwin', 501, 20), []);
+  assert.deepEqual(sdkWorkspaceArgs('linux', 0, 0), []);
+  const args = sdkWorkspaceArgs();
+  assert.deepEqual(ssoBuildCache().options.slice(0, args.length), args);
+  assert.equal(ssoBuildCache().mount.endsWith(':/nuget-seed:ro'), true);
+});
