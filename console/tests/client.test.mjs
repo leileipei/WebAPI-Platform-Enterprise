@@ -26,3 +26,20 @@ test('structured contract failures preserve affected pointers for a reviewable r
  const issues=[{code:'schema_reference_impact',pointer:'/components/schemas/Old',message:'请显式处理引用。',line:2,column:3}];globalThis.fetch=async()=>new Response(JSON.stringify({title:'引用受影响',code:'schema_reference_impact',traceId:'t',issues}),{status:422});
  await assert.rejects(apiRequest('/versions/v/schemas'),error=>{assert.ok(error instanceof ApiError);assert.deepEqual(error.issues,issues);assert.equal(error.code,'schema_reference_impact');return true;});
 });
+
+test('a superseded write is rejected after CSRF and before sending the command',async t=>{
+ const {apiRequest,clearCsrfToken}=await import('../src/api/transport.mjs');
+ clearCsrfToken();
+ t.after(clearCsrfToken);
+ let current=true;
+ const sent=[];
+ t.mock.method(globalThis,'fetch',async path=>{
+  sent.push(path);
+  current=false;
+  return Response.json({token:'token'});
+ });
+ const submit=()=>apiRequest('/gateway-nodes/node/traffic-isolation',{method:'PUT',canSend:()=>current});
+ await assert.rejects(submit(),{name:'AbortError'});
+ await assert.rejects(submit(),{name:'AbortError'});
+ assert.deepEqual(sent,['/api/v1/auth/csrf']);
+});
