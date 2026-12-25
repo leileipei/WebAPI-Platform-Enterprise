@@ -92,3 +92,34 @@ test('ranking page is a bounded decimal integer',()=>{
   assert.equal(parseObservationSearch('?page='+bad).page,1,bad);
  for(const valid of [1,2,1000000])assert.equal(parseObservationSearch('?page='+valid).page,valid);
 });
+
+test('observation cutoffs reject invalid calendar dates, ambiguous time zones and numeric shortcuts', async () => {
+ const {readObservationLink}=await import('../src/observability/query-state.mjs');
+ for(const end of ['2026-02-30T12:00:00Z','0','2025-02-29T12:00:00Z','2100-02-29T00:00:00Z',
+   '2026-04-31T00:00:00Z','2026-12-31T24:00:00Z','2026-01-01T00:00:00+14:01',
+   '2026-01-01T00:00:00+01:60','2026-01-01T12:00:00','2026-01-01','',
+   '0000-01-01T00:00:00Z','9999-12-31T23:59:59-01:00']){
+   for(const page of ['metrics','logs','traces']){
+     const link=readObservationLink(new URLSearchParams({end}),page);
+     assert.ok(link.invalid&&link.resetRequired,page+' end='+end);
+     assert.equal(link.query.end,undefined);
+   }
+ }
+});
+
+test('valid leap days and explicit offsets preserve the UTC instant on every observation page', async () => {
+ const {readObservationLink}=await import('../src/observability/query-state.mjs');
+ for(const [end,utc] of [
+   ['2000-02-29T00:30:00+08:00','2000-02-28T16:30:00.000Z'],
+   ['2024-02-29T23:59:59.1234567-01:30','2024-03-01T01:29:59.123Z'],
+   ['2026-02-28T12:00:00.5Z','2026-02-28T12:00:00.500Z'],
+   ['2026-01-01T01:00:00+14:00','2025-12-31T11:00:00.000Z']
+ ]){
+   for(const page of ['metrics','logs','traces']){
+     const link=readObservationLink(new URLSearchParams({end}),page);
+     assert.equal(link.invalid,false);
+     assert.equal(link.query.end,utc);
+     assert.equal(parseObservationSearch(serializeObservationSearch(link.query)).end,utc);
+   }
+ }
+});

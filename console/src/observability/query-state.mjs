@@ -53,7 +53,7 @@ export function readObservationLink(search,kind){
      resetRequired=true;
      if(key==='all')delete query.all;
    }
-   if(value===undefined||(value===''&&!idFields.includes(key)))continue;
+   if(value===undefined||(value===''&&key!=='end'&&!idFields.includes(key)))continue;
    if(key in textFilters)query[key]=value; // keep malformed text editable
    else if(key==='all'){
      if(value!=='true'&&value!=='false')resetRequired=true;
@@ -61,13 +61,24 @@ export function readObservationLink(search,kind){
  }
  return {query,resetRequired,invalid:resetRequired||hasInvalidObservationFilter(query)};
 }
+// Require an explicit offset and check the local calendar date before UTC conversion.
+// Date.parse alone accepts numeric shortcuts and rolls invalid days into the next month.
+function parseCutoff(value){
+ if(!value)return;
+ const parts=/^([0-9]{4}-[0-9]{2}-[0-9]{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/.exec(value);
+ if(!parts||value.startsWith('0000-'))return;
+ const day=new Date(parts[1]+'T00:00:00Z');
+ if(!Number.isFinite(day.getTime())||day.toISOString().slice(0,10)!==parts[1])return;
+ const instant=new Date(value);
+ if(instant.getUTCFullYear()>=1&&instant.getUTCFullYear()<=9999)return instant.toISOString();
+}
 export function parseObservationSearch(search){
  const p=new URLSearchParams(search);const state={range:ranges.includes(p.get('range'))?p.get('range'):'1h',group:groups.includes(p.get('group'))?p.get('group'):'Api',page:rankingPage(p)};
  if(p.has('sort'))state.sort=rankingMetrics(state.group).includes(p.get('sort'))?p.get('sort'):'request_count';if(p.has('trend'))state.trend=trendMetrics.includes(p.get('trend'))?p.get('trend'):'latency_p95_ms';
  for(const [key,valid] of Object.entries(textFilters))if(p.get(key)&&valid(p.get(key)))state[key]=p.get(key);
  for(const key of ['duration','maxDuration'])if(validDuration(p.get(key)))state[key]=Number(p.get(key));
  if((p.get('cursor')||'').length<=4096&&p.get('cursor'))state.cursor=p.get('cursor');
- if(p.get('end')&&Number.isFinite(Date.parse(p.get('end'))))state.end=new Date(p.get('end')).toISOString();
+ const end=parseCutoff(p.get('end'));if(end)state.end=end;
  if(p.get('all')==='true')state.all=true;return state;
 }
 export function serializeObservationSearch(state){
