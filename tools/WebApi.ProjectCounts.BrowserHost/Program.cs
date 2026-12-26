@@ -19,8 +19,13 @@ if (File.Exists(Path.Combine(directory, "context.json"))) throw new InvalidOpera
 var revision = Environment.GetEnvironmentVariable("WEBAPI_PRODUCT_REVISION") ?? throw new InvalidOperationException("Fixed product revision required.");
 if (revision.Length != 40 || revision.Any(c => !Uri.IsHexDigit(c))) throw new InvalidOperationException("Full product SHA required.");
 var scenario = Environment.GetEnvironmentVariable("WEBAPI_PRODUCT_ACCEPTANCE_SCENARIO") ?? "project-counts";
-if (scenario is not ("project-counts" or "permission-matrix")) throw new InvalidOperationException("Invalid acceptance scenario.");
+if (scenario is not ("project-counts" or "permission-matrix" or "snapshot-management")) throw new InvalidOperationException("Invalid acceptance scenario.");
 var json = new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true };
+if (scenario == "snapshot-management")
+{
+    await SnapshotManagementFixture.RunAsync(directory, owner, revision, Write);
+    return;
+}
 await using var api = new ApiFixture();
 await api.InitializeAsync();
 if (scenario == "permission-matrix")
