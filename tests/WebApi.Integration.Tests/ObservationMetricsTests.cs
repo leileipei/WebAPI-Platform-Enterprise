@@ -446,6 +446,65 @@ public sealed class ObservationMetricsTests
         using var filtered=await f.Client.GetAsync(Url(f,source,suffix:kind=="api"?$"&apiId={f.Api.Id}":$"&applicationId={f.Application.Id}"));filtered.EnsureSuccessStatusCode();var body=(await filtered.Content.ReadFromJsonAsync<ObservationEnvelope<MetricsDto>>())!;
         Assert.Null(Value(body,"unhealthy_destinations").Value);Assert.Equal(SourceState.NotApplicable,Value(body,"unhealthy_destinations").State);Assert.All(body.Data!.NodeHealth,n=>Assert.Empty(n.Destinations));
     }
+    [Theory]
+    [InlineData("infinity-only")]
+    [InlineData("late-decrease")]
+    [InlineData("missing-infinity")]
+    [InlineData("invalid-bound")]
+    [InlineData("negative-bound")]
+    [InlineData("missing-bound")]
+    public async Task InvalidHistogramCannotSupplyLatencyOrResolveAlerts(string shape)
+    {
+        var source = new MetricProtocolHandler
+        {
+            Histogram = shape switch
+            {
+                "infinity-only" => [("+Inf", 10)],
+                "late-decrease" => [("0.1", 10), ("1", 1), ("+Inf", 10)],
+                "missing-infinity" => [("0.1", 10)],
+                "invalid-bound" => [("bad", 1), ("0.1", 10), ("+Inf", 10)],
+                "negative-bound" => [("-1", 10), ("+Inf", 10)],
+                "missing-bound" => [(null, 1), ("0.1", 10), ("+Inf", 10)],
+                _ => throw new ArgumentException(nameof(shape))
+            }
+        };
+        await using var fixture = await FixtureAsync(source);
+        var body = (await fixture.Client.GetFromJsonAsync<ObservationEnvelope<MetricsDto>>(
+            Url(fixture, source, suffix: "&groupBy=Api&sortBy=latency_p95_ms")))!;
+        Assert.Equal(200, Value(body, "request_count").Value);
+        Assert.True(body.Coverage.Complete);
+        foreach (var metric in new[] { "latency_p50_ms", "latency_p95_ms", "latency_p99_ms" })
+        {
+            var latency = Value(body, metric);
+            Assert.Null(latency.Value);
+            Assert.Equal(SourceState.NoData, latency.State);
+            Assert.False(WebApi.Infrastructure.Alerts.AlertEvaluationService.IsKnown(body, latency, metric));
+            Assert.NotEmpty(body.Data!.Trends[metric]);
+            Assert.All(body.Data.Trends[metric], point => Assert.Null(point.Value));
+        }
+        Assert.Equal(0, body.Data!.TotalGroups);
+        Assert.Empty(body.Data.Groups);
+    }
+
+    [Theory]
+    [InlineData("0", 0)]
+    [InlineData("0.1", 550)]
+    public async Task ValidHistogramRetainsMeasuredLatency(string lower, double expected)
+    {
+        var source = new MetricProtocolHandler
+        {
+            Histogram = [("+Inf", 10), ("1", 10), (lower, lower == "0" ? 10 : 9)]
+        };
+        await using var fixture = await FixtureAsync(source);
+        var body = (await fixture.Client.GetFromJsonAsync<ObservationEnvelope<MetricsDto>>(
+            Url(fixture, source, suffix: "&groupBy=Api&sortBy=latency_p95_ms")))!;
+        var latency = Value(body, "latency_p95_ms");
+        Assert.Equal(expected, latency.Value!.Value, 6);
+        Assert.True(WebApi.Infrastructure.Alerts.AlertEvaluationService.IsKnown(body, latency, latency.Metric));
+        Assert.Single(body.Data!.Groups);
+        Assert.Equal(expected, Assert.Single(body.Data.Trends[latency.Metric]).Value!.Value, 6);
+    }
+
     [Fact] public async Task HistogramBucketsMergeBeforeQuantile()
     {
         var source=new MetricProtocolHandler();await using var s=await FixtureAsync(source,2);using var response=await s.Client.GetAsync(Url(s,source));response.EnsureSuccessStatusCode();
@@ -783,6 +842,26 @@ public sealed class ObservationMetricsTests
         using var response=await s.Client.GetAsync(Url(s,source,suffix:$"&apiId={Guid.NewGuid()}").Replace("/metrics?",$"/apis/{s.Api.Id}/metrics?"));
         Assert.Equal(HttpStatusCode.UnprocessableEntity,response.StatusCode);Assert.Empty(source.Requests);
     }
+    [Theory]
+    [InlineData("Api")]
+    [InlineData("Application")]
+    [InlineData("Destination")]
+    [InlineData("Status")]
+    public async Task GroupedSortRequiresAMetricWithGroupValues(string grouping)
+    {
+        var source = new MetricProtocolHandler();
+        await using var fixture = await FixtureAsync(source);
+        foreach (var sort in new[] { "unhealthy_destinations", "circuit_rejected_count", "rate_limit_store_unavailable_count" })
+        {
+            using var response = await fixture.Client.GetAsync(Url(fixture, source, suffix: $"&groupBy={grouping}&sortBy={sort}"));
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        }
+        Assert.Empty(source.Requests);
+        var body = (await fixture.Client.GetFromJsonAsync<ObservationEnvelope<MetricsDto>>(
+            Url(fixture, source, suffix: $"&groupBy={grouping}&sortBy=request_count")))!;
+        Assert.Equal(200, Assert.Single(Assert.Single(body.Data!.Groups).Values, v => v.Metric == "request_count").Value);
+    }
+
     [Fact]
     public async Task StatusGroupingRejectsUnsupportedLatencySortBeforeCallingPrometheus()
     {
@@ -831,6 +910,7 @@ public sealed record RangeTrafficSample(Guid Environment, string Api, string App
 
 public sealed class MetricProtocolHandler : HttpMessageHandler
 {
+    public (string? Bound, double Count)[]? Histogram { get; init; }
     public (Guid ApiId, int Requests, int? HistogramSamples)[] ExtraApiTraffic = [];
     public (string Code, string Outcome, int Requests)[] ExtraStatusTraffic = [];
     public (string? RateLimited, int Requests)[] RateLimitTraffic { get; set; } = [];
@@ -931,6 +1011,18 @@ public sealed class MetricProtocolHandler : HttpMessageHandler
             if (histogram || query.Contains("webapi_gateway_requests_total", StringComparison.Ordinal))
             {
                 if (BeforeTrafficRange is not null) await BeforeTrafficRange(ct);
+                if (histogram && Histogram is { } trendBuckets)
+                {
+                    var samples = trendBuckets.Select(bucket => new
+                    {
+                        metric = new { le = bucket.Bound },
+                        values = new[] { new object[] { Start.AddSeconds(30).ToUnixTimeSeconds(), bucket.Count.ToString(CultureInfo.InvariantCulture) } }
+                    });
+                    return new(HttpStatusCode.OK) { Content = JsonContent.Create(new
+                    {
+                        status = "success", data = new { resultType = "matrix", result = samples }
+                    }) };
+                }
                 if (histogram && LatencyRangeContent is not null) return new(HttpStatusCode.OK) { Content = LatencyRangeContent() };
                 if (RangeTraffic.Length != 0) return ScopedTraffic(query, histogram);
             }
@@ -953,6 +1045,15 @@ public sealed class MetricProtocolHandler : HttpMessageHandler
         }
         else if(query.Contains("webapi_gateway_policy_decisions_total",StringComparison.Ordinal))
         {if(PolicyId is Guid policy){Add(new(){["webapi_environment_id"]=EnvironmentId.ToString(),["webapi_policy_id"]=policy.ToString(),["webapi_policy_type"]="rate_limit",["webapi_policy_decision"]="Bypass"},7);Add(new(){["webapi_environment_id"]=EnvironmentId.ToString(),["webapi_policy_id"]=policy.ToString(),["webapi_policy_type"]="circuit_breaker",["webapi_policy_decision"]="OpenRejected"},3);}}
+        else if (query.Contains("_bucket", StringComparison.Ordinal) && Histogram is { } buckets)
+        {
+            foreach (var (bound, count) in buckets)
+            {
+                var labels = Labels();
+                if (bound is not null) labels["le"] = bound;
+                Add(labels, count);
+            }
+        }
         else if(query.Contains("_bucket",StringComparison.Ordinal))
         {foreach(var node in new[]{"node-0","node-1"})foreach(var le in new[]{"0.1","1","10","+Inf"}){var labels=Labels(node);labels["le"]=le;Add(labels,SecondApiId is null?node=="node-0"||le is "10" or "+Inf"?100:0:le is "10" or "+Inf"?100:0);if(SecondApiId is Guid second){var fast=Labels(node);fast["webapi_api_id"]=second.ToString();fast["le"]=le;Add(fast,100);}}}
         else if(query.Contains("webapi_destination_health",StringComparison.Ordinal))

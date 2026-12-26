@@ -35,7 +35,15 @@ public sealed class PolicyObservationTests
         var url=$"/api/v1/observability/metrics?organizationId={api.Organization.Id}&projectId={api.Project.Id}&environmentId={api.Environment.Id}&start={Uri.EscapeDataString(source.Start.ToString("O"))}&end={Uri.EscapeDataString(source.End.ToString("O"))}";
         async Task<ObservationEnvelope<MetricsDto>> Query(string suffix="")=>(await api.Client.GetFromJsonAsync<ObservationEnvelope<MetricsDto>>(url+suffix))!;
         var all=await Query();Assert.Equal(7,Assert.Single(all.Data!.Kpis,x=>x.Metric=="rate_limit_store_unavailable_count").Value);Assert.Equal(3,Assert.Single(all.Data.Kpis,x=>x.Metric=="circuit_rejected_count").Value);Assert.NotEmpty(all.Data.Trends["circuit_rejected_count"]);
-        var apiOnly=await Query($"&apiId={api.Api.Id}&groupBy=Api&sortBy=circuit_rejected_count");Assert.Equal(SourceState.NotApplicable,Assert.Single(apiOnly.Data!.Kpis,x=>x.Metric=="circuit_rejected_count").State);Assert.Null(Assert.Single(apiOnly.Data.Kpis,x=>x.Metric=="circuit_rejected_count").Value);Assert.All(apiOnly.Data.Trends["circuit_rejected_count"],x=>Assert.Null(x.Value));
+        var apiScope = $"&apiId={api.Api.Id}&groupBy=Api";
+        using var unsupported = await api.Client.GetAsync(url + apiScope + "&sortBy=circuit_rejected_count");
+        Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, unsupported.StatusCode);
+
+        var apiOnly = await Query(apiScope + "&sortBy=request_count");
+        var circuit = Assert.Single(apiOnly.Data!.Kpis, x => x.Metric == "circuit_rejected_count");
+        Assert.Equal(SourceState.NotApplicable, circuit.State);
+        Assert.Null(circuit.Value);
+        Assert.All(apiOnly.Data.Trends["circuit_rejected_count"], x => Assert.Null(x.Value));
         source.PolicyId=Guid.NewGuid();var foreign=await Query();Assert.Equal(SourceState.NoData,Assert.Single(foreign.Data!.Kpis,x=>x.Metric=="circuit_rejected_count").State);Assert.Null(Assert.Single(foreign.Data.Kpis,x=>x.Metric=="circuit_rejected_count").Value);source.PolicyId=null;var empty=await Query();Assert.Null(Assert.Single(empty.Data!.Kpis,x=>x.Metric=="rate_limit_store_unavailable_count").Value);
     }
 

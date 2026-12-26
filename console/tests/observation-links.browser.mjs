@@ -146,6 +146,7 @@ test('reset is required before querying with an unknown decision', async t => {
 });
 
 for (const [path, search] of [
+  ...['metrics','logs','traces'].flatMap(path => [[path,'end=2026-02-30T12:00:00Z'],[path,'end=0']]),
   ['logs','trace=' + '0'.repeat(32)], ['logs','duration=200&maxDuration=100'],
   ['traces','outcome=Failed'], ['logs','duration=oops'], ['metrics','end=invalid'],
   ['logs','status=200&status=50x'], ['logs','keyword=' + 'x'.repeat(257)]

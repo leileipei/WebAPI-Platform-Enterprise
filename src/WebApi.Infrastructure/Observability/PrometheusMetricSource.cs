@@ -87,6 +87,9 @@ public sealed class PrometheusMetricSource(ObservationSourceClient client,Observ
         return new(state,range,observed.ObservedAt,observed.Coverage,new(settings.TraceSampleRatio,"ParentBasedTraceIdRatioBased"),new(values,trends,ordered.Skip((filter.Page-1)*filter.PageSize).Take(filter.PageSize).ToArray(),ordered.Length,filter.Page,filter.PageSize,nodes));
     }
     private static readonly string[] PolicyKpiKeys=["circuit_rejected_count","rate_limit_store_unavailable_count"];
+    // Health and policy totals have no per-group values.
+    internal static bool SupportsGroupRanking(string metric) =>
+        metric != "unhealthy_destinations" && !PolicyKpiKeys.Contains(metric);
     private static bool PolicySeriesValid(IReadOnlyDictionary<string,string> labels,TrustedObservationScope scope)
     {
         if(!Guid.TryParse(labels.GetValueOrDefault("webapi_environment_id"),out var env)||!Guid.TryParse(labels.GetValueOrDefault("webapi_policy_id"),out var id)||!PolicyObservationProjection.Visible(scope,env,id))return false;
@@ -115,20 +118,44 @@ public sealed class PrometheusMetricSource(ObservationSourceClient client,Observ
             Value("error_4xx_count",four,"requests"),Value("error_4xx_ratio",count>0?four/count:null,"ratio"),Value("error_5xx_count",five,"requests"),Value("error_5xx_ratio",count>0?five/count:null,"ratio"),
             Value("latency_p50_ms",Quantile(histogram,0.5),"ms"),Value("latency_p95_ms",Quantile(histogram,0.95),"ms"),Value("latency_p99_ms",Quantile(histogram,0.99),"ms"),Value("unhealthy_destinations",unhealthy,"destinations"),Value("cancelled_count",cancelled,"requests")];
     }
-    private static double? Quantile(IEnumerable<PrometheusSeries> rows,double quantile)
+    private static double? Quantile(IEnumerable<PrometheusSeries> rows, double quantile)
     {
-        var buckets=new SortedDictionary<double,double>();foreach(var row in rows)
+        var buckets = new SortedDictionary<double, double>();
+        foreach (var row in rows)
         {
-            if(!row.Labels.TryGetValue("le",out var text))continue;var bound=text=="+Inf"?double.PositiveInfinity:double.Parse(text,CultureInfo.InvariantCulture);
-            buckets[bound]=buckets.GetValueOrDefault(bound)+row.Value;
+            if (!row.Labels.TryGetValue("le", out var text) || row.Value < 0) return null;
+            double bound;
+            if (text == "+Inf") bound = double.PositiveInfinity;
+            else if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out bound)
+                || !double.IsFinite(bound) || bound < 0) return null;
+            var count = buckets.GetValueOrDefault(bound) + row.Value;
+            if (!double.IsFinite(count)) return null;
+            buckets[bound] = count;
         }
-        if(!buckets.TryGetValue(double.PositiveInfinity,out var total)||total<=0)return null;
-        var rank=quantile*total;double lower=0,previous=0;
-        foreach(var (upper,count) in buckets)
+
+        // Check the entire cumulative distribution, including buckets beyond the requested rank.
+        if (buckets.Count < 2 || !buckets.TryGetValue(double.PositiveInfinity, out var total) || total <= 0)
+            return null;
+        double previous = 0;
+        foreach (var count in buckets.Values)
         {
-            if(count<previous)return null;
-            if(rank<=count)return double.IsPositiveInfinity(upper)?lower*1000:(lower+(upper-lower)*(rank-previous)/(count-previous))*1000;
-            lower=upper;previous=count;
+            if (count < previous) return null;
+            previous = count;
+        }
+
+        double rank = quantile * total, lower = 0;
+        previous = 0;
+        foreach (var (upper, count) in buckets)
+        {
+            if (rank <= count && count > previous)
+            {
+                var seconds = double.IsPositiveInfinity(upper) ? lower
+                    : lower + (upper - lower) * ((rank - previous) / (count - previous));
+                var milliseconds = seconds * 1000;
+                return double.IsFinite(milliseconds) ? milliseconds : null;
+            }
+            lower = upper;
+            previous = count;
         }
         return null;
     }
