@@ -31,19 +31,34 @@ export function MetricsOverview({apiId,search}:{apiId?:string;search:string}){
  const authority=JSON.stringify([session.user?.id,session.user?.permissions,session.user?.scopes,session.error]);const identity=JSON.stringify([scope,query,invalid,apiId,authority]);
  const[result,setResult]=useState<{identity:string;data?:ObservationEnvelope<MetricsDto>;error:string;errorStatus?:number;loading:boolean}>({identity:'',error:'',loading:false}),[tick,setTick]=useState(0);
  const path=apiId?`/observability/apis/${apiId}`:'/observability/metrics';
+ function replaceSearch(next:ObservationSearch){
+  window.history.replaceState(window.history.state,'',path+serializeObservationSearch(next));
+  window.dispatchEvent(new Event('app-route'));
+ }
  function update(patch:Partial<ObservationSearch>){navigate(path+serializeObservationSearch({...query,...patch,end:patch.end??query.end??new Date().toISOString(),cursor:undefined,page:patch.page??1}));}
  useEffect(()=>{
   if(invalid)return;
   const params=new URLSearchParams(search);
   const needsCorrection=(['sort','page'] as const).some(key=>params.has(key)&&
    (params.getAll(key).length!==1||params.get(key)!==String(query[key])));
-  if(!query.end||needsCorrection)navigate(path+serializeObservationSearch({...query,end:query.end??new Date().toISOString()}),true);
+  if(!query.end||needsCorrection)replaceSearch({...query,end:query.end??new Date().toISOString()});
  },[search,path,invalid]);
  useEffect(()=>{const timer=setInterval(()=>setTick(t=>t+1),30_000);return()=>clearInterval(timer);},[]);
  useEffect(()=>{
   const request=gate.current.begin(JSON.stringify([scope,authority]),query.cursor);setResult({identity,error:'',loading:!!allowed&&!invalid&&!!query.end});
   if(!allowed||invalid||!query.end)return()=>request.controller.abort();
-  const range=observationRange(query);void loadMetrics(scope,range,{apiId:selectedApi,applicationId:query.app,destinationId:query.destination,groupBy:query.group,sortBy:query.sort,page:query.page,pageSize:50},request.signal).then(data=>{if(gate.current.isCurrent(request))setResult({identity,data,error:'',loading:false});}).catch(e=>{if(gate.current.isCurrent(request))setResult({identity,error:e instanceof ApiError&&[401,403,404].includes(e.status)?'数据范围或权限已失效，指标已清除。':(e as Error).message,errorStatus:e instanceof ApiError?e.status:undefined,loading:false});});
+  const range=observationRange(query);void loadMetrics(scope,range,{apiId:selectedApi,applicationId:query.app,destinationId:query.destination,groupBy:query.group,sortBy:query.sort,page:query.page,pageSize:50},request.signal).then(data=>{
+   if(!gate.current.isCurrent(request))return;
+   const ranking=data.data;
+   if(ranking&&Number.isSafeInteger(ranking.totalGroups)&&ranking.totalGroups>=0&&Number.isSafeInteger(ranking.pageSize)&&ranking.pageSize>0){
+    const last=Math.max(1,Math.ceil(ranking.totalGroups/ranking.pageSize));
+    if((query.page??1)>last){
+     replaceSearch({...query,page:last});
+     return;
+    }
+   }
+   setResult({identity,data,error:'',loading:false});
+  }).catch(e=>{if(gate.current.isCurrent(request))setResult({identity,error:e instanceof ApiError&&[401,403,404].includes(e.status)?'数据范围或权限已失效，指标已清除。':(e as Error).message,errorStatus:e instanceof ApiError?e.status:undefined,loading:false});});
   return()=>request.controller.abort();
  },[identity,tick,allowed]);
  if(invalid)return <>
