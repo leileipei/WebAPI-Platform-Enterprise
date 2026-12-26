@@ -78,17 +78,50 @@ public sealed class WitnessLabContinuityTests
     [Fact]
     public async Task FreshInstanceCanAppearAfterOneObserverInterval()
     {
-        var challenge = IssuanceChallenge();
-        var start = TimeProvider.System.GetTimestamp();
+        var clock = new PreviewClock();
         var reads = 0;
-        var result = await IngressConvergence.WaitForRegistrationAsync(challenge, () =>
+        var pending = IngressConvergence.WaitForRegistrationAsync(IssuanceChallenge(), () =>
         {
             reads++;
-            return TimeProvider.System.GetElapsedTime(start) < TimeSpan.FromMilliseconds(1250) ? null : "observed";
-        }, CancellationToken.None);
+            return clock.Elapsed < TimeSpan.FromMilliseconds(1250) ? null : "observed";
+        }, CancellationToken.None, clock);
 
-        Assert.Equal("observed", result);
-        Assert.InRange(reads, 2, 20);
+        Assert.Equal(1, reads);
+        Assert.False(pending.IsCompleted);
+        // Resume the pending poll after one observer interval, regardless of host scheduling.
+        clock.Advance(TimeSpan.FromMilliseconds(1250));
+        Assert.Equal("observed", await pending.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(2, reads);
+    }
+
+    [Theory]
+    [InlineData(1999, "observed")]
+    [InlineData(2000, null)]
+    public async Task RegistrationMustStillBeInBudgetWhenTheReadReturns(int milliseconds, string? expected)
+    {
+        var clock = new PreviewClock();
+        var result = await IngressConvergence.WaitForRegistrationAsync(IssuanceChallenge(), () =>
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(milliseconds));
+            return "observed";
+        }, CancellationToken.None, clock);
+
+        Assert.Equal(expected, result);
+    }
+
+    [Fact]
+    public async Task CallerCancellationStopsAPendingRegistrationPoll()
+    {
+        var clock = new PreviewClock();
+        using var caller = new CancellationTokenSource();
+        var reads = 0;
+        var pending = IngressConvergence.WaitForRegistrationAsync<string>(IssuanceChallenge(),
+            () => { reads++; return null; }, caller.Token, clock);
+
+        Assert.False(pending.IsCompleted);
+        caller.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(1, reads);
     }
 
     [Fact]
@@ -127,10 +160,13 @@ public sealed class WitnessLabContinuityTests
     [Fact]
     public async Task OnlyExplicitNonReadinessIsRetried()
     {
+        var clock = new PreviewClock();
         var calls = 0;
-        var result = await IngressConvergence.WaitAsync(_ =>
-            Task.FromResult(++calls == 1 ? null : "current"), CancellationToken.None);
-        Assert.Equal("current", result);
+        var pending = IngressConvergence.WaitAsync(_ =>
+            Task.FromResult(++calls == 1 ? null : "current"), CancellationToken.None, clock: clock);
+        Assert.Equal(1, calls);
+        clock.Advance(TimeSpan.FromMilliseconds(150));
+        Assert.Equal("current", await pending.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal(2, calls);
         await Assert.ThrowsAsync<InvalidDataException>(() =>
             IngressConvergence.WaitAsync<string>(_ =>
@@ -153,16 +189,51 @@ public sealed class WitnessLabContinuityTests
     [Fact]
     public async Task TimeoutCannotReturnLateSuccessAndCallerCancellationPropagates()
     {
-        var result = await IngressConvergence.WaitAsync<string>(async ct =>
+        var clock = new PreviewClock();
+        var pending = IngressConvergence.WaitAsync<string>(async ct =>
         {
             try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
             catch (OperationCanceledException) { return "late"; }
             return null;
-        }, CancellationToken.None, TimeSpan.FromMilliseconds(50));
-        Assert.Null(result);
+        }, CancellationToken.None, TimeSpan.FromMilliseconds(50), clock);
+        Assert.False(pending.IsCompleted);
+        clock.Advance(TimeSpan.FromMilliseconds(50));
+        Assert.Null(await pending.WaitAsync(TimeSpan.FromSeconds(10)));
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             IngressConvergence.WaitAsync<string>(_ => throw new InvalidOperationException(), cancelled.Token));
+    }
+
+    // Only one-shot timers are needed for Task.Delay and cancellation deadlines.
+    private sealed class PreviewClock : TimeProvider
+    {
+        private readonly List<Alarm> alarms = [];
+        public TimeSpan Elapsed { get; private set; }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Assert.Equal(Timeout.InfiniteTimeSpan, period);
+            var alarm = new Alarm(Elapsed + dueTime, () => callback(state));
+            alarms.Add(alarm);
+            return alarm;
+        }
+
+        public void Advance(TimeSpan duration)
+        {
+            Elapsed += duration;
+            foreach (var alarm in alarms.ToArray())
+                if (alarm.Due <= Elapsed) alarm.Fire();
+        }
+
+        private sealed class Alarm(TimeSpan due, Action fire) : ITimer
+        {
+            private Action? callback = fire;
+            public TimeSpan Due => due;
+            public void Fire() => Interlocked.Exchange(ref callback, null)?.Invoke();
+            public void Dispose() => Interlocked.Exchange(ref callback, null);
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+            public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+        }
     }
 }
