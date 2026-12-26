@@ -5,7 +5,7 @@ import {Feedback,Table,useRemote} from '../ui';
 import {observationQuery,type MetricsDto,type ObservationEnvelope} from '../api/observability';
 import {metricDisplay,observationRange,serializeObservationSearch} from '../observability/query-state.mjs';
 import {sourceNames} from '../observability/SourceNotice';
-import {TrendChart} from '../observability/TrendChart';
+import {TrendChart,trendSampleCount} from '../observability/TrendChart';
 
 type Releases={apiId:string;environmentId:string;releases:{id:string;releaseNo:string;status:string;createdAt:string}[]|null};
 export function ApiBusinessTab({tab,apiId}:{tab:'monitor'|'callers'|'releases';apiId:string}){
@@ -27,7 +27,7 @@ export function ApiBusinessTab({tab,apiId}:{tab:'monitor'|'callers'|'releases';a
  return <section aria-label={tab==='monitor'?'API 监控':'API 调用方'}><div className="filter-bar"><h3>{tab==='monitor'?'运行监控':'调用应用'} · 近 24 小时</h3><button className="btn" onClick={()=>{setPage(1);setEnd(Date.now());}}>刷新</button>
   {tab==='monitor'&&<Link to={'/observability/apis/'+apiId+serializeObservationSearch(monitorQuery)}>打开完整监控</Link>}</div><Feedback {...metrics}/>
   {result&&<p>{sourceNames[result.sourceState]} · {new Date(result.range.end).toLocaleString()}</p>}
-  {data&&tab==='monitor'&&<><dl className="release-entry-grid">{[['request_count','请求数'],['error_5xx_count','5xx 请求'],['latency_p95_ms','P95 延迟']].map(([metric,label])=><div key={metric}><dt>{label}</dt><dd>{kpi(metric)?metricDisplay(kpi(metric)!):'—'}</dd></div>)}</dl>{data.trends?.request_rps&&<TrendChart points={data.trends.request_rps} unit="rps" label="请求速率"/>}</>}
+  {data&&tab==='monitor'&&<><dl className="release-entry-grid">{[['request_count','请求数'],['error_5xx_count','5xx 请求'],['latency_p95_ms','P95 延迟']].map(([metric,label])=><div key={metric}><dt>{label}</dt><dd>{kpi(metric)?metricDisplay(kpi(metric)!):'—'}</dd></div>)}</dl>{data.trends?.request_rps&&<TrendChart points={data.trends.request_rps} unit="rps" label="请求速率" sampleCount={trendSampleCount(kpi('request_rps'))}/>}</>}
   {data&&tab==='callers'&&<><Table rows={(data.groups??[]).map(group=>({id:group.key,name:group.name||group.key,count:group.values.find(v=>v.metric==='request_count')?.value??'—'}))} columns={[["name","调用应用"],["count","请求数"]]}/>{data.totalGroups>50&&<div className="filter-bar"><button disabled={page===1} onClick={()=>setPage(p=>p-1)}>上一页</button><span>{page} / {Math.ceil(data.totalGroups/50)}</span><button disabled={page*50>=data.totalGroups} onClick={()=>setPage(p=>p+1)}>下一页</button></div>}</>}
  </section>;
 }
