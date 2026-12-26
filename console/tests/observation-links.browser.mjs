@@ -15,7 +15,7 @@ let browser;
 before(async () => { browser = await chromium.launch({executablePath:process.env.WEBAPI_CHROMIUM_EXECUTABLE}); });
 after(async () => { await browser?.close(); });
 
-async function fixture(t,{cursors,log,event,metricsStatus=200,metricsRead=true,historical=false}={}) {
+async function fixture(t,{cursors,log,event,metricsStatus=200,metricsRead=true,historical=false,ranking}={}) {
   const page = await browser.newPage();
   const requests = [], errors = [];
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
@@ -49,7 +49,7 @@ async function fixture(t,{cursors,log,event,metricsStatus=200,metricsRead=true,h
       const data = path === 'logs' ? {items:[log], nextCursor:null, truncated:false} : log;
       return reply({data, range, observedAt:end, coverage:{complete:true, missingNodes:[]}, sourceState:'Available'});
     }
-    const data = path.endsWith('metrics') ? {kpis:[], trends:{}, groups:[], totalGroups:0, page:1, pageSize:50, nodeHealth:[], destinationHistoricalOnly:historical && q.has('destinationId')}
+    const data = path.endsWith('metrics') ? {kpis:[], trends:{}, groups:[], totalGroups:0, page:1, pageSize:50, nodeHealth:[], destinationHistoricalOnly:historical && q.has('destinationId'), ...ranking?.(q)}
       : {items:[], nextCursor:cursors ? cursors.get(body?.filter?.cursor??q.get('cursor')) ?? null : q.has('cursor') ? null : 'next', truncated:false};
     return reply({data, range, observedAt:range.end, coverage:{complete:true, missingNodes:[], truncated:false}, sourceState:'Available', sampling:null});
   });
@@ -562,4 +562,47 @@ test('ranking fractional page gets replaced before requesting metrics', async t=
   const result=await expectRequest('metrics',()=>page.goto(origin+'metrics?page=1.5&end='+end));
   assert.equal(result.get('page'),'1');
   assert.equal(params(page).get('page'),'1');
+});
+
+for(const [path,total,requested,last] of [
+  ['metrics',51,999999,2],['apis/'+api,0,8,1],['metrics',100,2,2]
+])test('ranking page respects returned group count on '+path+' total '+total,async t=>{
+  const {page,requests}=await fixture(t,{ranking:q=>{
+    const page=Number(q.get('page'));
+    return {page,totalGroups:total,groups:total&&page===last?[{key:'200',name:'HTTP 200',values:[{metric:'request_count',value:17}]}]:[]};
+  }});
+  const query=new URLSearchParams({range:'6h',end,group:'Status',sort:'request_count',app:api,page:String(requested)});
+  await page.goto(origin+path+'?'+query);
+  await page.waitForLoadState('networkidle');
+  assert.equal(params(page).get('page'),String(last));
+  assert.equal(new URL(page.url()).pathname,'/observability/'+path);
+  const calls=requests.filter(r=>r.path=== (path==='metrics'?'metrics':path+'/metrics'));
+  assert.deepEqual(calls.map(r=>r.q.get('page')),requested===last?[String(last)]:[String(requested),String(last)]);
+  for(const {q} of calls){
+    assert.equal(q.get('applicationId'),api);
+    assert.equal(q.get('end'),end);
+    assert.equal(q.get('groupBy'),'Status');
+    assert.equal(q.get('sortBy'),'request_count');
+  }
+  assert.equal(await page.locator('.pagination div span').innerText(),String(last));
+  assert.equal(await button(page,'下一页').isDisabled(),true);
+  assert.equal(await button(page,'上一页').isDisabled(),last===1);
+  assert.equal(await page.getByRole('table').filter({has:page.getByRole('columnheader',{name:'资源',exact:true})}).locator('tbody tr').count(),total?1:0);
+  assert.equal(await page.evaluate(()=>history.state.webapiIndex),0);
+});
+
+test('ranking page respects a shrinking result on automatic refresh without a history loop',async t=>{
+  let totalGroups=101;
+  const {page,requests}=await fixture(t,{ranking:q=>({page:Number(q.get('page')),totalGroups})});
+  await page.goto(origin+'metrics?api='+api+'&page=3&group=Application&end='+end);
+  await page.locator('.pagination div span').filter({hasText:'3'}).waitFor();
+  const path='apis/'+api+'/metrics';
+  totalGroups=51;
+  await page.clock.fastForward(30001);
+  await page.waitForURL(url=>url.searchParams.get('page')==='2');
+  await page.locator('.pagination div span').filter({hasText:'2'}).waitFor();
+  assert.equal(params(page).get('api'),api);
+  assert.equal(params(page).get('group'),'Application');
+  assert.deepEqual(requests.filter(r=>r.path===path).map(r=>r.q.get('page')),['3','3','2']);
+  assert.equal(await page.evaluate(()=>history.state.webapiIndex),0);
 });

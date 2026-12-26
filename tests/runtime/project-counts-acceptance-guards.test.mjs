@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {assertFixtureBinding,assertServedIdentity,claimEvidenceDirectory,publicFailure,verifySourceManifest} from '../../scripts/acceptance/project-counts-guards.mjs';
+import {projectCountColumns,assertFixtureBinding,assertServedIdentity,claimEvidenceDirectory,publicFailure,verifySourceManifest} from '../../scripts/acceptance/project-counts-guards.mjs';
 const owner='10000000-0000-4000-8000-000000000001';
 const fixture={owner,directory:'/tmp/product-counts-'+owner,url:'http://127.0.0.1:31942',productRevision:'a'.repeat(40),staticFiles:{'index.html':'b'.repeat(64)},sourceManifestSha256:'c'.repeat(64)};
 test('login rejects a different loopback service or mismatched fixture owner before credentials are used',()=>{
@@ -37,4 +37,13 @@ test('frozen input verification rejects modified files and injected untracked co
  await verifySourceManifest(root,manifest);
  await fs.writeFile(path.join(root,'src','extra.cs'),'injected');await assert.rejects(verifySourceManifest(root,manifest));await fs.unlink(path.join(root,'src','extra.cs'));
  await fs.writeFile(path.join(root,'src','test.cs'),'modified');await assert.rejects(verifySourceManifest(root,manifest));
+});
+
+test('project counts follow the header names across owner and column changes',()=>{
+  const columns=projectCountColumns(['项目','负责人',' 项目应用数 ','API 数','环境数','操作']);
+  const cells=['项目 A','Owner','9','17','2','查看'];
+  assert.deepEqual(columns.map(index=>cells[index]),['2','17','9']);
+  assert.deepEqual(projectCountColumns(['负责人','环境数','API 数','项目应用数']),[1,2,3]);
+  assert.throws(()=>projectCountColumns(['环境数','API 数','应用数']),/项目应用数/);
+  assert.throws(()=>projectCountColumns(['环境数','API 数','API 数 ','项目应用数']),/API 数/);
 });

@@ -70,10 +70,16 @@ async function fixture(t) {
     if(path.endsWith('/access-addresses'))return reply({configured:false,routes:[]});
     if(path==='/apis/'+apiB+'/overview')return reply({apiId:apiB,environmentId:url.searchParams.get('environmentId'),runningState:'Confirmed',configVersion:9,
       routePolicies:[],policies:[],clusters:[],releases:[{id:'catalog-release',releaseNo:'目录发布回执',status:'Succeeded',createdAt:'2026-12-12T01:00:00Z'}]});
-    if(path==='/observability/apis/'+apiB+'/metrics')return reply({sourceState:'Available',range:{start:url.searchParams.get('start'),end:url.searchParams.get('end')},
+    if(path==='/observability/apis/'+apiB+'/metrics'){
+      const rate=state.rpsValue===undefined?1.5:state.rpsValue;
+      const metricState=rate===null?'NoData':'Available';
+      return reply({sourceState:'Available',range:{start:url.searchParams.get('start'),end:url.searchParams.get('end')},
       coverage:{complete:true,missingNodes:[],truncated:false},
-      data:{nodeHealth:[],kpis:[{metric:'request_count',value:37,unit:'requests',sampleCount:37,state:'Available'}],trends:{},
+      data:{nodeHealth:[],kpis:[{metric:'request_count',value:rate===null||rate===0?rate:37,unit:'requests',sampleCount:state.rpsSamples??37,state:metricState},
+        {metric:'request_rps',value:rate,unit:'requests/s',sampleCount:state.rpsSamples??31,state:metricState}],
+        trends:{request_rps:[{time:url.searchParams.get('end'),value:rate}]},
         groups:url.searchParams.get('groupBy')==='Application'?[{key:'erp',name:'ERP 调用应用',values:[{metric:'request_count',value:37}]}]:[],totalGroups:1}});
+    }
     for(const e of [env,alt,'foreign-env']){
       const prefix='/environments/'+e;
       if(path===prefix)return reply({id:e,desiredConfigVersion:9});
@@ -188,10 +194,21 @@ for(const refresh of [false,true])test('full API monitoring preserves the '+(ref
     return new URL(response.url()).searchParams;
   };
   let preview=await readMetrics(()=>button(page.locator('main .tabs').first(),'监控').click());
+  async function checkSamples(chart,count){
+    await chart.locator('svg').waitFor();
+    assert.equal(await chart.locator('small').innerText(),'rps · 样本 '+count);
+    assert.ok((await chart.locator('svg > title').textContent()).endsWith('样本量 '+count));
+    assert.ok((await chart.locator('circle title').textContent()).endsWith('窗口样本 '+count));
+    assert.ok((await chart.locator('caption').textContent()).endsWith('窗口样本量 '+count));
+  }
   await monitor.getByText('37',{exact:true}).waitFor();
+  await checkSamples(monitor.locator('.ob-trend'),31);
   if(refresh){
+    state.rpsSamples=42;
     await page.clock.setFixedTime(initial+60000);
     preview=await readMetrics(()=>button(monitor,'刷新').click());
+    await monitor.locator('.ob-trend circle title').filter({hasText:'窗口样本 42'}).waitFor({state:'attached',timeout:5000});
+    await checkSamples(monitor.locator('.ob-trend'),42);
   }
   assert.equal(preview.get('environmentId'),environment);
   assert.equal(Date.parse(preview.get('end')),initial+(refresh?60000:0));
@@ -199,6 +216,9 @@ for(const refresh of [false,true])test('full API monitoring preserves the '+(ref
   await page.clock.setFixedTime(initial+120000);
   const full=await readMetrics(()=>monitor.getByRole('link',{name:'打开完整监控'}).click());
   await page.getByRole('heading',{name:'API 监控详情',exact:true}).waitFor();
+  const chart=page.locator('.ob-trend').first();
+  await chart.locator('svg').waitFor();
+  assert.equal(await chart.locator('small').innerText(),'requests/s · 样本 '+(refresh?42:31));
   const url=new URL(page.url());
   assert.equal(url.pathname,'/observability/apis/'+apiB);
   assert.equal(url.searchParams.get('range'),'24h');
@@ -749,4 +769,25 @@ test('API details without a selected environment or release read access keep ver
   await page.reload();
   await page.getByRole('cell',{name:'2.0',exact:true}).waitFor();
   assert.equal(await link.count(),0);
+});
+
+for(const rate of [0,null])test('full API monitoring distinguishes '+(rate===0?'zero requests':'missing samples'),async t=>{
+  const {page,state}=await fixture(t);
+  state.permissions=['api.read','api.version.read','environment.read','metrics.read'];
+  state.rpsSamples=0;
+  state.rpsValue=rate;
+  await page.goto(new URL('/apis/'+apiB,base).href);
+  await button(page.locator('main .tabs').first(),'监控').click();
+  const monitor=page.getByRole('region',{name:'API 监控',exact:true});
+  const sampleLabel='样本 '+(rate===0?'0':'—');
+  async function checkTrend(chart){
+    await chart.locator(rate===0?'circle':'.ob-chart-empty').waitFor();
+    assert.ok((await chart.locator('small').innerText()).endsWith(sampleLabel));
+    assert.equal(await chart.locator('circle').count(),rate===0?1:0);
+  }
+  await checkTrend(monitor.locator('.ob-trend'));
+  await monitor.getByRole('link',{name:'打开完整监控'}).click();
+  await page.getByRole('heading',{name:'API 监控详情',exact:true}).waitFor();
+  await page.locator('.pagination button').first().waitFor();
+  await checkTrend(page.locator('.ob-trend').first());
 });

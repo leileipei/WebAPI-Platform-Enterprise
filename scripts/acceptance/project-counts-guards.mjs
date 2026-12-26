@@ -2,6 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+export function projectCountColumns(headers) {
+  const names=headers.map(name=>name.trim());
+  return ['环境数','API 数','项目应用数'].map(label=>{
+    const index=names.indexOf(label);
+    assert.ok(index>=0&&index===names.lastIndexOf(label),'Expected one project column for '+label);
+    return index;
+  });
+}
 export function assertFixtureBinding(url,directory,fixture,credentials,context) {
   const base=new URL(url),expected=new URL(fixture.url);
   assert.equal(base.protocol,'http:');assert.equal(base.hostname,'127.0.0.1');
