@@ -5,7 +5,7 @@ import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
 
-import {assertFixtureBinding,assertServedIdentity,claimEvidenceDirectory,publicFailure} from './project-counts-guards.mjs';
+import {projectCountColumns,assertFixtureBinding,assertServedIdentity,claimEvidenceDirectory,publicFailure} from './project-counts-guards.mjs';
 
 async function main(){
 const [baseArgument, directoryArgument, outputArgument] = process.argv.slice(2);
@@ -52,14 +52,16 @@ async function checkpoint(page, name, data) {
 }
 async function rendered(page, rows) {
   await page.getByRole('heading',{name:'项目管理',exact:true}).waitFor();
-  await page.getByRole('columnheader',{name:'项目应用数',exact:true}).waitFor();
-  await page.waitForFunction(total => document.querySelectorAll('tbody tr').length === total, rows.length);
+  const table=page.getByRole('table').filter({has:page.getByRole('columnheader',{name:'项目应用数',exact:true})});
+  await table.waitFor();
+  const columns=projectCountColumns(await table.getByRole('columnheader').allInnerTexts());
+  await assertEventually(async()=>assert.equal(await table.locator('tbody tr').count(),rows.length));
   for (const row of rows) {
-    const tr = page.getByRole('row').filter({has:page.getByRole('cell',{name:row.code,exact:true})});
+    const tr = table.getByRole('row').filter({has:page.getByRole('cell',{name:row.code,exact:true})});
     await tr.waitFor();
     for (let i=0;i<fields.length;i++) {
       const expected = String(row[fields[i]] ?? '—');
-      await assertEventually(async()=>assert.equal((await tr.getByRole('cell').nth(i+3).innerText()).trim(),expected));
+      await assertEventually(async()=>assert.equal((await tr.getByRole('cell').nth(columns[i]).innerText()).trim(),expected));
     }
     assert.equal(await tr.getByRole('button',{name:'编辑',exact:true}).isDisabled(),true);
   }
