@@ -2,9 +2,11 @@
 import copy
 import hashlib
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cold
 from receive import receive
@@ -227,6 +229,62 @@ class Transport(unittest.TestCase):
             self.tar.write_bytes(data)
             with self.assertRaises(ValueError):
                 cold.verify(self.tar, dict(receipt, sha256=digest(data)), self.limit)
+
+    def keyed_package(self):
+        key = self.work / "key"
+        key.write_bytes(bytes(32))
+        key.chmod(0o600)
+        self.tar = self.work / "handoff/package.tar"
+        self.tar.parent.mkdir()
+        record = cold.encode(self.pack())
+        path = self.tar.parent / "receipt.json"
+        path.write_bytes(record)
+        return self.tar, path, digest(record), self.limit, key
+
+    @patch.dict("os.environ", DOCKER_CONTEXT="", DOCKER_HOST="")
+    @patch("receive.shutil.which", return_value="/unused")
+    def test_receiver_accepts_long_checks_before_deadline(self, _which):
+        args = self.keyed_package()
+
+        def finish(cmd, *, timeout, **options):
+            if timeout < 2700:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            result = dict(self.p["snapshot"], binding=cold.binding(self.p), linked=True,
+                          restored=cmd[-1] == "restore")
+            if result["restored"]:
+                result.update(network="none", publishedPorts=0, ephemeralVolumeRemoved=True,
+                              liveGatewaysStarted=False, signingServerStarted=False,
+                              priorInstallationRequired=False, refusedAfter=0)
+            return subprocess.CompletedProcess(cmd, 0, cold.encode(result))
+
+        with patch("receive.subprocess.run", side_effect=finish):
+            for restore in (False, True):
+                with self.subTest(restore=restore):
+                    status = receive(*args, restore, 4096)
+                    self.assertIs(status["restored"], restore)
+                    self.assertEqual(status["level"], "restore" if restore else "ciphertext")
+
+    @patch.dict("os.environ", DOCKER_CONTEXT="", DOCKER_HOST="")
+    @patch("receive.shutil.which", return_value="/unused")
+    def test_overdue_restore_refuses_partial_output_and_cleans_extraction(self, _which):
+        args = self.keyed_package()
+        extracted = []
+
+        def overdue(cmd, *, timeout, cwd, **options):
+            extracted.append(cwd)
+            self.assertTrue((cwd / "check1/run.py").is_file())
+            if timeout is not None and 0 < timeout <= 3600:
+                raise subprocess.TimeoutExpired(cmd, timeout, output=b'{"restored":true}')
+            self.fail("Restore must stop within the one-hour budget")
+
+        with patch("receive.subprocess.run", side_effect=overdue):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                receive(*args, True, 4096)
+        self.assertEqual(len(extracted), 1)
+        self.assertFalse(extracted[0].exists())
+        self.assertTrue(args[0].exists())
+        self.assertTrue(args[-1].exists())
+
 
     def test_transfer_requires_out_of_band_receipt_pin(self):
         record = cold.encode(self.pack())

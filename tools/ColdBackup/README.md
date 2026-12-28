@@ -27,6 +27,8 @@ python3 -IB tools/ColdBackup/receive.py --file "$ARCHIVE" --receipt "$RECEIPT" \
 
 仅在已授权的隔离环境，信任本批工具且已核对资源后，加上 `--reserve-bytes` 和 `--verify-key-file` 做解密复验，或改用 `--restore-key-file` 做实际恢复。两种模式均会运行已核验的包内程序。密钥文件应在交接目录之外，权限仅限当前用户。恢复依赖本机 Docker、预置镜像及 Node。`transfer`、`ciphertext`、`restore` 分别记录，均不自动授予异机验收。
 
+解密复验和整站恢复各自给包内检查程序最多 3,600 秒。分段账本验签、数据库核对和原生回放可能串行执行，共用这段时间。外层任务还需为传输校验、解包和清理留出时间。超时按失败处理，不采信部分输出。重试前先核对隔离容器和临时存储的清理结果，并保留原包和回执。
+
 ~~~sh
 python3 -IB -m unittest discover -s tools/ColdBackup -v
 ~~~

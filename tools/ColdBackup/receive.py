@@ -31,7 +31,7 @@ def receive(archive, receipt, trusted_sha256, limit, key=None, restore=False, re
         runner = root / "check1/run.py"
         result = subprocess.run(
             [sys.executable, "-IB", str(runner), str(key), "restore" if restore else "verify"],
-            cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=1800, check=True)
+            cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=3600, check=True)
         detail = cold.parse(result.stdout.splitlines()[-1])
         cold.check_result(expected["profile"], detail, restore)
         status.update(level="restore" if restore else "ciphertext", keyUsed=True,
